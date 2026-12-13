@@ -1,4 +1,4 @@
-use super::helpers::{create_test_app, mock_services, test_session};
+use super::helpers::{create_test_app, mock_services, run_frame, test_session};
 use std::sync::Arc;
 /// 状態遷移テスト
 ///
@@ -743,7 +743,7 @@ fn st026_search_panic_reports_error_and_leaves_searching() {
     app.set_current_screen(AppScreen::Recordings);
     // 録画リスト画面を1回描画して検索期間の既定値を入れる
     let ctx = egui::Context::default();
-    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+    run_frame(&ctx, &mut app, egui::RawInput::default()).drop_without_applying_deltas();
 
     // 検索の失敗をリトライする経路で検索を開始する
     app.sender()
@@ -765,4 +765,25 @@ fn st026_search_panic_reports_error_and_leaves_searching() {
         app.error_message()
     );
     assert_eq!(app.error_retry(), Some(RetryAction::FetchRecordings));
+}
+
+/// ST-027: ウィンドウが非表示の間も、メッセージが状態に反映されること
+///
+/// eframe はウィンドウが最小化・非表示の間、egui のパスを実行せず `Context::run_logic` で
+/// `App::logic` だけを呼ぶ（`App::ui` は呼ばれない）。同じ経路で `update_logic` だけを実行し、
+/// ダウンロードの完了が処理されることを確かめる。
+#[test]
+fn st027_messages_are_applied_while_window_is_hidden() {
+    let mut app = create_test_app();
+    app.set_is_downloading(true);
+    app.set_current_screen(AppScreen::Progress);
+    app.sender()
+        .send(AppMessage::DownloadComplete(vec!["a.mp4".to_string()]))
+        .unwrap();
+
+    let ctx = egui::Context::default();
+    let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.update_logic(ctx));
+
+    assert!(!app.is_downloading());
+    assert_eq!(app.current_screen(), &AppScreen::Recordings);
 }

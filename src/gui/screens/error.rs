@@ -1,8 +1,8 @@
 //! SC006: エラー表示画面
 
 use crate::gui::theme::{
-    card_frame, error_card_frame, BTN_LOAD, ERROR, ERROR_TEXT, PRIMARY, TEXT_ON_PRIMARY,
-    TEXT_PRIMARY,
+    card_frame, error_card_frame, BTN_LOAD, ERROR, ERROR_TEXT, PRIMARY, TEXT_EDIT_MARGIN,
+    TEXT_ON_PRIMARY, TEXT_PRIMARY,
 };
 use crate::gui::{AppScreen, ZoomDownloaderApp};
 use crate::messages::ErrorKind;
@@ -54,6 +54,7 @@ impl ZoomDownloaderApp {
                 ui.add_sized(
                     [error_width, 40.0],
                     egui::TextEdit::multiline(&mut self.error_message.clone())
+                        .margin(TEXT_EDIT_MARGIN)
                         .desired_width(f32::INFINITY),
                 );
 
@@ -66,6 +67,7 @@ impl ZoomDownloaderApp {
                 ui.add_sized(
                     [error_width, 50.0],
                     egui::TextEdit::multiline(&mut self.error_details.clone())
+                        .margin(TEXT_EDIT_MARGIN)
                         .desired_width(f32::INFINITY),
                 );
             });
@@ -114,7 +116,7 @@ impl ZoomDownloaderApp {
 
                 let back_btn = egui::Button::new("設定に戻る")
                     .corner_radius(egui::CornerRadius::same(8))
-                    .stroke(egui::Stroke::new(1.0_f32, PRIMARY));
+                    .stroke(egui::Stroke::new(1.0, PRIMARY));
                 if ui.add_sized([120.0, 40.0], back_btn).clicked() {
                     self.error_message.clear();
                     self.error_details.clear();

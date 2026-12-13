@@ -127,7 +127,7 @@ impl ZoomDownloaderApp {
             ));
             ui.add_space(4.0);
             let font = egui::FontId::proportional(13.0);
-            let row_height = ui.fonts(|f| f.row_height(&font));
+            let row_height = ui.fonts_mut(|f| f.row_height(&font));
             egui::ScrollArea::vertical()
                 .max_height(200.0)
                 .auto_shrink([false, true])

@@ -4,13 +4,22 @@
 //! PNG画像として保存する（目視確認用の成果物生成であり、基準画像との比較は行わない）。
 //! ウィンドウは不要だが、wgpu アダプタ（ソフトウェアラスタライザを含む）が
 //! 見つからない環境（GPUなしのCIランナー等）では描画をスキップする。
+use super::helpers::run_frame;
 use egui::epaint::ClippedPrimitive;
 use std::path::Path;
 use zoom_video_mover_lib::gui::{setup_gui_appearance, ZoomDownloaderApp};
 
-/// スクリーンショットのサイズ（本番ウィンドウと同じ）
+/// スクリーンショットのサイズ（本番ウィンドウの初期サイズ。src/main.rs と同じ）
 const SCREENSHOT_WIDTH: u32 = 820;
 const SCREENSHOT_HEIGHT: u32 = 650;
+
+/// 本番ウィンドウの初期サイズの矩形（egui の論理座標）
+pub fn default_window_rect() -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(SCREENSHOT_WIDTH as f32, SCREENSHOT_HEIGHT as f32),
+    )
+}
 
 /// wgpuデバイスとキューをヘッドレスで作成する
 ///
@@ -18,9 +27,9 @@ const SCREENSHOT_HEIGHT: u32 = 650;
 /// - アダプタまたはデバイスが得られない環境では理由を出力して `None` を返す（パニックしない）
 fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
         let adapter = instance
@@ -28,6 +37,7 @@ fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
                 power_preference: wgpu::PowerPreference::LowPower,
                 force_fallback_adapter: true,
                 compatible_surface: None,
+                apply_limit_buckets: false,
             })
             .await
             .or_else(|_| {
@@ -36,6 +46,7 @@ fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
                     power_preference: wgpu::PowerPreference::LowPower,
                     force_fallback_adapter: false,
                     compatible_surface: None,
+                    apply_limit_buckets: false,
                 }))
             });
         let adapter = match adapter {
@@ -51,6 +62,7 @@ fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
                 label: Some("screenshot_device"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::downlevel_defaults(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: wgpu::Trace::Off,
             })
@@ -83,42 +95,54 @@ pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) -> boo
     setup_gui_appearance(&ctx);
 
     // wgpuレンダラーを先に作成（全フレームのテクスチャデルタを適用するため）
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    // ディザリングは eframe の既定値（NativeOptions::dithering = true）に合わせる
-    let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1, true);
+    // 描画先は sRGB でない形式にする。sRGB 形式だと egui-wgpu がリニア空間で合成し、
+    // 実際のウィンドウ（glow はガンマ空間で合成する）より文字が細く薄く写るため。
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    // ディザリングは eframe の既定値（NativeOptions::dithering = true）に合わせ、MSAA と深度バッファは使わない
+    let mut renderer = egui_wgpu::Renderer::new(
+        &device,
+        format,
+        egui_wgpu::RendererOptions {
+            msaa_samples: 1,
+            depth_stencil_format: None,
+            dithering: true,
+            ..Default::default()
+        },
+    );
 
     let raw_input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(SCREENSHOT_WIDTH as f32, SCREENSHOT_HEIGHT as f32),
-        )),
+        screen_rect: Some(default_window_rect()),
         ..Default::default()
     };
 
     // ウォームアップフレーム（フォントアトラス生成 + レイアウト安定化）
-    // eguiは最初のフレームでフォントテクスチャを生成し、2回目以降は送信しない。
-    // 全フレームのテクスチャデルタをレンダラーに適用する必要がある。
+    // eguiは最初のフレームでフォントテクスチャを生成し、2回目以降は差分だけを送る。
+    // 全フレームのテクスチャデルタをレンダラーに適用する必要がある
+    // （eframe と同じく drain で取り出す。差分を残したまま捨てるとデバッグビルドでパニックする）。
     for _ in 0..2 {
-        let warmup_output = ctx.run(raw_input.clone(), |ctx| {
-            app.update_ui(ctx);
-        });
-        for (id, delta) in &warmup_output.textures_delta.set {
-            renderer.update_texture(&device, &queue, *id, delta);
+        let mut warmup_output = run_frame(&ctx, app, raw_input.clone());
+        for (id, deltas) in warmup_output.textures_delta.set.drain() {
+            for delta in &deltas {
+                renderer.update_texture(&device, &queue, id, delta);
+            }
         }
-        for id in &warmup_output.textures_delta.free {
-            renderer.free_texture(id);
+        for id in warmup_output.textures_delta.free.drain() {
+            renderer.free_texture(&id);
         }
     }
 
     // 本番フレーム実行
-    let full_output = ctx.run(raw_input, |ctx| {
-        app.update_ui(ctx);
-    });
+    let mut full_output = run_frame(&ctx, app, raw_input);
 
     // 本番フレームのテクスチャデルタも適用
-    for (id, delta) in &full_output.textures_delta.set {
-        renderer.update_texture(&device, &queue, *id, delta);
+    for (id, deltas) in full_output.textures_delta.set.drain() {
+        for delta in &deltas {
+            renderer.update_texture(&device, &queue, id, delta);
+        }
     }
+    // 解放するテクスチャは描画後まで必要なので、ここで取り出しておく。差分を full_output に残すと、
+    // 以降の処理が失敗してパニックしたときに未適用のまま捨てられ、二重パニックでテスト全体が止まる。
+    let textures_to_free: Vec<egui::TextureId> = full_output.textures_delta.free.drain().collect();
 
     let clipped_primitives: Vec<ClippedPrimitive> =
         ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
@@ -177,6 +201,7 @@ pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) -> boo
                 label: Some("screenshot_render_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -191,6 +216,7 @@ pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) -> boo
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             })
             .forget_lifetime();
 
@@ -229,11 +255,13 @@ pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) -> boo
         sender.send(result).unwrap();
     });
     device
-        .poll(wgpu::PollType::Wait)
+        .poll(wgpu::PollType::wait_indefinitely())
         .expect("Failed to poll wgpu device");
     receiver.recv().unwrap().expect("Failed to map buffer");
 
-    let data = buffer_slice.get_mapped_range();
+    let data = buffer_slice
+        .get_mapped_range()
+        .expect("Failed to read mapped buffer");
 
     // アラインメント分のパディングを除去してRGBA画像を構築
     let mut img_data = Vec::with_capacity((4 * SCREENSHOT_WIDTH * SCREENSHOT_HEIGHT) as usize);
@@ -246,8 +274,8 @@ pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) -> boo
     drop(data);
     buffer.unmap();
 
-    // テクスチャデルタのクリーンアップ
-    for id in &full_output.textures_delta.free {
+    // 描画で使い終えたテクスチャを解放
+    for id in &textures_to_free {
         renderer.free_texture(id);
     }
 

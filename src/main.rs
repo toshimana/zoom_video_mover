@@ -30,6 +30,9 @@ fn main() -> Result<(), eframe::Error> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([820.0, 650.0]) // Optimized size for GUI display
             .with_title("Zoom Recording Downloader"),
+        // 描画は glow（OpenGL）に固定する。eframe 0.34 以降の既定は wgpu だが、
+        // このアプリは glow だけを有効にしている（Cargo.toml）。
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
 

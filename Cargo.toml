@@ -29,8 +29,21 @@ toml = "1.2"
 dirs = "7.0"
 
 # GUI dependencies (eGUI immediate-mode)
-eframe = "0.32"
-egui = "0.32"
+# 描画は glow（OpenGL）のまま使う。eframe の既定機能は wgpu（0.34 からの既定の描画方式）と
+# system_fonts（OS のフォントで字形を補う）を含むため外し、必要な機能だけを指定する。
+# - accesskit: スクリーンリーダー対応
+# - clipboard: 入力欄への貼り付けと「URL をコピー」に必要（0.32 までは常に有効だった）
+# - glow: 描画方式（src/main.rs でも明示している）
+# - wayland / x11: Linux のウィンドウシステム
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "glow", "wayland", "x11"] }
+# - default_fonts: 既定の欧文フォント
+# - monochrome_emoji_fonts: 絵文字（録画名などに含まれうる。0.32 までは default_fonts に含まれていた）
+# どちらも egui 0.37 以降は既定で無効。外れると src/gui/theme.rs のテストが失敗する。
+egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"] }
+# コードからは使わない。eframe の既定機能を外すと一緒に外れる winit の既定機能
+# （Linux の Wayland 向けのウィンドウ装飾とライブラリの実行時ロード）を補うためだけに指定する。
+# 版は eframe が要求する winit に合わせること（ずれると winit が二重になり、この指定が効かなくなる）。
+winit = "0.30"
 
 # Error handling (thiserror policy compliance)
 thiserror = "2.0"
@@ -65,8 +78,8 @@ tempfile = "3.8"
 # Mock HTTP server for testing
 wiremock = "0.6"
 # Screenshot testing (headless wgpu rendering)
-egui-wgpu = "0.32"
-wgpu = "25.0"
+egui-wgpu = "0.38"
+wgpu = "30.0"
 pollster = "1.0"
 image = "0.25"
 

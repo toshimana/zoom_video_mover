@@ -29,3 +29,23 @@ pub fn test_session(token: &str) -> Arc<dyn TokenProvider> {
 pub fn create_test_app() -> ZoomDownloaderApp {
     ZoomDownloaderApp::new_with_services(mock_services())
 }
+
+/// アプリの1フレームを、eframe と同じ順（`update_logic` → `update_ui`）で実行する
+///
+/// eframe 0.38 がウィンドウ表示中に `App::logic` → `App::ui` を呼ぶのと同じ経路
+/// （`Context::run_ui` の中で両方を呼ぶ）を再現する。
+///
+/// # 事後条件
+/// - 返り値の `FullOutput` はテクスチャの差分を含む。描画しない場合は
+///   `drop_without_applying_deltas` で捨てること（差分を残したまま捨てると、
+///   デバッグビルドでは epaint の `TexturesDelta` がパニックする）
+pub fn run_frame(
+    ctx: &egui::Context,
+    app: &mut ZoomDownloaderApp,
+    raw_input: egui::RawInput,
+) -> egui::FullOutput {
+    ctx.run_ui(raw_input, |ui| {
+        app.update_logic(ui.ctx());
+        app.update_ui(ui);
+    })
+}

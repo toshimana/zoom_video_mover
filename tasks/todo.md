@@ -22,10 +22,10 @@
 実装の担当は Fable を含めて問題の複雑さで選ぶ（低 = Haiku、中 = Sonnet、高 = Opus、誤りが既存のテストで検出されない判断 = Fable）。差分のレビューは公式の `code-review` スキルで行う。ステップごとに検証してコミットする。push はしない。
 
 - [x] Step 1（Sonnet）: ツールチェーンを 1.100.1 に固定（`rust-toolchain.toml`、`rust-version = "1.100"`、`resolver = "3"`、CI は `rustup toolchain install`）。依存の版は変えない
-- [ ] Step 2: eframe / egui を 0.38 へ
-  - [ ] 2a（Fable）: 中核。`logic` と `ui` の分割、glow の維持、機能指定（`clipboard`、絵文字フォント、Linux 向け winit）
-  - [ ] 2b（Opus）: 画面コードとテストの追従、テスト用の描画コードの wgpu 30 対応
-  - [ ] 2c（Fable）: 見た目の判定（文字の濃さの補正の要否）、実機描画のスモークテスト
+- [x] Step 2: eframe / egui を 0.38 へ
+  - [x] 2a（Fable）: 中核。`logic` と `ui` の分割、glow の維持、機能指定（`clipboard`、絵文字フォント、Linux 向け winit）
+  - [x] 2b（Opus）: 画面コードとテストの追従、テスト用の描画コードの wgpu 30 対応
+  - [x] 2c（Fable）: 見た目の判定（文字の濃さの補正の要否）、実機描画のスモークテスト、入力欄の高さの退行の修正
 - [ ] Step 3（Sonnet）: 依存の更新（`cargo update`、`image` を PNG のみに）、`cargo deny check` の全項目通過、chrono の除外
 - [ ] Step 4（Haiku）: MIT の LICENSE、`license = "MIT"`、README のライセンス節、版の記述の更新
 - [ ] 記録: レビューの追記、「未解決」の整理
@@ -101,6 +101,24 @@
 - ローカルの cargo-deny を 0.22.3 に入れ替えた（0.18.3 は現在の勧告データベースを読めない）。
 - 注意: 新しいツールチェーンでの初回ビルドで、`aws-lc-sys` の C コンパイルが 2 回続けて失敗し、3 回目で成功した（サブエージェントの報告。失敗の内容は未確認）。CI の再試行は 1 回なので、CI で失敗が続く場合は回数の見直しが必要。
 
+### 追加計画 Step 2: eframe / egui 0.38（2026-12-13 完了）
+
+- 検証: fmt / clippy / `cargo test --locked --all-features`（159 件。3 件増）/ `cargo build --locked` / `cargo audit`（quick-xml 2 件を除外。警告 16 件は更新前と同じ）/ `cargo deny check bans licenses sources` がすべて成功。
+- レビュー: 公式の `code-review`（high）の結果は「この変更が持ち込んだバグはない」。以前からある問題 4 件と軽微な指摘 2 件が返った。軽微な 1 件（テスト用の描画コードで、失敗時に二重パニックになりうる後始末の順序）は反映した。残りは「未解決」に記載。
+- 0.32 から直接 0.38.0 に上げた。描画は glow のまま（`renderer: Glow` を明示）。`App::update` は `logic`（メッセージ処理）と `ui`（描画）に分かれ、ウィンドウが最小化・非表示の間は `logic` だけが呼ばれる。
+- 機能指定: eframe は既定機能を外して `accesskit`・`clipboard`・`glow`・`wayland`・`x11`、egui は `default_fonts`・`monochrome_emoji_fonts`。Linux 向けの winit の機能は直接依存 `winit = "0.30"` で補い、3 ターゲットとも更新前と同一であることを確認した。通常ビルドに wgpu・`system_fonts`・`webbrowser` は入らず、`cargo tree -i openssl-sys` も「該当なし」のまま。
+- 退行を 1 件修正: egui 0.38 の TextEdit は、余白をボタン用の設定（`button_padding`）から取る。入力欄が 1 つにつき約 16px 高くなり、設定画面の下端（Status）がウィンドウの外に出た。全 9 か所の入力欄に従来の余白（`TEXT_EDIT_MARGIN`）を指定し、検出するテスト（UI-010）を追加した。修正を外すとテストが失敗することも確認済み。
+- 見た目: 5 画面とも更新前と同じレイアウト（差は画素の 1〜3%。文字の描画エンジンが ab_glyph から skrifa などに変わったことによる文字の輪郭の差）。日本語の豆腐、色や枠の消失はない。
+- 文字の濃さの補正（Gamma 0.55）は残した。実機（glow）の描画で比べると、補正ありは更新前とのインク量の差が 5% 以内、補正なしは 24〜38% 少ない。
+- 計画からの変更:
+  - 実機描画の確認方法: eframe の `__screenshot` 機能は、この PC では透明な画像しか保存しなかった。代わりに、アプリ自身に egui の公式 API（`Context::request_screenshot`）で自分のウィンドウの描画結果を保存させた（一時的な確認用プログラム。リポジトリには入れていない）。実機の glow とテストのヘッドレス描画（wgpu）の差は、各色で最大 3 階調だった。
+  - テスト用スクリーンショットの描画先を sRGB でない形式に変えた（sRGB 形式だと、実機より文字が薄く写る）。
+  - `Cargo.lock`: gpu-allocator（テストでのみ使う）が `windows 0.61` を選び wgpu-hal がビルドできなかったため、`cargo update -p windows@0.61.3 --precise 0.62.2` を実行した。
+- 未確認:
+  - 更新後のウィンドウが画面に表示されること。確認時はディスプレイが省電力で消灯しており、ウィンドウの撮影（PrintWindow）は更新前のバイナリでも真っ白になった（消灯前の 0.32 では撮影できている）。描画結果そのものは上記の方法で確認済み。`cargo run` で一度目視してほしい。
+  - 画面の操作（クリック、貼り付け）。貼り付けは依存の機能指定で、最小化中のメッセージ処理は追加したテスト（ST-027）で確かめたが、実際のウィンドウでは未確認。
+  - Linux / macOS でのビルドと動作。
+
 ## 未解決（判断が必要）
 
 - `chrono` が「保守されていない」勧告（RUSTSEC-2026-0543）。除外するか `jiff` / `time` へ移行するか。
@@ -111,3 +129,8 @@
 - `.pre-commit-config.yaml` の `security-check` フックを削除した（"token" 等の単語で毎回止まるため）。代わりに gitleaks 等の導入を検討。
 - `docs/requirements/phase4_system_internal.md`、`rdra_sheets.md`、`rdra_analysis_models.md` に存在しない設定名・型名（`max_concurrent_downloads`、`ZoomVideoMoverError`）が残る。
 - 各フェーズの「手動確認が必要」の項目（実 GUI と実 Zoom アカウントでの確認）。
+- 以前からある表示の問題（egui の更新とは無関係。`code-review` の指摘と画像で確認）:
+  - エラー画面: 既定のウィンドウサイズでは内容が収まらず、下端の Status が切れる。「リトライ」などのボタンはスクロールしないと見えない。
+  - 横並びのボタンとタブが、右へ行くほど数 px ずつ下がる（`add_sized` の高さ指定が実際のボタンより小さい）。
+  - 進捗バーの「0%」などの文字が、高さ 12px のバーに切り取られて読めない。
+  - 進捗画面: 下端の余白が 6px 切れる。

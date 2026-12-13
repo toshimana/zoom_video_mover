@@ -1,8 +1,8 @@
 //! SC003: 認証画面
 
 use crate::gui::theme::{
-    card_frame, PRIMARY, SUCCESS_BG, SUCCESS_TEXT, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY,
-    WARNING_BG, WARNING_TEXT,
+    card_frame, PRIMARY, SUCCESS_BG, SUCCESS_TEXT, TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY,
+    TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
 };
 use crate::gui::ZoomDownloaderApp;
 use eframe::egui;
@@ -90,7 +90,7 @@ impl ZoomDownloaderApp {
             let mut url_display = url.clone();
             ui.add_sized(
                 [ui.available_width(), 60.0],
-                egui::TextEdit::multiline(&mut url_display),
+                egui::TextEdit::multiline(&mut url_display).margin(TEXT_EDIT_MARGIN),
             );
 
             let url_for_open = url.clone();
@@ -121,7 +121,7 @@ impl ZoomDownloaderApp {
             ));
             ui.add_sized(
                 [ui.available_width(), 30.0],
-                egui::TextEdit::singleline(&mut self.auth_code),
+                egui::TextEdit::singleline(&mut self.auth_code).margin(TEXT_EDIT_MARGIN),
             );
 
             ui.add_space(10.0);

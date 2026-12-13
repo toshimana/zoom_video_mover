@@ -200,25 +200,38 @@ impl ZoomDownloaderApp {
         }
     }
 
-    /// UI更新ロジック（テストからも呼び出し可能）
+    /// フレームごとの、描画を伴わない処理（テストからも呼び出し可能）
+    ///
+    /// eframe はウィンドウが最小化・非表示の間 `update_ui`（`App::ui`）を呼ばないが、
+    /// 再描画要求があればこちら（`App::logic`）は呼ぶ。メッセージ処理をここに置くことで、
+    /// 最小化中も進捗や完了が状態に反映され、チャネルに溜まらない。
     ///
     /// # 副作用
     /// - 初回呼び出し時に、バックグラウンド送信でGUIを起こす再描画コールバックを登録する
-    /// - 検索・ダウンロード中のみ定期再描画を予約する（アイドル時は入力かメッセージ受信まで再描画しない）
-    pub fn update_ui(&mut self, ctx: &egui::Context) {
+    /// - 受信済みメッセージをすべて状態へ反映する
+    pub fn update_logic(&mut self, ctx: &egui::Context) {
         if self.repaint.is_none() {
             let ctx = ctx.clone();
             self.repaint = Some(Arc::new(move || ctx.request_repaint()));
         }
         self.process_messages();
+    }
 
+    /// 画面の描画（テストからも呼び出し可能）
+    ///
+    /// メッセージ処理は行わない。1フレームは eframe と同じく `update_logic`、`update_ui` の順で実行する。
+    ///
+    /// # 副作用
+    /// - 検索・ダウンロード中のみ定期再描画を予約する（アイドル時は入力かメッセージ受信まで再描画しない）。
+    ///   表示の更新が目的なので、描画されない間（ウィンドウが非表示の間）は予約されない
+    pub fn update_ui(&mut self, ui: &mut egui::Ui) {
         let panel_frame = egui::Frame::new()
             .fill(BG_BASE)
             .inner_margin(egui::Margin::same(24));
 
         egui::CentralPanel::default()
             .frame(panel_frame)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 // ヘッダー
                 ui.add(egui::Label::new(
                     egui::RichText::new("Zoom Video Mover")
@@ -251,7 +264,7 @@ impl ZoomDownloaderApp {
             });
 
         if self.is_downloading || self.is_searching {
-            ctx.request_repaint_after(BUSY_REPAINT_INTERVAL);
+            ui.ctx().request_repaint_after(BUSY_REPAINT_INTERVAL);
         }
     }
 
@@ -306,7 +319,7 @@ impl ZoomDownloaderApp {
         egui::Frame::new()
             .fill(BG_CARD)
             .corner_radius(egui::CornerRadius::same(8))
-            .stroke(egui::Stroke::new(1.0_f32, BORDER_DEFAULT))
+            .stroke(egui::Stroke::new(1.0, BORDER_DEFAULT))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -331,8 +344,13 @@ impl ZoomDownloaderApp {
 }
 
 impl eframe::App for ZoomDownloaderApp {
-    /// GUI の更新処理を実行する（画面仕様準拠・タブベース）
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_ui(ctx);
+    /// 描画を伴わない処理（メッセージの反映）。ウィンドウが非表示でも、再描画要求があれば呼ばれる
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_logic(ctx);
+    }
+
+    /// GUI の描画（画面仕様準拠・タブベース）。ウィンドウが表示されているときだけ呼ばれる
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.update_ui(ui);
     }
 }

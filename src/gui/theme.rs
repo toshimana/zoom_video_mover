@@ -38,6 +38,49 @@ pub(in crate::gui) const PROGRESS_FILL: Color32 = Color32::from_rgb(59, 130, 246
 /// 進捗バーの未到達部分（トラック）。白いカード上でも見えるよう枠線と同じ Slate-200 を使う
 pub(in crate::gui) const PROGRESS_TRACK: Color32 = BORDER_DEFAULT;
 
+/// 入力欄（TextEdit）の内側の余白。すべての入力欄で `.margin(TEXT_EDIT_MARGIN)` を指定する
+///
+/// egui 0.38 の TextEdit は、指定がなければ余白を `spacing.button_padding` から取る
+/// （ボタンと高さを揃えるため）。このアプリはボタンの余白を 20×10 に広げているので、
+/// 指定しないと入力欄が 1 つにつき約 16px 高くなり、設定画面がウィンドウに収まらなくなる。
+/// 値は egui 0.32 までの TextEdit の既定値。
+pub(in crate::gui) const TEXT_EDIT_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
+
+/// 埋め込みの日本語フォントの名前
+const JAPANESE_FONT: &str = "NotoSansJP";
+
+/// アプリが使うフォント定義を作る
+///
+/// egui の既定フォント（欧文・絵文字）に、埋め込みの日本語フォント（NotoSansJP）を加える。
+/// 既定フォントは Cargo.toml の `egui` の機能指定（`default_fonts`・`monochrome_emoji_fonts`）で組み込まれる。
+///
+/// # 事後条件
+/// - プロポーショナル体は日本語フォントが先頭で、既定フォントと絵文字フォントが代替として続く
+/// - 等幅体は既定の等幅フォントの次に日本語フォントが入る
+///
+/// # パニック
+/// - 既定フォントが組み込まれていない場合（機能指定が外れている。テストで検出する）
+fn font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        JAPANESE_FONT.to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/NotoSansJP-Regular.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .get_mut(&egui::FontFamily::Proportional)
+        .unwrap()
+        .insert(0, JAPANESE_FONT.to_owned());
+    fonts
+        .families
+        .get_mut(&egui::FontFamily::Monospace)
+        .unwrap()
+        .insert(1, JAPANESE_FONT.to_owned());
+    fonts
+}
+
 /// GUI表示設定（フォント・テーマ・スタイル）
 /// テストのスクリーンショット生成でも使用
 ///
@@ -50,39 +93,25 @@ pub(in crate::gui) const PROGRESS_TRACK: Color32 = BORDER_DEFAULT;
 /// - フォントサイズ・スペーシング・色が読みやすく調整される
 pub fn setup_gui_appearance(ctx: &egui::Context) {
     // 日本語フォント（NotoSansJP）を埋め込み設定
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "NotoSansJP".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
-            "../../assets/fonts/NotoSansJP-Regular.ttf"
-        ))),
-    );
-    fonts
-        .families
-        .get_mut(&egui::FontFamily::Proportional)
-        .unwrap()
-        .insert(0, "NotoSansJP".to_owned());
-    fonts
-        .families
-        .get_mut(&egui::FontFamily::Monospace)
-        .unwrap()
-        .insert(1, "NotoSansJP".to_owned());
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(font_definitions());
 
     // ライトテーマを明示的に設定（カラーパレット適用）
     ctx.set_visuals(egui::Visuals::light());
 
     // フォントとスタイルの設定
-    ctx.style_mut(|style| {
+    ctx.global_style_mut(|style| {
         // フォントサイズを大幅に拡大（日本語の可読性向上）
         for font_id in style.text_styles.values_mut() {
             font_id.size = (font_id.size * 1.5).max(20.0);
         }
 
-        // 文字のアンチエイリアス濃度を egui 0.28 と同じ（alpha = coverage^0.55）に保つ。
-        // egui 0.32 のライトモード既定値（Linear）では文字が細く薄くなり、
-        // 色付きボタン上の白文字などが読みにくくなるため。
-        style.visuals.text_alpha_from_coverage = egui::epaint::AlphaFromCoverage::Gamma(0.55);
+        // 文字のアンチエイリアスを濃くする（alpha = coverage^0.55。egui 0.28 までの既定と同じ式）。
+        // egui のライトモード既定値（0.32 は Linear、0.38 は Off。どちらも補正なし）では
+        // 文字が細く薄くなり、色付きボタン上の白文字などが読みにくくなるため。
+        // egui 0.38 への更新時に実機（glow）の描画で比べた結果、補正ありは更新前とほぼ同じ濃さで、
+        // 補正なしは文字のインク量が 24〜38% 少なかった。
+        style.visuals.text_options.color_transfer_function =
+            egui::epaint::FontColorTransferFunction::Gamma(0.55);
 
         // スペーシングの改善
         style.spacing.item_spacing.x = 12.0;
@@ -95,26 +124,26 @@ pub fn setup_gui_appearance(ctx: &egui::Context) {
         // noninteractive
         style.visuals.widgets.noninteractive.bg_fill = BG_CARD;
         style.visuals.widgets.noninteractive.corner_radius = rounding;
-        style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
+        style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
 
         // inactive
         style.visuals.widgets.inactive.bg_fill = Color32::from_gray(245);
         style.visuals.widgets.inactive.weak_bg_fill = Color32::from_gray(240);
         style.visuals.widgets.inactive.corner_radius = rounding;
-        style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
-        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_DEFAULT);
+        style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_DEFAULT);
 
         // hovered
         style.visuals.widgets.hovered.bg_fill = Color32::from_gray(230);
         style.visuals.widgets.hovered.weak_bg_fill = Color32::from_gray(225);
         style.visuals.widgets.hovered.corner_radius = rounding;
-        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
+        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
 
         // active
         style.visuals.widgets.active.bg_fill = PRIMARY;
         style.visuals.widgets.active.weak_bg_fill = PRIMARY_HOVER;
         style.visuals.widgets.active.corner_radius = rounding;
-        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_ON_PRIMARY);
+        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, TEXT_ON_PRIMARY);
 
         // パネル・ウィンドウ背景
         style.visuals.panel_fill = BG_BASE;
@@ -145,7 +174,7 @@ pub(in crate::gui) fn card_frame() -> egui::Frame {
             spread: 0,
             color: Color32::from_black_alpha(15),
         })
-        .stroke(egui::Stroke::new(1.0_f32, BORDER_DEFAULT))
+        .stroke(egui::Stroke::new(1.0, BORDER_DEFAULT))
         .inner_margin(egui::Margin::same(20))
         .outer_margin(egui::Margin::symmetric(0, 6))
 }
@@ -158,14 +187,14 @@ pub(in crate::gui) fn error_card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(ERROR_BG)
         .corner_radius(egui::CornerRadius::same(12))
-        .stroke(egui::Stroke::new(2.0_f32, ERROR))
+        .stroke(egui::Stroke::new(2.0, ERROR))
         .inner_margin(egui::Margin::same(20))
         .outer_margin(egui::Margin::symmetric(0, 6))
 }
 
 /// テーマ付きの進捗バーを追加する
 ///
-/// egui 0.32 の ProgressBar はトラックを `extreme_bg_color`（ライトテーマでは白）で塗るため、
+/// egui の ProgressBar（0.38 で確認）はトラックを `extreme_bg_color`（ライトテーマでは白）で塗るため、
 /// 白いカード上では 0% のバーが見えない。トラック色だけを PROGRESS_TRACK に差し替えて描画する。
 ///
 /// # 副作用
@@ -186,4 +215,36 @@ pub(in crate::gui) fn add_progress_bar(
         )
     })
     .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// フォントの構成が Cargo.toml の機能指定どおりであること
+    ///
+    /// egui 0.37 以降、既定フォントと絵文字フォントは既定では組み込まれない
+    /// （`default_fonts`・`monochrome_emoji_fonts`）。指定が外れると、欧文の代替や
+    /// 録画名に含まれる絵文字が表示されなくなるが、画面のテストでは検出できないため、ここで固定する。
+    #[test]
+    fn font_definitions_embed_japanese_default_and_emoji_fonts() {
+        let fonts = font_definitions();
+        let proportional = &fonts.families[&egui::FontFamily::Proportional];
+
+        assert_eq!(
+            proportional.first().map(String::as_str),
+            Some(JAPANESE_FONT),
+            "日本語フォントがプロポーショナル体の先頭にない"
+        );
+        for name in ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"] {
+            assert!(
+                fonts.font_data.contains_key(name),
+                "{name} が組み込まれていない"
+            );
+            assert!(
+                proportional.iter().any(|font| font == name),
+                "{name} がプロポーショナル体の代替に入っていない"
+            );
+        }
+    }
 }
