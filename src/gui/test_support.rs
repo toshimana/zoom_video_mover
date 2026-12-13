@@ -1,0 +1,140 @@
+//! テスト用アクセサ（`test` または `test-support` feature 有効時のみ）
+//!
+//! 状態の参照・設定とメッセージ処理をテストから行うためのメソッド群。本番コードからは使わない。
+
+use super::{AppScreen, ZoomDownloaderApp};
+use crate::components::api::RecordingSearchResponse;
+use crate::components::auth::TokenProvider;
+use crate::messages::{AppMessage, ErrorKind, RetryAction};
+use std::sync::{mpsc, Arc};
+
+impl ZoomDownloaderApp {
+    pub fn current_screen(&self) -> &AppScreen {
+        &self.current_screen
+    }
+
+    pub fn sender(&self) -> &mpsc::Sender<AppMessage> {
+        &self.sender
+    }
+
+    pub fn is_authenticating(&self) -> bool {
+        self.is_authenticating
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.is_downloading
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.is_searching
+    }
+
+    pub fn is_download_paused(&self) -> bool {
+        self.is_download_paused
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.auth_session.is_some()
+    }
+
+    pub fn config_loaded(&self) -> bool {
+        self.config_loaded
+    }
+
+    pub fn error_message(&self) -> &str {
+        &self.error_message
+    }
+
+    pub fn status_message(&self) -> &str {
+        &self.status_message
+    }
+
+    pub fn recordings(&self) -> &Option<RecordingSearchResponse> {
+        &self.recordings
+    }
+
+    pub fn download_progress_log(&self) -> Vec<String> {
+        self.download_log.iter().cloned().collect()
+    }
+
+    /// 全体進捗率（0.0〜1.0）
+    pub fn overall_progress(&self) -> f32 {
+        self.download_view.overall.fraction()
+    }
+
+    /// 現在表示中のファイル名
+    pub fn current_file(&self) -> Option<&str> {
+        self.download_view.current_file.as_deref()
+    }
+
+    /// 現在ファイルの進捗率（総サイズ不明なら None）
+    pub fn current_file_progress(&self) -> Option<f32> {
+        self.download_view.current_fraction()
+    }
+
+    pub fn is_cancelling(&self) -> bool {
+        self.is_cancelling
+    }
+
+    pub fn search_warning(&self) -> Option<&str> {
+        self.search_warning.as_deref()
+    }
+
+    pub fn error_kind(&self) -> ErrorKind {
+        self.error_kind
+    }
+
+    pub fn error_retry(&self) -> Option<RetryAction> {
+        self.error_retry
+    }
+
+    pub fn process_messages_for_test(&mut self) {
+        self.process_messages();
+    }
+
+    // 状態設定用
+    pub fn set_config_loaded(&mut self, v: bool) {
+        self.config_loaded = v;
+    }
+
+    pub fn set_auth_session(&mut self, v: Option<Arc<dyn TokenProvider>>) {
+        self.auth_session = v;
+    }
+
+    pub fn set_is_downloading(&mut self, v: bool) {
+        self.is_downloading = v;
+    }
+
+    pub fn set_is_searching(&mut self, v: bool) {
+        self.is_searching = v;
+    }
+
+    pub fn set_is_authenticating(&mut self, v: bool) {
+        self.is_authenticating = v;
+    }
+
+    pub fn set_current_screen(&mut self, screen: AppScreen) {
+        self.current_screen = screen;
+    }
+
+    pub fn set_error_message(&mut self, msg: String) {
+        self.error_message = msg;
+    }
+
+    pub fn set_recordings(&mut self, recordings: Option<RecordingSearchResponse>) {
+        self.recordings = recordings;
+    }
+
+    pub fn select_recording(&mut self, id: &str) {
+        self.selected_recordings.insert(id.to_string());
+    }
+
+    pub fn set_output_dir(&mut self, dir: &str) {
+        self.output_dir = dir.to_string();
+    }
+
+    pub fn set_credentials(&mut self, client_id: &str, client_secret: &str) {
+        self.client_id = client_id.to_string();
+        self.client_secret = client_secret.to_string();
+    }
+}

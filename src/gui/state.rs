@@ -1,0 +1,313 @@
+//! GUI状態の更新（メッセージ処理・進捗表示状態・ログ）
+//!
+//! バックグラウンド処理から届く `AppMessage` を状態へ反映するリデューサと、
+//! 進捗画面の表示状態 `DownloadView` を持つ。描画は行わない。
+
+use super::{AppScreen, LogEntry, LogLevel, ZoomDownloaderApp, DOWNLOAD_LOG_CAPACITY};
+use crate::messages::{AppMessage, DownloadProgressEvent, ErrorReport, OverallProgressSnapshot};
+
+/// ログエントリの最大保持件数（超えた分は古いものから捨てる）
+const LOG_ENTRY_CAPACITY: usize = 1000;
+
+/// 進捗画面の表示状態（型付き進捗イベントから導出する）
+#[derive(Debug, Clone, Default)]
+pub(in crate::gui) struct DownloadView {
+    /// 全体進捗
+    pub(in crate::gui) overall: OverallProgressSnapshot,
+    /// 進行中のファイル（開始順）: (ファイル名, 受信バイト, 総バイト)
+    pub(in crate::gui) active_files: Vec<(String, u64, Option<u64>)>,
+    /// 現在表示中のファイル（最後に開始・更新されたもの）
+    pub(in crate::gui) current_file: Option<String>,
+}
+
+impl DownloadView {
+    /// 進捗イベントを反映する
+    ///
+    /// # 事後条件
+    /// - 開始・進捗イベントのファイルが現在ファイルになる
+    /// - 終了（完了・スキップ・失敗）したファイルは進行中から外れ、現在ファイルは残りの最新のものになる
+    fn apply(&mut self, event: &DownloadProgressEvent) {
+        match event {
+            DownloadProgressEvent::FileStarted {
+                file_name,
+                total_bytes,
+            } => self.update_file(file_name, 0, *total_bytes),
+            DownloadProgressEvent::FileProgress {
+                file_name,
+                bytes_received,
+                total_bytes,
+            } => self.update_file(file_name, *bytes_received, *total_bytes),
+            DownloadProgressEvent::FileRetrying { file_name, .. } => {
+                let total = self
+                    .active_files
+                    .iter()
+                    .find(|(name, _, _)| name == file_name)
+                    .and_then(|(_, _, total)| *total);
+                self.update_file(file_name, 0, total);
+            }
+            DownloadProgressEvent::FileCompleted { file_name, .. }
+            | DownloadProgressEvent::FileSkipped { file_name, .. }
+            | DownloadProgressEvent::FileFailed { file_name, .. } => {
+                self.active_files.retain(|(name, _, _)| name != file_name);
+                if self.current_file.as_deref() == Some(file_name.as_str()) {
+                    self.current_file = self.active_files.last().map(|(name, _, _)| name.clone());
+                }
+            }
+            DownloadProgressEvent::Overall(snapshot) => self.overall = snapshot.clone(),
+            DownloadProgressEvent::Notice(_) => {}
+        }
+    }
+
+    /// ファイルの受信状況を更新し、現在ファイルにする
+    ///
+    /// # 事後条件
+    /// - file_name のエントリが (bytes, total) になり（なければ末尾に追加）、current_file == file_name
+    fn update_file(&mut self, file_name: &str, bytes: u64, total: Option<u64>) {
+        match self
+            .active_files
+            .iter_mut()
+            .find(|(name, _, _)| name == file_name)
+        {
+            Some(entry) => {
+                entry.1 = bytes;
+                entry.2 = total;
+            }
+            None => self
+                .active_files
+                .push((file_name.to_string(), bytes, total)),
+        }
+        self.current_file = Some(file_name.to_string());
+    }
+
+    /// 現在ファイルの (受信バイト, 総バイト)
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    pub(in crate::gui) fn current_entry(&self) -> Option<(u64, Option<u64>)> {
+        let current = self.current_file.as_deref()?;
+        self.active_files
+            .iter()
+            .find(|(name, _, _)| name == current)
+            .map(|(_, bytes, total)| (*bytes, *total))
+    }
+
+    /// 現在ファイルの進捗率（総バイト不明なら None）
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    pub(in crate::gui) fn current_fraction(&self) -> Option<f32> {
+        match self.current_entry()? {
+            (bytes, Some(total)) if total > 0 => {
+                Some((bytes as f64 / total as f64).min(1.0) as f32)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ZoomDownloaderApp {
+    /// ダウンロードログに1行追加する
+    ///
+    /// # 事後条件
+    /// - download_log.len() <= DOWNLOAD_LOG_CAPACITY（超えた分は古い行から捨てる）
+    pub(in crate::gui) fn push_download_log(&mut self, line: String) {
+        if self.download_log.len() >= DOWNLOAD_LOG_CAPACITY {
+            self.download_log.pop_front();
+        }
+        self.download_log.push_back(line);
+    }
+
+    /// 型付き進捗イベントを表示状態とログに反映する
+    ///
+    /// # 事後条件
+    /// - 進捗バー・現在ファイルが更新される
+    /// - 意味のあるイベント（開始・完了・失敗・スキップ・再試行・補足）のみログ1行とステータスになる
+    /// - 画面遷移はしない
+    fn apply_download_event(&mut self, event: DownloadProgressEvent) {
+        self.download_view.apply(&event);
+        if let Some(line) = event.log_line() {
+            self.status_message = line.clone();
+            self.push_download_log(line);
+        }
+    }
+
+    /// ダウンロード終了時の共通状態リセット
+    ///
+    /// # 事後条件
+    /// - ダウンロード中・一時停止・キャンセル中フラグが解除され、制御ハンドルが破棄される
+    /// - 進捗画面を表示中なら録画リスト画面へ戻る（ログは「ダウンロード」タブで引き続き確認できる）
+    fn finish_download(&mut self) {
+        self.is_downloading = false;
+        self.is_download_paused = false;
+        self.is_cancelling = false;
+        self.download_control = None;
+        self.download_view.active_files.clear();
+        self.download_view.current_file = None;
+        if self.current_screen == AppScreen::Progress {
+            self.current_screen = AppScreen::Recordings;
+        }
+    }
+
+    /// ログエントリを追加する
+    ///
+    /// # 事前条件
+    /// - level は有効なLogLevelである
+    /// - message は空でない文字列である
+    ///
+    /// # 事後条件
+    /// - 新しいログエントリがlog_entriesに追加される
+    /// - タイムスタンプが自動で設定される
+    pub(in crate::gui) fn add_log_entry(
+        &mut self,
+        level: LogLevel,
+        message: String,
+        details: Option<String>,
+    ) {
+        let entry = LogEntry {
+            timestamp: chrono::Local::now(),
+            level,
+            message,
+            details,
+        };
+        self.log_entries.push(entry);
+
+        // ログエントリ数制限（最大1000件）
+        if self.log_entries.len() > LOG_ENTRY_CAPACITY {
+            self.log_entries.remove(0);
+        }
+    }
+
+    /// 資格情報（Client ID / Secret）が編集されたときに設定済みフラグを更新する
+    ///
+    /// # 事後条件
+    /// - config_loaded == (client_id と client_secret がともに空でない)
+    pub fn on_credentials_edited(&mut self) {
+        self.config_loaded = !self.client_id.is_empty() && !self.client_secret.is_empty();
+    }
+
+    /// 受信済みのメッセージをすべて状態へ反映する
+    ///
+    /// # 副作用
+    /// - チャネルから受信済みメッセージを取り出す
+    ///
+    /// # 事後条件
+    /// - 受信済みメッセージが送信順に反映され、チャネルは空になる
+    pub(in crate::gui) fn process_messages(&mut self) {
+        while let Ok(msg) = self.receiver.try_recv() {
+            self.apply_message(msg);
+        }
+    }
+
+    /// メッセージ1件を状態へ反映する
+    ///
+    /// # 事後条件
+    /// - Error: 認証中・検索中・ダウンロード中の状態がすべて解除され、エラー画面になる
+    /// - DownloadComplete / DownloadCancelled: ダウンロード中の状態が解除される
+    fn apply_message(&mut self, msg: AppMessage) {
+        match msg {
+            AppMessage::AuthUrlGenerated(url) => {
+                self.auth_url = Some(url);
+                self.is_authenticating = true;
+                self.status_message =
+                    "Auth URL generated. Please complete authentication in browser.".to_string();
+            }
+            AppMessage::AuthComplete(session) => {
+                self.auth_session = Some(session);
+                self.is_authenticating = false;
+                self.auth_code.clear();
+                self.current_screen = AppScreen::Recordings;
+                self.status_message = "Authentication completed.".to_string();
+            }
+            AppMessage::SessionRestored(session) => {
+                if self.auth_session.is_none() && !self.is_authenticating {
+                    self.auth_session = Some(session);
+                    self.status_message = "Signed in using the saved session.".to_string();
+                    self.add_log_entry(
+                        LogLevel::Info,
+                        "Saved authentication session restored".to_string(),
+                        None,
+                    );
+                }
+            }
+            AppMessage::RecordingsLoaded(recordings) => {
+                self.recordings = Some(recordings);
+                self.is_searching = false;
+                self.status_message = if self.search_warning.is_some() {
+                    "Recordings loaded (with warnings).".to_string()
+                } else {
+                    "Recordings loaded.".to_string()
+                };
+            }
+            AppMessage::SearchWarning(warning) => {
+                self.add_log_entry(LogLevel::Warning, warning.clone(), None);
+                self.search_warning = Some(warning);
+            }
+            AppMessage::SearchProgress(msg) => {
+                self.status_message = msg;
+            }
+            AppMessage::DownloadProgress(event) => {
+                self.apply_download_event(event);
+            }
+            AppMessage::DownloadComplete(files) => {
+                let failed = self.download_view.overall.failed_files;
+                self.finish_download();
+                self.status_message = if failed > 0 {
+                    format!(
+                        "Download completed: {} files ({} failed)",
+                        files.len(),
+                        failed
+                    )
+                } else {
+                    format!("Download completed: {} files", files.len())
+                };
+                self.push_download_log(format!("Completed: Downloaded {} files", files.len()));
+            }
+            AppMessage::DownloadCancelled(files) => {
+                self.finish_download();
+                self.status_message = format!(
+                    "Download cancelled ({} files saved before cancel)",
+                    files.len()
+                );
+                self.push_download_log(format!(
+                    "Cancelled: {} files saved before cancel",
+                    files.len()
+                ));
+                self.add_log_entry(LogLevel::Warning, "Download cancelled".to_string(), None);
+            }
+            AppMessage::LogExported(filepath) => {
+                self.add_log_entry(
+                    LogLevel::Info,
+                    format!("Log exported to: {}", filepath),
+                    None,
+                );
+                self.status_message = format!("Log exported successfully: {}", filepath);
+            }
+            AppMessage::Error(report) => {
+                let ErrorReport {
+                    message: err,
+                    kind,
+                    retry,
+                } = report;
+                self.is_authenticating = false;
+                if self.is_downloading {
+                    self.finish_download();
+                }
+                self.is_searching = false;
+                self.error_kind = kind;
+                self.error_retry = retry;
+                self.error_message = err.clone();
+                self.error_details = format!(
+                    "Timestamp: {}",
+                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+                );
+                self.current_screen = AppScreen::Error;
+                self.status_message = format!("Error: {}", err);
+                self.add_log_entry(
+                    LogLevel::Error,
+                    err,
+                    Some("Application error occurred".to_string()),
+                );
+            }
+        }
+    }
+}

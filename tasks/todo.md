@@ -12,7 +12,7 @@
   - [x] 安全なダウンロード（`.part`、完了済みスキップ、バックオフ、401/403/404 は再試行しない）
 - [x] Phase 2: 認証とトークン（PKCE/state、リフレッシュ、Bearer ヘッダー、シークレット保存）
 - [x] Phase 3: 動いていない UI（進捗、一時停止/キャンセル、メモリ・CPU、要約 API 再試行）
-- [ ] Phase 4: デッドコード削除、依存の整理と更新、`gui.rs` 分割
+- [x] Phase 4: デッドコード削除、依存の整理と更新、`gui.rs` 分割
 - [ ] Phase 5: リポジトリ整理、CI、テスト、ドキュメント
 
 ## 未検証の前提
@@ -57,3 +57,15 @@
   - エラー画面の「リトライ」が検索・ダウンロード・認証を再実行する
   - `meeting:read` がない場合、検索 1 回につき警告が 1 件出る
 - 残課題: 検索はキャンセルできない。ワーカーがパニックするとバッチが止まる（従来どおり）。Zoom が「要約なし」で返すのは 404 のみと仮定している。`RealRecordingService` の API ベース URL が固定のため、403 警告と要約フォールバックの通しテストがない。
+
+### Phase 4（2026-12-13 完了）
+
+- 検証: fmt / clippy / `cargo test --all-features`（154 件）/ `cargo build` がすべて成功。
+- デッドコード削除（integration / recording / ui / config コンポーネント）、未使用依存の削除、`winapi` → `windows` への統一。
+- 依存更新: reqwest 0.13、oauth2 5、eframe/egui 0.32、thiserror 2、toml 1、aes-gcm 0.11、windows 0.101 ほか。egui 0.33 以降は rustc 1.88 が必要なため見送り。`rust-version` は 1.87。
+- `gui.rs` を `src/gui/`（theme / state / actions / config_io / screens/*）と `src/messages.rs` に分割し、services → gui の依存を解消。tokio ランタイムは `ServiceRuntime` で共有。
+- ワーカーのパニックでバッチが止まる問題を修正（GUI にエラーを通知）。
+- ロックファイルの更新は `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update -p <crate>` で行うこと（付けないと rustc 1.87 でビルドできない版が選ばれる）。
+- `cargo audit`: 残る脆弱性は quick-xml 0.38.4 の 2 件（RUSTSEC-2026-0194 / 0195）。Linux のアクセシビリティ層経由で、Windows ビルドには含まれない。上流の更新待ち。
+- 手動確認が必要: 実 GUI の表示（フォント、テーマ、URL コピー、ファイル単位のプログレスバー）、ダウンロード中にウィンドウを閉じて即終了すること、新しい TLS 構成（OS 証明書ストア）での Zoom へのログイン、旧ビルドが作成した `encryption.key` の読み込み。
+- 残課題: 新規ビルドで `aws-lc-sys` の C コンパイルが一時的に失敗することがある（再実行で成功）。

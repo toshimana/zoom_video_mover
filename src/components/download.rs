@@ -353,6 +353,8 @@ pub enum DownloadEvent {
     TaskFailed { task_id: String, error: String },
     /// キャンセルにより中断または未開始のまま終了
     TaskCancelled { task_id: String },
+    /// ワーカーがパニックで停止した（処理中だったタスクの終端イベントは届かない）
+    WorkerPanicked { worker_id: usize, message: String },
 }
 
 /// ダウンロード実行コンポーネント
@@ -375,6 +377,24 @@ pub struct DownloadComponent {
     control: DownloadControl,
     /// リトライ待機（指数バックオフ）の基準値
     retry_base_delay: Duration,
+    /// 起動したワーカータスクの中断ハンドル（破棄時に中断する）
+    workers: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl Drop for DownloadComponent {
+    /// 起動したワーカーを中断する
+    ///
+    /// ランタイムは複数の操作で共有されるため、コンポーネントの寿命を超えて
+    /// ワーカーが動き続けないようにする（中断されたダウンロードの .part は次回の開始時に作り直される）。
+    ///
+    /// # 事後条件
+    /// - start_downloads() で起動した全ワーカーに中断が要求される（ブロックしない）
+    fn drop(&mut self) {
+        let workers = self.workers.get_mut().unwrap_or_else(|e| e.into_inner());
+        for worker in workers.drain(..) {
+            worker.abort();
+        }
+    }
 }
 
 /// ワーカーが共有する実行時コンテキスト
@@ -425,6 +445,7 @@ impl DownloadComponent {
             token_provider: None,
             control: DownloadControl::new(),
             retry_base_delay: RETRY_BASE_DELAY,
+            workers: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -554,6 +575,8 @@ impl DownloadComponent {
     ///
     /// # 事後条件
     /// - ダウンロードワーカーが起動される
+    /// - ワーカーがパニックした場合は DownloadEvent::WorkerPanicked が送信される
+    ///   （受信側が終端イベントを待ち続けて停止しないようにするため）
     pub async fn start_downloads(&self) -> AppResult<()> {
         let concurrent_downloads = self.config.concurrent_downloads;
         let ctx = WorkerContext {
@@ -568,10 +591,25 @@ impl DownloadComponent {
             retry_base_delay: self.retry_base_delay,
         };
 
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         for worker_id in 0..concurrent_downloads {
             let ctx = ctx.clone();
+            let worker = tokio::spawn(Self::download_worker(worker_id, ctx.clone()));
+            workers.push(worker.abort_handle());
+            // ワーカーの終了を監視し、パニックを JoinError として検出する（中断はパニックではない）
             tokio::spawn(async move {
-                Self::download_worker(worker_id, ctx).await;
+                if let Err(e) = worker.await {
+                    if e.is_panic() {
+                        let payload = e.into_panic();
+                        let message = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string());
+                        log::error!("Download worker {} panicked: {}", worker_id, message);
+                        ctx.emit(DownloadEvent::WorkerPanicked { worker_id, message });
+                    }
+                }
             });
         }
 

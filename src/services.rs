@@ -6,7 +6,7 @@
 use crate::components::api::RecordingSearchResponse;
 use crate::components::auth::TokenProvider;
 use crate::components::download::DownloadControl;
-use crate::gui::UiSender;
+use crate::messages::UiSender;
 use crate::Config;
 use std::sync::Arc;
 

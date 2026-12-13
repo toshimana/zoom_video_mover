@@ -1,0 +1,469 @@
+//! ユーザー操作に対応するアクション
+//!
+//! 認証・検索・ダウンロードのバックグラウンド起動、
+//! ダウンロードの一時停止・再開・キャンセル、エラーからのリトライ、ログ出力を扱う。
+//! 外部とのやり取りはすべて `AppServices` 経由で行う。
+
+use super::state::DownloadView;
+use super::{AppScreen, LogLevel, ZoomDownloaderApp};
+use crate::components::download::DownloadControl;
+use crate::messages::{AppMessage, ErrorKind, ErrorReport, RetryAction, UiSender};
+use crate::services::DownloadOutcome;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+use std::thread;
+
+/// パニックのペイロードから表示用メッセージを取り出す
+///
+/// # 不変条件
+/// - 純粋関数
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// バックグラウンド処理を別スレッドで実行し、結果をGUIへ送る
+///
+/// 処理がパニックしてもGUIが処理中の状態に取り残されないよう、スレッド境界でパニックを捕捉し
+/// `AppMessage::Error` に変換して送る（Error を受けると検索中・ダウンロード中等の状態が解除される）。
+///
+/// # 副作用
+/// - スレッドを1つ起動する。op の戻り値（Some の場合）またはパニック時のエラーを sender に送る
+///
+/// # 事後条件
+/// - op が戻れば、その戻り値（Some）がちょうど1回送られる
+/// - op がパニックすれば、"<context>: internal error: <panic message>" のエラーが retry 付きで1回送られる
+fn spawn_guarded<F>(sender: UiSender, context: &'static str, retry: Option<RetryAction>, op: F)
+where
+    F: FnOnce(&UiSender) -> Option<AppMessage> + Send + 'static,
+{
+    thread::spawn(
+        move || match panic::catch_unwind(AssertUnwindSafe(|| op(&sender))) {
+            Ok(Some(message)) => {
+                sender.send(message);
+            }
+            Ok(None) => {}
+            Err(payload) => {
+                let detail = panic_message(payload.as_ref());
+                log::error!("{}: background operation panicked: {}", context, detail);
+                sender.send(AppMessage::Error(ErrorReport {
+                    message: format!("{}: internal error: {}", context, detail),
+                    kind: ErrorKind::General,
+                    retry,
+                }));
+            }
+        },
+    );
+}
+
+impl ZoomDownloaderApp {
+    /// ダウンロードを一時停止する
+    ///
+    /// # 副作用
+    /// - ワーカーへ一時停止を通知する（実行中のファイルは次のチャンクで書き込みを止め、新しいファイルは開始しない）
+    ///
+    /// # 事後条件
+    /// - ダウンロード中かつ未停止・未キャンセルの場合のみ is_download_paused = true
+    pub fn pause_download(&mut self) {
+        if self.is_downloading && !self.is_download_paused && !self.is_cancelling {
+            if let Some(control) = &self.download_control {
+                control.pause();
+            }
+            self.is_download_paused = true;
+            self.status_message = "Download paused by user".to_string();
+            self.push_download_log("Paused".to_string());
+            self.add_log_entry(
+                LogLevel::Info,
+                "Download paused".to_string(),
+                Some("User requested pause".to_string()),
+            );
+        }
+    }
+
+    /// ダウンロードを再開する
+    ///
+    /// # 副作用
+    /// - ワーカーへ再開を通知する
+    ///
+    /// # 事後条件
+    /// - 一時停止中かつ未キャンセルの場合のみ is_download_paused = false
+    pub fn resume_download(&mut self) {
+        if self.is_downloading && self.is_download_paused && !self.is_cancelling {
+            if let Some(control) = &self.download_control {
+                control.resume();
+            }
+            self.is_download_paused = false;
+            self.status_message = "Download resumed".to_string();
+            self.push_download_log("Resumed".to_string());
+            self.add_log_entry(
+                LogLevel::Info,
+                "Download resumed".to_string(),
+                Some("User requested resume".to_string()),
+            );
+        }
+    }
+
+    /// ダウンロードをキャンセルする
+    ///
+    /// # 副作用
+    /// - ワーカーへキャンセルを通知する（実行中のダウンロードは中断され .part は削除、未開始のファイルは開始しない）
+    ///
+    /// # 事後条件
+    /// - is_cancelling = true。ワーカー停止後に DownloadCancelled を受けて is_downloading = false になる
+    pub fn cancel_download(&mut self) {
+        if self.is_downloading && !self.is_cancelling {
+            if let Some(control) = &self.download_control {
+                control.cancel();
+            }
+            self.is_cancelling = true;
+            self.is_download_paused = false;
+            self.status_message = "Cancelling download...".to_string();
+            self.push_download_log("Cancelling...".to_string());
+            self.add_log_entry(
+                LogLevel::Warning,
+                "Download cancel requested".to_string(),
+                Some("User requested cancellation".to_string()),
+            );
+        }
+    }
+
+    /// エラー画面から、失敗した操作を再実行する
+    ///
+    /// # 事後条件
+    /// - error_retry が Some の場合: エラー表示を消し、対応する操作を再実行する
+    ///   （認可コード交換は入力済みのコードで再送信する）
+    /// - None の場合: 何もしない
+    pub fn retry_last_operation(&mut self) {
+        let Some(action) = self.error_retry.take() else {
+            return;
+        };
+        self.error_message.clear();
+        self.error_details.clear();
+        match action {
+            RetryAction::GenerateAuthUrl => {
+                self.current_screen = AppScreen::Auth;
+                self.start_authentication();
+            }
+            RetryAction::ExchangeToken => {
+                self.current_screen = AppScreen::Auth;
+                self.is_authenticating = self.auth_url.is_some();
+                if self.is_authenticating && !self.auth_code.is_empty() {
+                    self.complete_authentication();
+                }
+            }
+            RetryAction::FetchRecordings => {
+                self.current_screen = AppScreen::Recordings;
+                self.fetch_recordings();
+            }
+            RetryAction::Download => {
+                self.current_screen = AppScreen::Recordings;
+                self.start_download();
+            }
+        }
+    }
+
+    /// 録画データを取得する（サービス経由・バックグラウンド）
+    ///
+    /// # 副作用
+    /// - 日付が妥当かつ認証済みなら、別スレッドで検索を開始する
+    ///
+    /// # 事後条件
+    /// - 日付が不正ならステータスにエラーを表示し、検索しない
+    /// - 検索開始時は is_searching = true。終了時は RecordingsLoaded / Error のいずれかが届く
+    pub(in crate::gui) fn fetch_recordings(&mut self) {
+        // 日付バリデーション
+        let from_parsed = chrono::NaiveDate::parse_from_str(&self.from_date, "%Y-%m-%d");
+        let to_parsed = chrono::NaiveDate::parse_from_str(&self.to_date, "%Y-%m-%d");
+
+        match (from_parsed, to_parsed) {
+            (Err(_), _) => {
+                self.status_message = "エラー: 開始日の形式が不正です (YYYY-MM-DD)".to_string();
+                return;
+            }
+            (_, Err(_)) => {
+                self.status_message = "エラー: 終了日の形式が不正です (YYYY-MM-DD)".to_string();
+                return;
+            }
+            (Ok(from), Ok(to)) if from > to => {
+                self.status_message = "エラー: 開始日は終了日以前にしてください".to_string();
+                return;
+            }
+            _ => {} // OK
+        }
+
+        if let Some(session) = &self.auth_session {
+            self.is_searching = true;
+            self.search_warning = None;
+            self.status_message = "録画を検索中...".to_string();
+
+            let session = Arc::clone(session);
+            let from_date = self.from_date.clone();
+            let to_date = self.to_date.clone();
+            let recording_service = Arc::clone(&self.services.recording_service);
+
+            const CONTEXT: &str = "Failed to fetch recordings";
+            const RETRY: Option<RetryAction> = Some(RetryAction::FetchRecordings);
+            spawn_guarded(self.ui_sender(), CONTEXT, RETRY, move |sender| {
+                Some(
+                    match recording_service.get_recordings(
+                        session,
+                        "me",
+                        &from_date,
+                        &to_date,
+                        sender.clone(),
+                    ) {
+                        Ok(recordings) => AppMessage::RecordingsLoaded(recordings),
+                        Err(e) => AppMessage::Error(ErrorReport::from_error(CONTEXT, &*e, RETRY)),
+                    },
+                )
+            });
+        }
+    }
+
+    /// 認証開始（サービス経由・バックグラウンド）
+    ///
+    /// # 事後条件
+    /// - AuthUrlGenerated / Error のいずれかが届く
+    pub(in crate::gui) fn start_authentication(&mut self) {
+        let client_id = self.client_id.clone();
+        let client_secret = self.client_secret.clone();
+        let auth_service = Arc::clone(&self.services.auth_service);
+
+        const CONTEXT: &str = "Auth URL generation error";
+        const RETRY: Option<RetryAction> = Some(RetryAction::GenerateAuthUrl);
+        spawn_guarded(self.ui_sender(), CONTEXT, RETRY, move |_| {
+            Some(
+                match auth_service.generate_auth_url(&client_id, &client_secret) {
+                    Ok(url) => AppMessage::AuthUrlGenerated(url),
+                    Err(e) => AppMessage::Error(ErrorReport::from_error(CONTEXT, &*e, RETRY)),
+                },
+            )
+        });
+    }
+
+    /// 保存済みトークンから認証セッションを復元する（サービス経由・バックグラウンド）
+    ///
+    /// # 副作用
+    /// - 別スレッドで保存済みトークンを読み込み、あれば SessionRestored を送信する
+    ///
+    /// # 事後条件
+    /// - 未認証かつ資格情報が入力済みの場合のみ復元を試みる。失敗はログのみ（画面遷移しない）
+    pub(in crate::gui) fn restore_session(&mut self) {
+        if self.auth_session.is_some()
+            || self.is_authenticating
+            || self.client_id.is_empty()
+            || self.client_secret.is_empty()
+        {
+            return;
+        }
+        let client_id = self.client_id.clone();
+        let client_secret = self.client_secret.clone();
+        let sender = self.ui_sender();
+        let auth_service = Arc::clone(&self.services.auth_service);
+
+        thread::spawn(
+            move || match auth_service.restore_session(&client_id, &client_secret) {
+                Ok(Some(session)) => {
+                    sender.send(AppMessage::SessionRestored(session));
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!("Failed to restore saved session: {}", e),
+            },
+        );
+    }
+
+    /// サインアウト（保存済みトークンを削除し、認証状態をリセット）
+    ///
+    /// # 事後条件
+    /// - auth_session / auth_url / auth_code がクリアされる
+    pub(in crate::gui) fn sign_out(&mut self) {
+        if let Err(e) = self.services.auth_service.sign_out() {
+            self.add_log_entry(
+                LogLevel::Warning,
+                format!("Failed to delete saved session: {}", e),
+                None,
+            );
+        }
+        self.auth_session = None;
+        self.auth_url = None;
+        self.auth_code.clear();
+        self.is_authenticating = false;
+    }
+
+    /// 認証完了（サービス経由・バックグラウンド）
+    ///
+    /// # 事後条件
+    /// - AuthComplete / Error のいずれかが届く
+    pub(in crate::gui) fn complete_authentication(&mut self) {
+        let client_id = self.client_id.clone();
+        let client_secret = self.client_secret.clone();
+        let auth_code = self.auth_code.clone();
+        let auth_service = Arc::clone(&self.services.auth_service);
+
+        const CONTEXT: &str = "Token acquisition error";
+        const RETRY: Option<RetryAction> = Some(RetryAction::ExchangeToken);
+        spawn_guarded(self.ui_sender(), CONTEXT, RETRY, move |_| {
+            Some(
+                match auth_service.exchange_code_for_token(&client_id, &client_secret, &auth_code) {
+                    Ok(session) => AppMessage::AuthComplete(session),
+                    Err(e) => AppMessage::Error(ErrorReport::from_error(CONTEXT, &*e, RETRY)),
+                },
+            )
+        });
+    }
+
+    /// ダウンロード開始（サービス経由）
+    ///
+    /// # 副作用
+    /// - バックグラウンドスレッドでダウンロードを開始する
+    ///
+    /// # 事前条件
+    /// - 認証済みかつ録画リスト取得済み、ダウンロード中でない
+    ///
+    /// # 事後条件
+    /// - 進捗表示・ログがリセットされ、進捗画面へ1回だけ切り替わる
+    /// - 終了時は DownloadComplete / DownloadCancelled / Error のいずれかが届く
+    ///   （ダウンロード処理がパニックした場合も Error が届き、ダウンロード中の状態は解除される）
+    pub fn start_download(&mut self) {
+        if self.is_downloading {
+            return;
+        }
+        if let (Some(session), Some(recordings)) = (&self.auth_session, &self.recordings) {
+            let session = Arc::clone(session);
+            let recordings = recordings.clone();
+            let output_dir = self.output_dir.clone();
+            let selected: Vec<String> = self.selected_recordings.iter().cloned().collect();
+            let download_service = Arc::clone(&self.services.download_service);
+            let control = DownloadControl::new();
+
+            self.is_downloading = true;
+            self.is_download_paused = false;
+            self.is_cancelling = false;
+            self.download_control = Some(control.clone());
+            self.download_log.clear();
+            self.download_view = DownloadView::default();
+            self.status_message = "Starting download...".to_string();
+            self.current_screen = AppScreen::Progress;
+
+            const CONTEXT: &str = "Download error";
+            const RETRY: Option<RetryAction> = Some(RetryAction::Download);
+            spawn_guarded(self.ui_sender(), CONTEXT, RETRY, move |sender| {
+                Some(
+                    match download_service.download_files(
+                        session,
+                        &recordings,
+                        &selected,
+                        &output_dir,
+                        sender.clone(),
+                        control.clone(),
+                    ) {
+                        Ok(DownloadOutcome::Completed(files)) => {
+                            AppMessage::DownloadComplete(files)
+                        }
+                        Ok(DownloadOutcome::Cancelled(files)) => {
+                            AppMessage::DownloadCancelled(files)
+                        }
+                        // キャンセル後の失敗はキャンセルとして扱う
+                        Err(_) if control.is_cancelled() => AppMessage::DownloadCancelled(vec![]),
+                        Err(e) => AppMessage::Error(ErrorReport::from_error(CONTEXT, &*e, RETRY)),
+                    },
+                )
+            });
+        }
+    }
+
+    /// ログをファイルにエクスポートする
+    ///
+    /// # 事前条件
+    /// - output_dir が有効なディレクトリパスである
+    ///
+    /// # 事後条件
+    /// - ログファイルが指定ディレクトリに作成される
+    /// - 成功時はファイルパスが返される
+    fn export_logs(&self) -> Result<String, String> {
+        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let filename = format!("zoom_video_mover_log_{}.txt", timestamp);
+        let filepath = std::path::Path::new(&self.output_dir).join(&filename);
+
+        let mut log_content = String::new();
+        log_content.push_str("=== Zoom Video Mover Log Export ===\n");
+        log_content.push_str(&format!(
+            "Export Time: {}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        ));
+        log_content.push_str(&format!("Total Entries: {}\n", self.log_entries.len()));
+        log_content.push_str("=====================================\n\n");
+
+        for entry in &self.log_entries {
+            log_content.push_str(&format!(
+                "[{}] {} - {}\n",
+                entry.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                match entry.level {
+                    LogLevel::Info => "INFO ",
+                    LogLevel::Warning => "WARN ",
+                    LogLevel::Error => "ERROR",
+                    LogLevel::Debug => "DEBUG",
+                },
+                entry.message
+            ));
+
+            if let Some(details) = &entry.details {
+                log_content.push_str(&format!("  Details: {}\n", details));
+            }
+            log_content.push('\n');
+        }
+
+        // 現在のアプリ状態も追加
+        log_content.push_str("\n=== Current Application State ===\n");
+        log_content.push_str(&format!("Current Screen: {:?}\n", self.current_screen));
+        log_content.push_str(&format!("Config Loaded: {}\n", self.config_loaded));
+        log_content.push_str(&format!("Is Authenticating: {}\n", self.is_authenticating));
+        log_content.push_str(&format!("Is Downloading: {}\n", self.is_downloading));
+        log_content.push_str(&format!(
+            "Is Download Paused: {}\n",
+            self.is_download_paused
+        ));
+        log_content.push_str(&format!(
+            "Access Token Present: {}\n",
+            self.auth_session.is_some()
+        ));
+        log_content.push_str(&format!(
+            "Selected Recordings: {}\n",
+            self.selected_recordings.len()
+        ));
+        log_content.push_str(&format!(
+            "Progress: {:.1}%\n",
+            self.download_view.overall.fraction() * 100.0
+        ));
+
+        match std::fs::write(&filepath, log_content) {
+            Ok(_) => Ok(filepath.to_string_lossy().to_string()),
+            Err(e) => Err(format!("Failed to write log file: {}", e)),
+        }
+    }
+
+    /// ログをエクスポートし、結果をメッセージとして送る（エラー画面の「ログ出力」）
+    ///
+    /// # 副作用
+    /// - ログファイルを書き込み、LogExported または Error を送信する
+    pub(in crate::gui) fn export_logs_and_notify(&self) {
+        let sender = self.ui_sender();
+        match self.export_logs() {
+            Ok(filepath) => {
+                sender.send(AppMessage::LogExported(filepath));
+            }
+            Err(error_msg) => {
+                sender.send(AppMessage::Error(ErrorReport {
+                    message: format!("Failed to export log: {}", error_msg),
+                    kind: ErrorKind::FileSystem,
+                    retry: None,
+                }));
+            }
+        }
+    }
+}

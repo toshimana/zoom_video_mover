@@ -1,17 +1,21 @@
 use super::helpers::{create_test_app, mock_services, test_session};
+use std::sync::Arc;
 /// 状態遷移テスト
 ///
 /// mpscチャネル経由でAppMessageを送信し、
 /// process_messages_for_test()後の状態を検証する。
 use std::time::{Duration, Instant};
 use zoom_video_mover_lib::components::api::{MeetingRecording, RecordingFile, RecordingFileType};
+use zoom_video_mover_lib::components::auth::TokenProvider;
 use zoom_video_mover_lib::components::download::DownloadControl;
 use zoom_video_mover_lib::errors::AppError;
 use zoom_video_mover_lib::gui::{
     AppMessage, AppScreen, DownloadProgressEvent, ErrorKind, ErrorReport, OverallProgressSnapshot,
     RetryAction, UiSender, ZoomDownloaderApp, DOWNLOAD_LOG_CAPACITY,
 };
-use zoom_video_mover_lib::services::{DownloadOutcome, MockDownloadService};
+use zoom_video_mover_lib::services::{
+    DownloadOutcome, DownloadService, MockDownloadService, RecordingService,
+};
 use zoom_video_mover_lib::RecordingSearchResponse;
 
 fn progress(event: DownloadProgressEvent) -> AppMessage {
@@ -662,4 +666,103 @@ fn st024_search_warning_is_kept_once() {
 
     assert_eq!(app.search_warning(), Some("403"));
     assert!(app.status_message().contains("with warnings"));
+}
+
+/// ダウンロード処理の途中でパニックするダウンロードサービス（パニック注入用）
+struct PanickingDownloadService;
+
+impl DownloadService for PanickingDownloadService {
+    fn download_files(
+        &self,
+        _token_provider: Arc<dyn TokenProvider>,
+        _recordings: &RecordingSearchResponse,
+        _selected_recordings: &[String],
+        _output_dir: &str,
+        sender: UiSender,
+        _control: DownloadControl,
+    ) -> Result<DownloadOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        sender.send(progress(DownloadProgressEvent::FileStarted {
+            file_name: "a.mp4".to_string(),
+            total_bytes: Some(10),
+        }));
+        panic!("injected download panic");
+    }
+}
+
+/// 検索の途中でパニックする録画取得サービス（パニック注入用）
+struct PanickingRecordingService;
+
+impl RecordingService for PanickingRecordingService {
+    fn get_recordings(
+        &self,
+        _token_provider: Arc<dyn TokenProvider>,
+        _user_id: &str,
+        _from_date: &str,
+        _to_date: &str,
+        _progress_sender: UiSender,
+    ) -> Result<RecordingSearchResponse, Box<dyn std::error::Error + Send + Sync>> {
+        panic!("injected search panic");
+    }
+}
+
+/// ST-025: ダウンロード処理がパニックしてもエラーが届き、ダウンロード中の状態から抜けること
+#[test]
+fn st025_download_panic_reports_error_and_leaves_downloading() {
+    let mut services = mock_services();
+    services.download_service = Arc::new(PanickingDownloadService);
+    let mut app = ZoomDownloaderApp::new_with_services(services);
+    app.set_auth_session(Some(test_session("token")));
+    app.set_recordings(Some(one_recording()));
+    app.select_recording("uuid-1");
+    app.set_output_dir("unused-by-mock");
+
+    app.start_download();
+    assert!(app.is_downloading());
+    pump_until(&mut app, |a| a.current_screen() == &AppScreen::Error);
+
+    assert!(!app.is_downloading());
+    assert!(!app.is_download_paused());
+    assert!(!app.is_cancelling());
+    assert_eq!(app.current_file(), None);
+    assert!(
+        app.error_message().contains("Download error")
+            && app.error_message().contains("injected download panic"),
+        "{}",
+        app.error_message()
+    );
+    assert_eq!(app.error_retry(), Some(RetryAction::Download));
+}
+
+/// ST-026: 検索処理がパニックしてもエラーが届き、検索中の状態から抜けること
+#[test]
+fn st026_search_panic_reports_error_and_leaves_searching() {
+    let mut services = mock_services();
+    services.recording_service = Arc::new(PanickingRecordingService);
+    let mut app = ZoomDownloaderApp::new_with_services(services);
+    app.set_auth_session(Some(test_session("token")));
+    app.set_current_screen(AppScreen::Recordings);
+    // 録画リスト画面を1回描画して検索期間の既定値を入れる
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+
+    // 検索の失敗をリトライする経路で検索を開始する
+    app.sender()
+        .send(AppMessage::Error(ErrorReport {
+            message: "previous failure".to_string(),
+            kind: ErrorKind::Network,
+            retry: Some(RetryAction::FetchRecordings),
+        }))
+        .unwrap();
+    app.process_messages_for_test();
+    app.retry_last_operation();
+    assert!(app.is_searching());
+    pump_until(&mut app, |a| a.current_screen() == &AppScreen::Error);
+
+    assert!(!app.is_searching());
+    assert!(
+        app.error_message().contains("injected search panic"),
+        "{}",
+        app.error_message()
+    );
+    assert_eq!(app.error_retry(), Some(RetryAction::FetchRecordings));
 }

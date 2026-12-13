@@ -3,12 +3,18 @@
 //! # アーキテクチャ構成
 //! - components: ビジネスロジック・コンポーネント層
 //! - errors: 統一エラーハンドリング層
+//! - messages: GUIとサービス層の間でやり取りするメッセージ型（中立層）
+//! - services / services_impl: サービス層（外部依存の抽象と本番実装）
 //! - gui: プレゼンテーション層
 //! - windows_console: プラットフォーム固有処理層
+//!
+//! 依存方向は gui -> services -> components。services は gui に依存しない
+//! （両者が使うメッセージ型は messages に置く）。
 
 pub mod components;
 pub mod errors;
 pub mod gui;
+pub mod messages;
 pub mod services;
 pub mod services_impl;
 pub mod windows_console;
@@ -20,7 +26,8 @@ pub use components::api::{
 };
 pub use components::auth::{AuthToken, OAuthConfig};
 pub use errors::{AppError, AppResult};
-pub use gui::{AppMessage, ZoomDownloaderApp};
+pub use gui::ZoomDownloaderApp;
+pub use messages::AppMessage;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

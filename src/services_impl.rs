@@ -1,7 +1,9 @@
 //! 本番用サービス実装
 //!
 //! services.rsで定義されたtraitの本番実装。
-//! 既存のgui.rsにハードコードされていた外部呼び出しをラップする。
+//! 外部呼び出し（設定ファイル・OAuth・Zoom API・ダウンロード・ブラウザ）をラップする。
+//! プレゼンテーション層には依存せず、GUIへの通知は `crate::messages` の型で行う。
+//! 非同期処理は共有の `ServiceRuntime` 上で実行する。
 
 use crate::components::api::{
     ApiComponent, ApiConfig, MeetingRecording, MeetingSummaryLookup, RecordingFile,
@@ -15,7 +17,7 @@ use crate::components::download::{
     DownloadComponent, DownloadConfig, DownloadControl, DownloadEvent,
 };
 use crate::components::{ComponentLifecycle, Configurable};
-use crate::gui::{AppMessage, DownloadProgressEvent, OverallProgressSnapshot, UiSender};
+use crate::messages::{AppMessage, DownloadProgressEvent, OverallProgressSnapshot, UiSender};
 use crate::services::{
     AuthService, BrowserLauncher, ConfigService, DownloadOutcome, DownloadService, RecordingService,
 };
@@ -32,6 +34,76 @@ type ServiceError = Box<dyn std::error::Error + Send + Sync>;
 
 /// OAuthリダイレクトURI（手動コピー方式。ローカルでの待受は行わない）
 const OAUTH_REDIRECT_URI: &str = "http://localhost:8080/callback";
+
+/// サービス層で共有する tokio マルチスレッドランタイム
+///
+/// サービスのメソッドはGUIが起動したワーカースレッド（非 async コンテキスト）から呼ばれ、
+/// このランタイム上で非同期処理を完了まで実行する（操作ごとにランタイムを作らない）。
+/// 破棄時は `shutdown_background` で停止するため、処理中のタスクがあっても破棄はブロックしない。
+///
+/// # 不変条件
+/// - runtime は Drop されるまで常に Some
+pub struct ServiceRuntime {
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl std::fmt::Debug for ServiceRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceRuntime").finish_non_exhaustive()
+    }
+}
+
+impl ServiceRuntime {
+    /// マルチスレッドランタイムを起動する
+    ///
+    /// # 副作用
+    /// - ワーカースレッド（CPUコア数）を起動する
+    ///
+    /// # 事後条件
+    /// - IO・タイマーが有効なランタイムを保持する。起動できなければ Err
+    pub fn new() -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("zvm-service")
+            .build()?;
+        Ok(Self {
+            runtime: Some(runtime),
+        })
+    }
+
+    /// 非同期処理を完了まで実行し、結果を返す（呼び出し元スレッドをブロックする）
+    ///
+    /// # 事前条件
+    /// - 非 async コンテキスト（tokio ランタイム外のスレッド）から呼ぶ
+    ///
+    /// # 事後条件
+    /// - ランタイム内から呼ばれた場合はパニックせず Err を返す（ランタイムの入れ子を防ぐ）
+    /// - それ以外は future の出力を Ok で返す
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> Result<F::Output, ServiceError> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(
+                "Service operations must not be called from within an async runtime context".into(),
+            );
+        }
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| -> ServiceError { "Service runtime has been shut down".into() })?;
+        Ok(runtime.block_on(future))
+    }
+}
+
+impl Drop for ServiceRuntime {
+    /// ランタイムを停止する（処理中のタスクの終了を待たない）
+    ///
+    /// # 事後条件
+    /// - 呼び出し元をブロックしない。残ったタスクは次の await 地点で破棄される
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
 
 /// 本番用設定サービス
 pub struct RealConfigService;
@@ -78,12 +150,8 @@ pub struct RealAuthService {
     endpoints: Option<(String, String)>,
     /// 認可URL生成から交換までの状態
     pending: Mutex<Option<PendingAuth>>,
-}
-
-impl Default for RealAuthService {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// 非同期処理を実行する共有ランタイム
+    runtime: Arc<ServiceRuntime>,
 }
 
 impl RealAuthService {
@@ -91,11 +159,13 @@ impl RealAuthService {
     ///
     /// # 事後条件
     /// - 進行中の認証フローなしのインスタンスが返される
-    pub fn new() -> Self {
+    /// - 非同期処理は runtime 上で実行される
+    pub fn new(runtime: Arc<ServiceRuntime>) -> Self {
         Self {
             storage_dir: None,
             endpoints: None,
             pending: Mutex::new(None),
+            runtime,
         }
     }
 
@@ -104,6 +174,7 @@ impl RealAuthService {
     /// # 事後条件
     /// - トークン・キーは storage_dir に保存され、OAuth通信は指定エンドポイントに行われる
     pub fn with_storage_dir_and_endpoints(
+        runtime: Arc<ServiceRuntime>,
         storage_dir: impl Into<PathBuf>,
         auth_url: impl Into<String>,
         token_url: impl Into<String>,
@@ -112,6 +183,7 @@ impl RealAuthService {
             storage_dir: Some(storage_dir.into()),
             endpoints: Some((auth_url.into(), token_url.into())),
             pending: Mutex::new(None),
+            runtime,
         }
     }
 
@@ -136,10 +208,6 @@ impl RealAuthService {
         }
     }
 
-    fn runtime() -> Result<tokio::runtime::Runtime, ServiceError> {
-        tokio::runtime::Runtime::new().map_err(|e| -> ServiceError { Box::new(e) })
-    }
-
     fn lock_pending(&self) -> std::sync::MutexGuard<'_, Option<PendingAuth>> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -152,7 +220,7 @@ impl AuthService for RealAuthService {
         client_secret: &str,
     ) -> Result<String, ServiceError> {
         let mut component = self.build_component(client_id, client_secret);
-        Self::runtime()?.block_on(component.initialize())?;
+        self.runtime.block_on(component.initialize())??;
         let (auth_url, state_id) = component.generate_auth_url()?;
         *self.lock_pending() = Some(PendingAuth {
             component,
@@ -184,11 +252,11 @@ impl AuthService for RealAuthService {
             );
         }
 
-        let result = Self::runtime()?.block_on(component.exchange_code_for_token(
+        let result = self.runtime.block_on(component.exchange_code_for_token(
             &code,
             &state_id,
             returned_state.as_deref(),
-        ));
+        ))?;
         match result {
             Ok(_) => Ok(Arc::new(AuthSession::new(component))),
             Err(e) => {
@@ -208,7 +276,7 @@ impl AuthService for RealAuthService {
         client_secret: &str,
     ) -> Result<Option<Arc<dyn TokenProvider>>, ServiceError> {
         let mut component = self.build_component(client_id, client_secret);
-        Self::runtime()?.block_on(component.initialize())?;
+        self.runtime.block_on(component.initialize())??;
         if component.get_current_token().is_none() {
             return Ok(None);
         }
@@ -223,7 +291,20 @@ impl AuthService for RealAuthService {
 }
 
 /// 本番用録画取得サービス
-pub struct RealRecordingService;
+pub struct RealRecordingService {
+    /// 非同期処理を実行する共有ランタイム
+    runtime: Arc<ServiceRuntime>,
+}
+
+impl RealRecordingService {
+    /// 共有ランタイム上で動く録画取得サービスを作成する
+    ///
+    /// # 事後条件
+    /// - 非同期処理は runtime 上で実行される
+    pub fn new(runtime: Arc<ServiceRuntime>) -> Self {
+        Self { runtime }
+    }
+}
 
 /// 日付範囲を最大1ヶ月ごとのチャンクに分割する
 ///
@@ -264,12 +345,10 @@ impl RecordingService for RealRecordingService {
         to_date: &str,
         progress_sender: UiSender,
     ) -> Result<RecordingSearchResponse, Box<dyn std::error::Error + Send + Sync>> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
         let user_id = user_id.to_string();
         let from_date = from_date.to_string();
         let to_date = to_date.to_string();
-        rt.block_on(async {
+        self.runtime.block_on(async {
             // ApiComponent を生成し、リクエストごとに有効なトークンを取得させる
             let api = ApiComponent::new(ApiConfig::default()).with_token_provider(token_provider);
 
@@ -415,7 +494,7 @@ impl RecordingService for RealRecordingService {
             }
 
             Ok(recordings)
-        })
+        })?
     }
 }
 
@@ -441,9 +520,20 @@ impl BrowserLauncher for RealBrowserLauncher {
 }
 
 /// 本番用ダウンロードサービス
-pub struct RealDownloadService;
+pub struct RealDownloadService {
+    /// 非同期処理を実行する共有ランタイム
+    runtime: Arc<ServiceRuntime>,
+}
 
 impl RealDownloadService {
+    /// 共有ランタイム上で動くダウンロードサービスを作成する
+    ///
+    /// # 事後条件
+    /// - 非同期処理は runtime 上で実行される
+    pub fn new(runtime: Arc<ServiceRuntime>) -> Self {
+        Self { runtime }
+    }
+
     /// 選択IDから対象ファイルを解決する
     ///
     /// - "uuid-fileid" 形式 → 特定ファイルを直接マッチ
@@ -715,11 +805,8 @@ impl DownloadService for RealDownloadService {
         }
         notify(DownloadProgressEvent::Overall(tracker.snapshot()));
 
-        // tokio runtimeで非同期ダウンロードを実行
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-
-        rt.block_on(async move {
+        // 共有ランタイムで非同期ダウンロードを実行
+        self.runtime.block_on(async move {
             let mut completed_files: Vec<String> = Vec::new();
 
             // 出力ディレクトリを作成
@@ -841,6 +928,16 @@ impl DownloadService for RealDownloadService {
                                 tracker.finish(&task_id);
                                 tracker.cancelled += 1;
                             }
+                            // 処理中だったタスクの終端イベントは届かないため、待たずにバッチを失敗で終える
+                            // （残りのワーカーは component の破棄時に中断される）
+                            DownloadEvent::WorkerPanicked { worker_id, message } => {
+                                let _ = component.stop_downloads().await;
+                                return Err(format!(
+                                    "Download worker {} stopped unexpectedly: {}",
+                                    worker_id, message
+                                )
+                                .into());
+                            }
                         }
                     }
                     for task_id in progressed {
@@ -942,7 +1039,7 @@ impl DownloadService for RealDownloadService {
             } else {
                 Ok(DownloadOutcome::Completed(completed_files))
             }
-        })
+        })?
     }
 }
 
@@ -956,13 +1053,27 @@ pub struct AppServices {
 }
 
 impl Default for AppServices {
+    /// 本番サービス一式を作成する
+    ///
+    /// # 副作用
+    /// - 認証・録画取得・ダウンロードで共有する tokio ランタイムを1つ起動する
+    ///
+    /// # 事後条件
+    /// - 非同期処理を行うサービスはすべて同じ ServiceRuntime を共有する
+    /// - ランタイムは最後のサービスが破棄されたとき、処理の終了を待たずに停止する
+    ///
+    /// # パニック
+    /// - OS がランタイムのスレッドを起動できない場合（起動時の致命的な資源不足）
     fn default() -> Self {
+        let runtime = Arc::new(
+            ServiceRuntime::new().expect("failed to start the tokio runtime for the service layer"),
+        );
         Self {
             config_service: Box::new(RealConfigService),
-            auth_service: Arc::new(RealAuthService::new()),
-            recording_service: Arc::new(RealRecordingService),
+            auth_service: Arc::new(RealAuthService::new(Arc::clone(&runtime))),
+            recording_service: Arc::new(RealRecordingService::new(Arc::clone(&runtime))),
             browser_launcher: Box::new(RealBrowserLauncher),
-            download_service: Arc::new(RealDownloadService),
+            download_service: Arc::new(RealDownloadService::new(runtime)),
         }
     }
 }
@@ -1233,7 +1344,7 @@ mod tests {
         use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-        /// サービスは内部でランタイムを作るため、モックサーバー用のランタイムを別に用意する
+        /// サービスは ServiceRuntime をブロッキングで使うため、モックサーバー用のランタイムを別に用意する
         fn start_server(rt: &tokio::runtime::Runtime) -> MockServer {
             rt.block_on(MockServer::start())
         }
@@ -1248,6 +1359,7 @@ mod tests {
 
         fn auth_service_for(server: &MockServer, dir: &std::path::Path) -> RealAuthService {
             RealAuthService::with_storage_dir_and_endpoints(
+                Arc::new(ServiceRuntime::new().unwrap()),
                 dir,
                 format!("{}/oauth/authorize", server.uri()),
                 format!("{}/oauth/token", server.uri()),
@@ -1394,7 +1506,7 @@ mod tests {
             let out = tempfile::tempdir().unwrap();
             let (tx, _rx) = std::sync::mpsc::channel();
 
-            let outcome = RealDownloadService
+            let outcome = RealDownloadService::new(Arc::new(ServiceRuntime::new().unwrap()))
                 .download_files(
                     Arc::new(StaticTokenProvider::new("secret-token")),
                     &recordings,
@@ -1418,5 +1530,99 @@ mod tests {
             );
             rt.block_on(server.verify());
         }
+
+        /// トークン取得時にパニックする認証セッション（ワーカータスク内のパニックを再現する）
+        #[derive(Debug)]
+        struct PanickingTokenProvider;
+
+        #[async_trait::async_trait]
+        impl TokenProvider for PanickingTokenProvider {
+            async fn access_token(&self) -> crate::errors::AppResult<String> {
+                panic!("injected token provider panic");
+            }
+
+            async fn refresh_after_unauthorized(
+                &self,
+                _rejected_token: &str,
+            ) -> crate::errors::AppResult<String> {
+                panic!("injected token provider panic");
+            }
+        }
+
+        /// 回帰テスト: ダウンロードワーカーがパニックしてもバッチは停止せず、エラーで終わること
+        #[test]
+        fn test_download_worker_panic_ends_batch_with_error() {
+            let mut file = make_file(
+                "file1",
+                RecordingFileType::MP4,
+                "http://127.0.0.1:9/rec/download/never-requested",
+            );
+            file.file_size = 10;
+            let recordings = RecordingSearchResponse {
+                from: "2025-01-01".to_string(),
+                to: "2025-01-31".to_string(),
+                page_count: 1,
+                page_size: 30,
+                total_records: 1,
+                next_page_token: None,
+                meetings: vec![make_meeting("uuid-1", vec![file])],
+            };
+            let out = tempfile::tempdir().unwrap();
+            let out_path = out.path().to_str().unwrap().to_string();
+            let service = RealDownloadService::new(Arc::new(ServiceRuntime::new().unwrap()));
+
+            // 停止した場合でもテストが終わるよう、別スレッドで実行して結果を待つ
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (tx, _rx) = std::sync::mpsc::channel();
+                let result = service.download_files(
+                    Arc::new(PanickingTokenProvider),
+                    &recordings,
+                    &["uuid-1".to_string()],
+                    &out_path,
+                    UiSender::new(tx),
+                    DownloadControl::new(),
+                );
+                let _ = done_tx.send(result.map_err(|e| e.to_string()));
+            });
+
+            let result = done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("download batch hung after a worker panic");
+            let error = result.expect_err("a worker panic must fail the batch");
+            assert!(error.contains("stopped unexpectedly"), "{}", error);
+            assert!(error.contains("injected token provider panic"), "{}", error);
+        }
+    }
+
+    /// 非同期コンテキスト内からの呼び出しはランタイムを入れ子にせず、パニックせずにエラーを返す
+    #[test]
+    fn test_service_runtime_rejects_nested_block_on() {
+        let service_runtime = ServiceRuntime::new().unwrap();
+        let outer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = outer.block_on(async { service_runtime.block_on(async { 1 }) });
+        assert!(result.is_err());
+        assert_eq!(service_runtime.block_on(async { 1 }).unwrap(), 1);
+    }
+
+    /// 処理中のタスクが残っていても、ランタイムの破棄は待たずに戻ること
+    #[test]
+    fn test_service_runtime_drop_does_not_wait_for_running_tasks() {
+        let service_runtime = ServiceRuntime::new().unwrap();
+        service_runtime
+            .block_on(async {
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await
+                });
+                tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(60))
+                });
+            })
+            .unwrap();
+        let started = std::time::Instant::now();
+        drop(service_runtime);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }
