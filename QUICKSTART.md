@@ -4,7 +4,7 @@
 
 ## 📋 前提条件
 
-- **Rust**: 1.87以上（[rustup.rs](https://rustup.rs/)からインストール。`Cargo.toml` の `rust-version`）
+- **Rust**: 1.100以上（[rustup.rs](https://rustup.rs/)からインストール。`Cargo.toml` の `rust-version`。使用する版は `rust-toolchain.toml` で 1.100.1 に固定）
 - **Git**: 最新版
 - **エディタ**: VSCode推奨（rust-analyzer拡張機能付き）
 

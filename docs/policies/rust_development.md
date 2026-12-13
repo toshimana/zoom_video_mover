@@ -30,9 +30,9 @@ assets/fonts/          # 埋め込み日本語フォント（Noto Sans JP）
 ```
 
 ## 主要依存関係
-バージョンは `Cargo.toml` を参照（`rust-version = "1.87"`）。
+バージョンは `Cargo.toml` を参照（`rust-version = "1.100"`。ツールチェーンは `rust-toolchain.toml` で 1.100.1 に固定）。
 - **HTTP/OAuth**: `reqwest` 0.13（rustls）, `oauth2` 5, `url`
-- **GUI**: `eframe` / `egui` 0.32（0.33以降は rustc 1.88 が必要なため見送り）
+- **GUI**: `eframe` / `egui` 0.38（描画は glow。eframe の既定機能は使わず、必要な機能を `Cargo.toml` で個別に指定）
 - **非同期処理**: `tokio`, `futures`, `async-trait`
 - **シリアライゼーション**: `serde`, `serde_json`, `toml`
 - **エラー**: `thiserror` 2
@@ -69,13 +69,22 @@ cargo check --all-targets     # 全ターゲットの型チェック
 
 ## 依存クレートの更新（ロックファイル）
 
-`Cargo.lock` は rustc 1.87 でビルドできる版に固定しています。新しい版を選ぶと 1.87 でビルドできなくなることがあるため、更新は必ず次の形で行います。
+`Cargo.toml` で `resolver = "3"` を指定しているため、`cargo update` は `rust-version`（1.100）でビルドできる版を選びます。環境変数の指定は不要です。
 
 ```bash
-CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update -p <crate>
+cargo update                          # 全体を更新
+cargo update -p <crate>               # 指定したクレートだけを更新
+cargo update -p <crate> --recursive   # 指定したクレートと、その依存を更新
 ```
 
-（PowerShell では `$env:CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS = "fallback"` を設定してから `cargo update -p <crate>` を実行）
+更新後は、テストと下の品質チェックに加えて、CI と同じ依存の検査を実行します（`cargo-audit` 0.22.1 と `cargo-deny` 0.22.3 を使用）。
+
+```bash
+cargo audit        # 脆弱性があれば失敗
+cargo deny check   # 勧告・禁止クレート・ライセンス・取得元（設定は deny.toml）
+```
+
+勧告を除外するときは、理由と解除条件を `deny.toml` に書きます。
 
 ## コード変更時の品質チェック
 

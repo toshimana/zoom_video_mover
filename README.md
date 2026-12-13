@@ -29,7 +29,7 @@ ZoomクラウドレコーディングをローカルにダウンロードするR
 ## 必要なソフトウェア
 
 ### Windows 11
-1. **Rust** - https://rustup.rs/ からインストール（Rust 1.87 以上が必要。`Cargo.toml` の `rust-version = "1.87"`、`rust-toolchain.toml` は stable）
+1. **Rust** - https://rustup.rs/ からインストール（Rust 1.100 以上が必要。`Cargo.toml` の `rust-version = "1.100"`。使用する版は `rust-toolchain.toml` で 1.100.1 に固定）
 2. **Visual Studio Build Tools** - C++ build toolsが必要
    - Visual Studio Installer から "C++ によるデスクトップ開発" をインストール
    - または Visual Studio Community をインストール
@@ -129,7 +129,7 @@ cargo test --all-features
 ```
 
 - `--all-features` は `test-support` フィーチャ（GUIテスト用）を有効にするために必要です
-- 依存クレートを更新するときは、rustc 1.87 でビルドできる版が選ばれるよう `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update -p <crate>` を使用してください
+- 依存クレートを更新するときは `cargo update` を使用してください（`Cargo.toml` の `resolver = "3"` により、`rust-version` でビルドできる版が選ばれます）。更新後の確認手順は [Rust開発ガイド](docs/policies/rust_development.md) を参照してください
 
 ## Windows固有の機能
 
@@ -201,10 +201,11 @@ cargo build --release
 ```
 
 ### エラー: Rustのバージョンが古い
-このプロジェクトは Rust 1.87 以上が必要です（`Cargo.toml` の `rust-version`）。古い場合は次を実行してください。
+このプロジェクトは Rust 1.100 以上が必要です（`Cargo.toml` の `rust-version`）。使用する版は `rust-toolchain.toml` で 1.100.1 に固定しています。エラーが出る場合は、プロジェクトディレクトリで次を実行してください。
 ```powershell
-# Rustツールチェーンを最新に更新
+# rustup 本体を更新し、rust-toolchain.toml が指定する版を導入
 rustup update
+rustup toolchain install
 cargo build --release
 ```
 
@@ -363,3 +364,12 @@ Zoom Marketplace でアプリの設定を確認し、以下のスコープが **
 - 失敗時は指数バックオフ（2秒、4秒、8秒…、最大60秒）で再試行します（最大3回試行）。401/403/404などの再試行しても直らないエラーは再試行しません
 - 同時ダウンロード数は3固定です（設定項目はありません）
 - ダウンロード画面の「一時停止」「再開」「キャンセル」が使えます。キャンセルすると未完了の `.part` ファイルは削除されます
+
+## ライセンス
+
+このプロジェクトは [MIT License](LICENSE) で提供します。
+
+次のものは MIT License の対象外で、それぞれの条件に従います。
+
+- **同梱フォント**（`assets/fonts/NotoSansJP-Regular.ttf`、Noto Sans JP）: SIL Open Font License 1.1（[assets/fonts/OFL.txt](assets/fonts/OFL.txt)）
+- **`.devcontainer/`**: Anthropic が公開している Claude Code のリファレンス構成（devcontainer）に由来します。元の提供条件に従います

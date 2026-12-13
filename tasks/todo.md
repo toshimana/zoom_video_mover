@@ -28,7 +28,7 @@
   - [x] 2c（Fable）: 見た目の判定（文字の濃さの補正の要否）、実機描画のスモークテスト、入力欄の高さの退行の修正
 - [x] 追加（Fable）: OS がライトテーマのときに、アプリのテーマ（文字の大きさ・余白・配色）が適用されない問題を修正（Step 2 のレビューで判明。以前からある問題）
 - [x] Step 3（Sonnet）: 依存の更新（`cargo update`、`image` を PNG のみに）、`cargo deny check` の全項目通過、chrono の除外
-- [ ] Step 4（Haiku）: MIT の LICENSE、`license = "MIT"`、README のライセンス節、版の記述の更新
+- [x] Step 4（Haiku）: MIT の LICENSE、`license = "MIT"`、README のライセンス節、版の記述の更新
 - [ ] 記録: レビューの追記、「未解決」の整理
 
 ## 未検証の前提
@@ -142,9 +142,17 @@
 - 訂正: Phase 5 の時点では「tokio の修正版は rustc 1.87 では選ばれない」と記録していたが、原因は rustc の版ではなかった。`cargo update -p tokio` は tokio 自身の依存（mio、socket2、tokio-macros）を動かさないため上がらなかった。
 - CI は未実行（push していない）。`cargo audit` と `cargo deny check` は、新しい勧告が公開されると、コードを変えていなくても失敗する（意図どおり）。
 
+### 追加計画 Step 4: MIT ライセンスとドキュメント（2026-12-13 完了）
+
+- `LICENSE`（MIT の標準文面）を追加し、`Cargo.toml` に `license = "MIT"` を指定した（`publish = false` は維持）。著作権表示は 2024-2026（最初のコミットが 2024-06-14）。
+- README にライセンスの節を追加した。MIT の対象外として、同梱フォント（SIL Open Font License 1.1）と `.devcontainer/`（Anthropic の Claude Code リファレンス構成に由来）を明記した。
+- 版の記述を更新した: README（3 か所）、QUICKSTART、Rust 開発ガイド、機能仕様詳細。Rust 開発ガイドの依存の更新手順は、`cargo update` と、更新後の `cargo audit` / `cargo deny check` に書き換えた。
+- 検証: `LICENSE` の本文は、広く使われているクレート（serde、tokio など）が同梱する MIT の文面と一致した（空白を正規化して比較）。`cargo metadata` の license は MIT。`cargo deny check`（全項目）/ `cargo audit` / fmt / clippy / `cargo test --locked --all-features`（160 件）/ `cargo build --locked` が成功。`Cargo.lock` は無変更。編集したファイルの相対リンクはすべて解決する。
+- レビュー: 文書と `Cargo.toml` の 1 行だけの変更なので、公式の `code-review` は使わず、Fable が差分の全文を指示した文面と照合した。
+
 ## 未解決（判断が必要）
 
-- LICENSE 未追加（種類が未定）。`.devcontainer` は Rust が入っておらず未修正。dependabot 未設定。
+- `.devcontainer` は Rust が入っておらず未修正。dependabot 未設定。
 - 履歴に残る約 170 MB（node_modules、plantuml.jar）は未削除。削除には履歴の書き換えが必要。
 - `.pre-commit-config.yaml` の `security-check` フックを削除した（"token" 等の単語で毎回止まるため）。代わりに gitleaks 等の導入を検討。
 - `docs/requirements/phase4_system_internal.md`、`rdra_sheets.md`、`rdra_analysis_models.md` に存在しない設定名・型名（`max_concurrent_downloads`、`ZoomVideoMoverError`）が残る。
