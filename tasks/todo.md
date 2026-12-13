@@ -29,7 +29,7 @@
 - [x] 追加（Fable）: OS がライトテーマのときに、アプリのテーマ（文字の大きさ・余白・配色）が適用されない問題を修正（Step 2 のレビューで判明。以前からある問題）
 - [x] Step 3（Sonnet）: 依存の更新（`cargo update`、`image` を PNG のみに）、`cargo deny check` の全項目通過、chrono の除外
 - [x] Step 4（Haiku）: MIT の LICENSE、`license = "MIT"`、README のライセンス節、版の記述の更新
-- [ ] 記録: レビューの追記、「未解決」の整理
+- [x] 記録: レビューの追記、「未解決」の整理
 
 ## 未検証の前提
 
@@ -85,6 +85,7 @@
 - `cargo audit`: 残る脆弱性は quick-xml 0.38.4 の 2 件（RUSTSEC-2026-0194 / 0195）。Linux のアクセシビリティ層経由で、Windows ビルドには含まれない。上流の更新待ち。
 - 手動確認が必要: 実 GUI の表示（フォント、テーマ、URL コピー、ファイル単位のプログレスバー）、ダウンロード中にウィンドウを閉じて即終了すること、新しい TLS 構成（OS 証明書ストア）での Zoom へのログイン、旧ビルドが作成した `encryption.key` の読み込み。
 - 残課題: 新規ビルドで `aws-lc-sys` の C コンパイルが一時的に失敗することがある（再実行で成功）。
+- 注: 版の固定（`rust-version` 1.87、egui 0.32）、ロックファイルの更新手順（環境変数の指定）、quick-xml の 2 件は、追加計画 Step 1〜3 で置き換わった（下記）。
 
 ### Phase 5（2026-12-13 完了）
 
@@ -92,6 +93,7 @@
 - CI は push していないため、ワークフロー自体は未実行。Linux / macOS ジョブとタグ契機のリリースジョブは未検証。
 - ツールチェーンは 1.87.0 に固定（`rust-toolchain.toml` と `ci.yml` の `dtolnay/rust-toolchain@` を同時に上げること）。
 - `cargo deny check` は bans / licenses / sources が成功、advisories が失敗。CI では成功する 3 項目のみ実行。
+- 注: ツールチェーンの固定方法と `cargo deny check` の実行範囲は、追加計画 Step 1・3 で置き換わった（下記）。
 
 ### 追加計画 Step 1: ツールチェーン 1.100.1（2026-12-13 完了）
 
@@ -157,6 +159,13 @@
 - `.pre-commit-config.yaml` の `security-check` フックを削除した（"token" 等の単語で毎回止まるため）。代わりに gitleaks 等の導入を検討。
 - `docs/requirements/phase4_system_internal.md`、`rdra_sheets.md`、`rdra_analysis_models.md` に存在しない設定名・型名（`max_concurrent_downloads`、`ZoomVideoMoverError`）が残る。
 - 各フェーズの「手動確認が必要」の項目（実 GUI と実 Zoom アカウントでの確認）。
+- CI は一度も実行されていない（push していない）。push 後に、全ジョブ（Windows、Linux / macOS、`cargo audit`、`cargo deny`）の結果を確認する必要がある。
+- 追加計画（ツールチェーン・egui・依存の更新）の後に残る確認: 更新後のウィンドウを画面で見ること（`cargo run`）、OS がライトテーマの実機での表示、画面の操作（クリック、貼り付け）。
+- 追加計画で対象外にしたもの:
+  - 自前のコードの chrono から別のクレート（jiff など）への移行。oauth2 が chrono への依存を外すまでは、移行しても依存からは消えない（勧告の除外の解除条件は `deny.toml` に記載）。
+  - 描画方式の wgpu への切り替え、egui の `system_fonts`（欠けた字形を OS のフォントで補う機能）の有効化、edition 2024 への移行。
+  - バイナリ配布時のサードパーティのライセンス表記（依存クレートと同梱フォント）。リリースを出す前に必要になる。
+- `docs/requirements/system_requirements.md` の 4.2（依存関係）と 4.3（プロジェクト構造）が初期の内容のまま（eframe 0.28、`gui.rs` など）。`docs/requirements/phase0_project_preparation.md` の法的制約には「MIT/Apache 2.0 ライセンス」とある（本体のライセンスは MIT に決めた）。
 - 以前からある表示の問題（egui の更新とは無関係。`code-review` の指摘と画像で確認）:
   - エラー画面: 既定のウィンドウサイズでは内容が収まらず、下端の Status が切れる。「リトライ」などのボタンはスクロールしないと見えない。
   - 横並びのボタンとタブが、右へ行くほど数 px ずつ下がる（`add_sized` の高さ指定が実際のボタンより小さい）。
