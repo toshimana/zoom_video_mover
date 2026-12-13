@@ -3,11 +3,82 @@
 //! バックグラウンド処理から届く `AppMessage` を状態へ反映するリデューサと、
 //! 進捗画面の表示状態 `DownloadView` を持つ。描画は行わない。
 
+use super::theme::{ERROR_TEXT, SUCCESS_TEXT};
 use super::{AppScreen, LogEntry, LogLevel, ZoomDownloaderApp, DOWNLOAD_LOG_CAPACITY};
 use crate::messages::{AppMessage, DownloadProgressEvent, ErrorReport, OverallProgressSnapshot};
+use eframe::egui;
 
 /// ログエントリの最大保持件数（超えた分は古いものから捨てる）
 const LOG_ENTRY_CAPACITY: usize = 1000;
+
+/// 認証 URL を生成した直後（ブラウザでの認証待ち）のステータス
+pub(in crate::gui) const STATUS_AUTH_URL_READY: &str =
+    "Auth URL generated. Please complete authentication in browser.";
+
+/// 「ブラウザで開く」が失敗したときのステータス（エラーの文は含めない）
+pub(in crate::gui) const STATUS_BROWSER_OPEN_FAILED: &str =
+    "Failed to open the browser. Copy the URL and open it manually.";
+
+/// ステータスバーのメッセージの種類
+///
+/// # 不変条件
+/// - 表示色はメッセージの種類だけで決まる（画面やエラー表示の有無には依存しない）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::gui) enum StatusKind {
+    /// 通常のメッセージ
+    Info,
+    /// 失敗を知らせるメッセージ
+    Error,
+}
+
+impl StatusKind {
+    /// 種類に対応する表示色（Info は成功色、Error はエラー色）
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    pub(in crate::gui) fn color(self) -> egui::Color32 {
+        match self {
+            StatusKind::Info => SUCCESS_TEXT,
+            StatusKind::Error => ERROR_TEXT,
+        }
+    }
+}
+
+/// ステータスバーに表示する1行（メッセージと種類）
+///
+/// # 不変条件
+/// - 種類はメッセージを設定した時点で決まり、次に設定されるまで変わらない
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::gui) struct StatusLine {
+    /// 表示するメッセージ
+    pub(in crate::gui) message: String,
+    /// メッセージの種類
+    pub(in crate::gui) kind: StatusKind,
+}
+
+impl StatusLine {
+    /// 通常のメッセージを作る
+    ///
+    /// # 事後条件
+    /// - kind == Info、message == 引数
+    pub(in crate::gui) fn info(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: StatusKind::Info,
+        }
+    }
+
+    /// エラーのメッセージを作る
+    ///
+    /// # 事後条件
+    /// - kind == Error、message == 引数
+    pub(in crate::gui) fn error(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: StatusKind::Error,
+        }
+    }
+}
 
 /// 進捗画面の表示状態（型付き進捗イベントから導出する）
 #[derive(Debug, Clone, Default)]
@@ -126,7 +197,12 @@ impl ZoomDownloaderApp {
     fn apply_download_event(&mut self, event: DownloadProgressEvent) {
         self.download_view.apply(&event);
         if let Some(line) = event.log_line() {
-            self.status_message = line.clone();
+            let failed = matches!(event, DownloadProgressEvent::FileFailed { .. });
+            self.status = if failed {
+                StatusLine::error(line.clone())
+            } else {
+                StatusLine::info(line.clone())
+            };
             self.push_download_log(line);
         }
     }
@@ -208,20 +284,19 @@ impl ZoomDownloaderApp {
             AppMessage::AuthUrlGenerated(url) => {
                 self.auth_url = Some(url);
                 self.is_authenticating = true;
-                self.status_message =
-                    "Auth URL generated. Please complete authentication in browser.".to_string();
+                self.status = StatusLine::info(STATUS_AUTH_URL_READY);
             }
             AppMessage::AuthComplete(session) => {
                 self.auth_session = Some(session);
                 self.is_authenticating = false;
                 self.auth_code.clear();
                 self.current_screen = AppScreen::Recordings;
-                self.status_message = "Authentication completed.".to_string();
+                self.status = StatusLine::info("Authentication completed.");
             }
             AppMessage::SessionRestored(session) => {
                 if self.auth_session.is_none() && !self.is_authenticating {
                     self.auth_session = Some(session);
-                    self.status_message = "Signed in using the saved session.".to_string();
+                    self.status = StatusLine::info("Signed in using the saved session.");
                     self.add_log_entry(
                         LogLevel::Info,
                         "Saved authentication session restored".to_string(),
@@ -232,18 +307,18 @@ impl ZoomDownloaderApp {
             AppMessage::RecordingsLoaded(recordings) => {
                 self.recordings = Some(recordings);
                 self.is_searching = false;
-                self.status_message = if self.search_warning.is_some() {
-                    "Recordings loaded (with warnings).".to_string()
+                self.status = StatusLine::info(if self.search_warning.is_some() {
+                    "Recordings loaded (with warnings)."
                 } else {
-                    "Recordings loaded.".to_string()
-                };
+                    "Recordings loaded."
+                });
             }
             AppMessage::SearchWarning(warning) => {
                 self.add_log_entry(LogLevel::Warning, warning.clone(), None);
                 self.search_warning = Some(warning);
             }
             AppMessage::SearchProgress(msg) => {
-                self.status_message = msg;
+                self.status = StatusLine::info(msg);
             }
             AppMessage::DownloadProgress(event) => {
                 self.apply_download_event(event);
@@ -251,23 +326,23 @@ impl ZoomDownloaderApp {
             AppMessage::DownloadComplete(files) => {
                 let failed = self.download_view.overall.failed_files;
                 self.finish_download();
-                self.status_message = if failed > 0 {
-                    format!(
+                self.status = if failed > 0 {
+                    StatusLine::error(format!(
                         "Download completed: {} files ({} failed)",
                         files.len(),
                         failed
-                    )
+                    ))
                 } else {
-                    format!("Download completed: {} files", files.len())
+                    StatusLine::info(format!("Download completed: {} files", files.len()))
                 };
                 self.push_download_log(format!("Completed: Downloaded {} files", files.len()));
             }
             AppMessage::DownloadCancelled(files) => {
                 self.finish_download();
-                self.status_message = format!(
+                self.status = StatusLine::info(format!(
                     "Download cancelled ({} files saved before cancel)",
                     files.len()
-                );
+                ));
                 self.push_download_log(format!(
                     "Cancelled: {} files saved before cancel",
                     files.len()
@@ -280,7 +355,7 @@ impl ZoomDownloaderApp {
                     format!("Log exported to: {}", filepath),
                     None,
                 );
-                self.status_message = format!("Log exported successfully: {}", filepath);
+                self.status = StatusLine::info(format!("Log exported successfully: {}", filepath));
             }
             AppMessage::Error(report) => {
                 let ErrorReport {
@@ -301,7 +376,7 @@ impl ZoomDownloaderApp {
                     chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
                 );
                 self.current_screen = AppScreen::Error;
-                self.status_message = format!("Error: {}", err);
+                self.status = StatusLine::error(format!("Error: {}", err));
                 self.add_log_entry(
                     LogLevel::Error,
                     err,
@@ -309,5 +384,28 @@ impl ZoomDownloaderApp {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 種類ごとの表示色
+    #[test]
+    fn status_kind_colors() {
+        assert_eq!(StatusKind::Info.color(), SUCCESS_TEXT);
+        assert_eq!(StatusKind::Error.color(), ERROR_TEXT);
+    }
+
+    /// コンストラクタが種類とメッセージを設定する
+    #[test]
+    fn status_line_constructors_set_kind_and_message() {
+        let info = StatusLine::info("ok");
+        assert_eq!(info.kind, StatusKind::Info);
+        assert_eq!(info.message, "ok");
+        let error = StatusLine::error(String::from("bad"));
+        assert_eq!(error.kind, StatusKind::Error);
+        assert_eq!(error.message, "bad");
     }
 }

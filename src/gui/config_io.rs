@@ -2,6 +2,7 @@
 //!
 //! 設定画面の「設定を保存」「設定を読込」、旧設定ファイルの移行、既定の出力ディレクトリを扱う。
 
+use super::state::StatusLine;
 use super::{LogLevel, ZoomDownloaderApp};
 use crate::Config;
 
@@ -49,7 +50,7 @@ impl ZoomDownloaderApp {
                 "Settings were migrated from ./config.toml to {}. The old file ./config.toml still contains the client secret in plain text and can be deleted.",
                 path
             );
-            self.status_message = format!("{} {}", self.status_message, message);
+            self.status.message = format!("{} {}", self.status.message, message);
             self.add_log_entry(LogLevel::Warning, message, None);
         }
     }
@@ -58,7 +59,7 @@ impl ZoomDownloaderApp {
     ///
     /// # 副作用
     /// - ファイルが存在しない場合のみサンプル設定ファイルを作成する
-    /// - status_message / ログを更新する
+    /// - status / ログを更新する
     ///
     /// # 事後条件
     /// - 読込成功時: client_id / client_secret が更新され config_loaded = true
@@ -70,7 +71,7 @@ impl ZoomDownloaderApp {
                 self.client_id = config.client_id;
                 self.client_secret = config.client_secret;
                 self.config_loaded = true;
-                self.status_message = "Configuration loaded".to_string();
+                self.status = StatusLine::info("Configuration loaded");
                 self.restore_session();
             }
             Err(e) => {
@@ -80,14 +81,16 @@ impl ZoomDownloaderApp {
                 if not_found {
                     match self.services.config_service.create_sample_config(path) {
                         Ok(()) => {
-                            self.status_message =
-                                format!("Configuration file not found. Created {}.", path);
+                            self.status = StatusLine::info(format!(
+                                "Configuration file not found. Created {}.",
+                                path
+                            ));
                         }
                         Err(create_err) => {
-                            self.status_message = format!(
+                            self.status = StatusLine::error(format!(
                                 "Configuration file not found and failed to create {}: {}",
                                 path, create_err
-                            );
+                            ));
                         }
                     }
                 } else {
@@ -102,7 +105,7 @@ impl ZoomDownloaderApp {
                         "Failed to load configuration ({}): {}. The file was left unchanged; please fix it manually.",
                         path, detail
                     );
-                    self.status_message = message.clone();
+                    self.status = StatusLine::error(message.clone());
                     self.add_log_entry(LogLevel::Error, message, None);
                 }
             }
@@ -126,10 +129,10 @@ impl ZoomDownloaderApp {
             .save_config(&config, &Self::config_path())
         {
             Ok(_) => {
-                self.status_message = "Configuration saved".to_string();
+                self.status = StatusLine::info("Configuration saved");
             }
             Err(e) => {
-                self.status_message = format!("Failed to save configuration: {}", e);
+                self.status = StatusLine::error(format!("Failed to save configuration: {}", e));
             }
         }
     }

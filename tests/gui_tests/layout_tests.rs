@@ -1,9 +1,10 @@
-//! レイアウトのテスト（UI-010〜UI-027）
+//! レイアウトのテスト（UI-010〜UI-027）と、実際のクリックで確かめる動作のテスト（UI-028）
 //!
 //! ウィンドウの初期サイズ（`default_window_rect()`）で各画面を描画し、accesskit のツリーから
 //! 実際のウィジェットの矩形を測って、操作に必要な要素がウィンドウに収まっていることを検証する。
 //! UI-016・UI-021・UI-026 は、それより小さい・大きいウィンドウでも確かめる。UI-022・UI-023 は、表示倍率を変えて確かめる。
 //! UI-024・UI-025 は、長い文字（エラーのメッセージ、会議名）で確かめる。UI-027 は、フォーカスが保たれることを確かめる。
+//! UI-028 は、「ブラウザで開く」の結果がステータスバーとログにどう出るかを確かめる。
 //! 「ウィンドウに収まる」とは `window.contains_rect(rect)` のこと。
 //! ステータスバーの Label は文字がちょうど `Status:` のもの（進捗画面にある `Status: <メッセージ>` とは別）。
 
@@ -18,7 +19,7 @@ use egui::accesskit::Role;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use zoom_video_mover_lib::gui::{AppScreen, ZoomDownloaderApp};
+use zoom_video_mover_lib::gui::{AppMessage, AppScreen, LogLevel, ZoomDownloaderApp};
 use zoom_video_mover_lib::services::{DownloadOutcome, MockAuthService, MockDownloadService};
 
 /// 状態ごとに回すフレーム数
@@ -824,4 +825,118 @@ fn ui027_date_field_keeps_focus_when_results_arrive() {
         focused.is_some_and(|(role, rect)| role == Role::TextInput && is_from(rect)),
         "録画が届いた後、From の欄がフォーカスを失った（フォーカス: {focused:?}、From の欄: {from:?}）"
     );
+}
+
+/// UI-028: 「ブラウザで開く」が失敗したら、URL を手でコピーするよう案内し、エラーの文を出さないこと
+///
+/// 失敗のとき: ステータスは決まった案内文でエラー扱いになり、起動エラーの文
+/// （起動コマンドと認可 URL を含みうる）は出ない。アプリのログに 1 件残る（URL は含まない）。
+/// 成功のとき: ステータスもログも変わらない。
+/// 失敗してから成功したとき: ステータスは URL 生成後の案内に戻り（エラーでなくなり）、ログは 1 件のまま。
+#[test]
+fn ui028_browser_open_failure_is_reported_without_the_error_text() {
+    use super::fixtures::AUTH_URL;
+    use zoom_video_mover_lib::services::MockBrowserLauncher;
+
+    // 失敗
+    let mut launcher = MockBrowserLauncher::new();
+    launcher
+        .expect_open_url()
+        .times(1)
+        .returning(|_| Err(format!("Launcher \"explorer.exe\" \"{AUTH_URL}\" failed").into()));
+    let mut services = mock_services();
+    services.browser_launcher = Box::new(launcher);
+    let mut app = auth_app_with(AUTH_URL, services);
+    let (mut probe, m) = measure(&mut app);
+    probe.click(&mut app, m.button("ブラウザで開く").center());
+    probe.frames(&mut app, 2);
+    assert_eq!(
+        app.status_message(),
+        "Failed to open the browser. Copy the URL and open it manually."
+    );
+    assert!(app.status_is_error());
+    assert!(!app.status_message().contains("diag.invalid"));
+    let opened: Vec<_> = app
+        .log_entries()
+        .iter()
+        .filter(|e| e.message == "Failed to open the browser")
+        .collect();
+    assert_eq!(opened.len(), 1, "{:?}", app.log_entries());
+    assert_eq!(opened[0].level, LogLevel::Error);
+    assert_eq!(opened[0].details, None);
+    for e in app.log_entries() {
+        assert!(!e.message.contains("diag.invalid"), "{e:?}");
+        assert!(
+            !e.details.as_deref().unwrap_or("").contains("diag.invalid"),
+            "{e:?}"
+        );
+    }
+
+    // 成功
+    let mut launcher = MockBrowserLauncher::new();
+    launcher.expect_open_url().times(1).returning(|_| Ok(()));
+    let mut services = mock_services();
+    services.browser_launcher = Box::new(launcher);
+    let mut app = auth_app_with(AUTH_URL, services);
+    let (mut probe, m) = measure(&mut app);
+    // URL 生成後の案内とは別の文にしておく（成功のたびに案内へ戻す実装と区別するため）
+    app.sender()
+        .send(AppMessage::SearchProgress("diag other status".into()))
+        .unwrap();
+    app.process_messages_for_test();
+    let before = app.status_message().to_string();
+    assert_eq!(before, "diag other status");
+    probe.click(&mut app, m.button("ブラウザで開く").center());
+    probe.frames(&mut app, 2);
+    assert_eq!(app.status_message(), before);
+    assert!(!app.status_is_error());
+    assert!(!app
+        .log_entries()
+        .iter()
+        .any(|e| e.message == "Failed to open the browser"));
+}
+
+/// UI-028（続き）: 「ブラウザで開く」が失敗した後で成功したら、失敗の案内を URL 生成後の案内に戻すこと
+#[test]
+fn ui028_browser_open_success_after_failure_clears_the_failure_notice() {
+    use super::fixtures::AUTH_URL;
+    use zoom_video_mover_lib::services::MockBrowserLauncher;
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let mut launcher = MockBrowserLauncher::new();
+    launcher.expect_open_url().times(2).returning(move |_| {
+        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err("launcher failed".into())
+        } else {
+            Ok(())
+        }
+    });
+    let mut services = mock_services();
+    services.browser_launcher = Box::new(launcher);
+    let mut app = auth_app_with(AUTH_URL, services);
+    let (mut probe, m) = measure(&mut app);
+    let button = m.button("ブラウザで開く");
+
+    probe.click(&mut app, button.center());
+    probe.frames(&mut app, 2);
+    assert_eq!(
+        app.status_message(),
+        "Failed to open the browser. Copy the URL and open it manually."
+    );
+    assert!(app.status_is_error());
+
+    probe.click(&mut app, button.center());
+    probe.frames(&mut app, 2);
+    assert_eq!(
+        app.status_message(),
+        "Auth URL generated. Please complete authentication in browser."
+    );
+    assert!(!app.status_is_error());
+    let failures = app
+        .log_entries()
+        .iter()
+        .filter(|e| e.message == "Failed to open the browser")
+        .count();
+    assert_eq!(failures, 1);
 }

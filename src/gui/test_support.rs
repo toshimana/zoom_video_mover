@@ -2,7 +2,8 @@
 //!
 //! 状態の参照・設定とメッセージ処理をテストから行うためのメソッド群。本番コードからは使わない。
 
-use super::{AppScreen, ZoomDownloaderApp};
+use super::state::StatusKind;
+use super::{AppScreen, LogEntry, ZoomDownloaderApp};
 use crate::components::api::RecordingSearchResponse;
 use crate::components::auth::TokenProvider;
 use crate::messages::{AppMessage, ErrorKind, RetryAction};
@@ -46,7 +47,22 @@ impl ZoomDownloaderApp {
     }
 
     pub fn status_message(&self) -> &str {
-        &self.status_message
+        &self.status.message
+    }
+
+    /// ステータスバーのメッセージがエラーとして表示されるか
+    pub fn status_is_error(&self) -> bool {
+        self.status.kind == StatusKind::Error
+    }
+
+    /// ステータスバーのメッセージの表示色（種類から決まる色）
+    pub fn status_color(&self) -> eframe::egui::Color32 {
+        self.status.kind.color()
+    }
+
+    /// アプリのログ（ログ出力の対象になる記録）
+    pub fn log_entries(&self) -> &[LogEntry] {
+        &self.log_entries
     }
 
     pub fn recordings(&self) -> &Option<RecordingSearchResponse> {
@@ -136,6 +152,12 @@ impl ZoomDownloaderApp {
 
     pub fn set_output_dir(&mut self, dir: &str) {
         self.output_dir = dir.to_string();
+    }
+
+    /// 検索期間（開始日・終了日の入力欄）を設定する
+    pub fn set_search_dates(&mut self, from: &str, to: &str) {
+        self.from_date = from.to_string();
+        self.to_date = to.to_string();
     }
 
     pub fn set_credentials(&mut self, client_id: &str, client_secret: &str) {

@@ -32,13 +32,13 @@ use crate::components::download::DownloadControl;
 use crate::services_impl::AppServices;
 use eframe::egui;
 use egui::Color32;
-use state::DownloadView;
+use state::{DownloadView, StatusLine};
 use std::collections::VecDeque;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use theme::{
-    button_row, pin_bottom, text_row, BG_BASE, BG_CARD, BORDER_DEFAULT, ERROR_TEXT, PRIMARY,
-    SUCCESS_TEXT, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY,
+    button_row, pin_bottom, text_row, BG_BASE, BG_CARD, BORDER_DEFAULT, PRIMARY, TEXT_ON_PRIMARY,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 /// ウィンドウの初期サイズ（幅, 高さ。論理ピクセル）
@@ -97,7 +97,8 @@ pub struct ZoomDownloaderApp {
     search_warning: Option<String>,
 
     // Progress
-    status_message: String,
+    /// ステータスバーに表示する1行（メッセージと種類）
+    status: StatusLine,
     /// ダウンロードログ（最大 DOWNLOAD_LOG_CAPACITY 行）
     download_log: VecDeque<String>,
     download_view: DownloadView,
@@ -183,7 +184,7 @@ impl ZoomDownloaderApp {
             recordings: None,
             selected_recordings: std::collections::HashSet::new(),
             search_warning: None,
-            status_message: "Ready".to_string(),
+            status: StatusLine::info("Ready"),
             download_log: VecDeque::new(),
             download_view: DownloadView::default(),
             error_message: String::new(),
@@ -341,16 +342,11 @@ impl ZoomDownloaderApp {
                             .size(STATUS_TEXT_SIZE)
                             .color(TEXT_SECONDARY),
                     ));
-                    let status_color = if self.error_message.is_empty() {
-                        SUCCESS_TEXT
-                    } else {
-                        ERROR_TEXT
-                    };
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(&self.status_message)
+                            egui::RichText::new(&self.status.message)
                                 .size(STATUS_TEXT_SIZE)
-                                .color(status_color),
+                                .color(self.status.kind.color()),
                         )
                         .truncate(),
                     );

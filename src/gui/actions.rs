@@ -4,7 +4,7 @@
 //! ダウンロードの一時停止・再開・キャンセル、エラーからのリトライ、ログ出力を扱う。
 //! 外部とのやり取りはすべて `AppServices` 経由で行う。
 
-use super::state::DownloadView;
+use super::state::{DownloadView, StatusLine};
 use super::{AppScreen, LogLevel, ZoomDownloaderApp};
 use crate::components::download::DownloadControl;
 use crate::messages::{AppMessage, ErrorKind, ErrorReport, RetryAction, UiSender};
@@ -75,7 +75,7 @@ impl ZoomDownloaderApp {
                 control.pause();
             }
             self.is_download_paused = true;
-            self.status_message = "Download paused by user".to_string();
+            self.status = StatusLine::info("Download paused by user");
             self.push_download_log("Paused".to_string());
             self.add_log_entry(
                 LogLevel::Info,
@@ -98,7 +98,7 @@ impl ZoomDownloaderApp {
                 control.resume();
             }
             self.is_download_paused = false;
-            self.status_message = "Download resumed".to_string();
+            self.status = StatusLine::info("Download resumed");
             self.push_download_log("Resumed".to_string());
             self.add_log_entry(
                 LogLevel::Info,
@@ -122,7 +122,7 @@ impl ZoomDownloaderApp {
             }
             self.is_cancelling = true;
             self.is_download_paused = false;
-            self.status_message = "Cancelling download...".to_string();
+            self.status = StatusLine::info("Cancelling download...");
             self.push_download_log("Cancelling...".to_string());
             self.add_log_entry(
                 LogLevel::Warning,
@@ -138,21 +138,26 @@ impl ZoomDownloaderApp {
     /// - error_retry が Some の場合: エラー表示を消し、対応する操作を再実行する
     ///   （認可コード交換は入力済みのコードで再送信する）
     /// - None の場合: 何もしない
+    /// - ステータスの古いエラーは残らない（再実行を始めた操作の表示か、"Ready" になる）
     pub fn retry_last_operation(&mut self) {
         let Some(action) = self.error_retry.take() else {
             return;
         };
         self.error_message.clear();
         self.error_details.clear();
+        // 古い「Error: …」をステータスに残さない。検索とダウンロードは、始めるときに自分のメッセージで置き換える
+        self.status = StatusLine::info("Ready");
         match action {
             RetryAction::GenerateAuthUrl => {
                 self.current_screen = AppScreen::Auth;
+                self.status = StatusLine::info("Retrying...");
                 self.start_authentication();
             }
             RetryAction::ExchangeToken => {
                 self.current_screen = AppScreen::Auth;
                 self.is_authenticating = self.auth_url.is_some();
                 if self.is_authenticating && !self.auth_code.is_empty() {
+                    self.status = StatusLine::info("Retrying...");
                     self.complete_authentication();
                 }
             }
@@ -182,15 +187,15 @@ impl ZoomDownloaderApp {
 
         match (from_parsed, to_parsed) {
             (Err(_), _) => {
-                self.status_message = "エラー: 開始日の形式が不正です (YYYY-MM-DD)".to_string();
+                self.status = StatusLine::error("エラー: 開始日の形式が不正です (YYYY-MM-DD)");
                 return;
             }
             (_, Err(_)) => {
-                self.status_message = "エラー: 終了日の形式が不正です (YYYY-MM-DD)".to_string();
+                self.status = StatusLine::error("エラー: 終了日の形式が不正です (YYYY-MM-DD)");
                 return;
             }
             (Ok(from), Ok(to)) if from > to => {
-                self.status_message = "エラー: 開始日は終了日以前にしてください".to_string();
+                self.status = StatusLine::error("エラー: 開始日は終了日以前にしてください");
                 return;
             }
             _ => {} // OK
@@ -199,7 +204,7 @@ impl ZoomDownloaderApp {
         if let Some(session) = &self.auth_session {
             self.is_searching = true;
             self.search_warning = None;
-            self.status_message = "録画を検索中...".to_string();
+            self.status = StatusLine::info("録画を検索中...");
 
             let session = Arc::clone(session);
             let from_date = self.from_date.clone();
@@ -347,7 +352,7 @@ impl ZoomDownloaderApp {
             self.download_control = Some(control.clone());
             self.download_log.clear();
             self.download_view = DownloadView::default();
-            self.status_message = "Starting download...".to_string();
+            self.status = StatusLine::info("Starting download...");
             self.current_screen = AppScreen::Progress;
 
             const CONTEXT: &str = "Download error";

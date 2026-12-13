@@ -171,7 +171,7 @@ impl ZoomDownloaderApp {
     /// SC005: 統計と状態の行（画面の下端に固定する。下から上へ並ぶので、下の行を先に追加する）
     fn render_progress_summary(&self, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(
-            egui::RichText::new(format!("Status: {}", self.status_message))
+            egui::RichText::new(format!("Status: {}", self.status.message))
                 .size(14.0)
                 .color(TEXT_SECONDARY),
         ));

@@ -787,3 +787,417 @@ fn st027_messages_are_applied_while_window_is_hidden() {
     assert!(!app.is_downloading());
     assert_eq!(app.current_screen(), &AppScreen::Recordings);
 }
+
+/// ステータスバーを描画するフレームを回して、ボタン（ラベルが `text`）を押す
+fn click_button(app: &mut ZoomDownloaderApp, text: &str) {
+    let mut probe = super::layout::Probe::new();
+    let m = probe.frames(app, 6);
+    let rect = m.button(text);
+    probe.click(app, rect.center());
+    probe.frames(app, 2);
+}
+
+/// ST-028: ステータスの種類はメッセージ自身が持ち、エラー画面の出入りで変わらないこと
+///
+/// (a) エラーを受け取ると、ステータスはエラー（`Error:` で始まる）になる。
+/// (b) 「設定に戻る」を押して `error_message` が消えても、ステータスはエラーのまま。
+///     その後の通常のメッセージ（`SearchProgress`）で、エラーではなくなる。
+#[test]
+fn st028_status_kind_follows_the_message_not_the_error_screen() {
+    // (a)
+    let mut app = super::fixtures::error_app();
+    app.process_messages_for_test();
+    assert!(app.status_message().starts_with("Error:"));
+    assert!(
+        app.status_is_error(),
+        "(a) エラーを受け取ってもエラー扱いでない"
+    );
+
+    // (b)
+    click_button(&mut app, "設定に戻る");
+    assert_eq!(app.current_screen(), &AppScreen::Config);
+    assert!(app.status_message().starts_with("Error:"));
+    assert!(
+        app.status_is_error(),
+        "(b) 「設定に戻る」の後、Error: のメッセージがエラー扱いでなくなった"
+    );
+    app.sender()
+        .send(AppMessage::SearchProgress("searching".into()))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(
+        !app.status_is_error(),
+        "(b) 通常のメッセージがエラー扱いのまま"
+    );
+}
+
+/// ST-028(c): タブでエラー画面を離れても `error_message` は残るが、その後の通常のメッセージは
+/// エラーとして扱われないこと
+#[test]
+fn st028_normal_message_after_leaving_the_error_screen_by_tab_is_not_an_error() {
+    let mut app = super::fixtures::error_app();
+    app.process_messages_for_test();
+    app.set_current_screen(AppScreen::Config);
+    assert!(
+        !app.error_message().is_empty(),
+        "前提: エラー画面用のメッセージが残っているはず"
+    );
+    app.sender()
+        .send(AppMessage::SearchProgress("searching".into()))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(
+        !app.status_is_error(),
+        "(c) エラー画面をタブで離れた後の通常のメッセージがエラー扱い"
+    );
+}
+
+/// ステータスバーに描画されたメッセージの色
+fn painted_status_color(app: &mut ZoomDownloaderApp) -> egui::Color32 {
+    let m = super::layout::Probe::new().frames(app, 2);
+    m.text_color(app.status_message())
+}
+
+/// ST-028（描画）: 「設定に戻る」の後、`Error:` のメッセージはエラーの色で描画されること
+#[test]
+fn st028_error_status_is_painted_in_the_error_color_after_back_to_config() {
+    let mut app = create_test_app();
+    let ready = painted_status_color(&mut app);
+    assert!(!app.status_is_error());
+    assert_eq!(ready, app.status_color());
+
+    let mut app = super::fixtures::error_app();
+    app.process_messages_for_test();
+    click_button(&mut app, "設定に戻る");
+    let painted = painted_status_color(&mut app);
+    assert!(app.status_message().starts_with("Error:"));
+    assert!(app.error_message().is_empty());
+    assert!(app.status_is_error());
+    assert_eq!(painted, app.status_color());
+    assert_ne!(painted, ready);
+}
+
+/// ST-028（描画）: タブでエラー画面を離れた後の通常のメッセージは、通常の色で描画されること
+#[test]
+fn st028_normal_status_is_painted_in_the_normal_color_after_leaving_the_error_screen_by_tab() {
+    let mut app = create_test_app();
+    let ready = painted_status_color(&mut app);
+
+    let mut app = super::fixtures::error_app();
+    app.process_messages_for_test();
+    app.set_current_screen(AppScreen::Config);
+    app.sender()
+        .send(AppMessage::SearchProgress("searching".into()))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(!app.error_message().is_empty());
+    assert!(!app.status_is_error());
+    let painted = painted_status_color(&mut app);
+    assert_eq!(painted, ready);
+    assert_eq!(painted, app.status_color());
+}
+
+/// ST-029(1): 日付の入力エラー（3種）はエラーとして表示されること
+#[test]
+fn st029_invalid_date_is_an_error() {
+    let cases = [
+        ("2026-13-99", "2026-01-31", "エラー: 開始日の形式が不正です"),
+        ("2026-01-01", "not-a-date", "エラー: 終了日の形式が不正です"),
+        (
+            "2026-02-01",
+            "2026-01-31",
+            "エラー: 開始日は終了日以前にしてください",
+        ),
+    ];
+    for (from, to, prefix) in cases {
+        let mut app = super::fixtures::recordings_app_with(mock_services());
+        app.set_search_dates(from, to);
+        click_button(&mut app, "検索実行");
+        assert!(
+            app.status_message().starts_with(prefix),
+            "{from} / {to}: {}",
+            app.status_message()
+        );
+        assert!(
+            app.status_is_error(),
+            "{from} / {to}: {}",
+            app.status_message()
+        );
+    }
+}
+
+/// ST-029(2): 設定の保存の失敗はエラー、成功は通常のメッセージとして表示されること
+#[test]
+fn st029_config_save_result_kind() {
+    use zoom_video_mover_lib::services::MockConfigService;
+    for (fail, expected, is_error) in [
+        (true, "Failed to save configuration", true),
+        (false, "Configuration saved", false),
+    ] {
+        let mut config = MockConfigService::new();
+        config.expect_save_config().returning(move |_, _| {
+            if fail {
+                Err("disk full".into())
+            } else {
+                Ok(())
+            }
+        });
+        let mut services = mock_services();
+        services.config_service = Box::new(config);
+        let mut app = ZoomDownloaderApp::new_with_services(services);
+        assert_eq!(app.current_screen(), &AppScreen::Config);
+        click_button(&mut app, "設定を保存");
+        assert!(
+            app.status_message().contains(expected),
+            "{}",
+            app.status_message()
+        );
+        assert_eq!(app.status_is_error(), is_error, "{}", app.status_message());
+    }
+}
+
+/// ST-029(3): ダウンロードの失敗を知らせる進捗行だけがエラーで、次の進捗行で通常に戻ること
+#[test]
+fn st029_file_failed_progress_is_an_error() {
+    let mut app = create_test_app();
+    app.sender()
+        .send(progress(DownloadProgressEvent::FileFailed {
+            file_name: "a.mp4".into(),
+            error: "boom".into(),
+        }))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(app.status_message().starts_with("Failed"));
+    assert!(app.status_is_error());
+
+    app.sender()
+        .send(progress(DownloadProgressEvent::FileStarted {
+            file_name: "b.mp4".into(),
+            total_bytes: None,
+        }))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(!app.status_is_error());
+}
+
+/// ST-029(4): 失敗があるダウンロード完了だけがエラーで表示されること
+#[test]
+fn st029_download_complete_with_failures_is_an_error() {
+    for (failed_files, is_error) in [(1, true), (0, false)] {
+        let mut app = create_test_app();
+        app.sender()
+            .send(progress(DownloadProgressEvent::Overall(
+                OverallProgressSnapshot {
+                    total_files: 2,
+                    completed_files: 2 - failed_files,
+                    skipped_files: 0,
+                    failed_files,
+                    bytes_received: 0,
+                    total_bytes: None,
+                },
+            )))
+            .unwrap();
+        app.sender()
+            .send(AppMessage::DownloadComplete(vec!["a".into()]))
+            .unwrap();
+        app.process_messages_for_test();
+        assert_eq!(app.status_is_error(), is_error, "{}", app.status_message());
+        assert_eq!(
+            app.status_message().contains("(1 failed)"),
+            is_error,
+            "{}",
+            app.status_message()
+        );
+    }
+}
+
+/// ST-029(5): 検索の進捗・録画の取得・ダウンロードのキャンセルは通常のメッセージであること
+#[test]
+fn st029_other_messages_are_info() {
+    let mut app = create_test_app();
+    app.sender()
+        .send(AppMessage::SearchProgress("searching".into()))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(!app.status_is_error());
+
+    app.sender()
+        .send(AppMessage::RecordingsLoaded(one_recording()))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(!app.status_is_error());
+
+    app.sender()
+        .send(AppMessage::DownloadCancelled(vec![]))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(!app.status_is_error());
+}
+
+/// ST-029(6): 設定の読込の結果（作成失敗・作成成功・読込失敗）の種類
+#[test]
+fn st029_config_load_result_kind() {
+    use zoom_video_mover_lib::services::MockConfigService;
+    // (ファイルなしか, サンプル作成の成否, 期待する文字, エラーか)
+    let cases = [
+        (true, false, "failed to create", true),
+        (true, true, "Created", false),
+        (false, true, "Failed to load configuration", true),
+    ];
+    for (not_found, create_ok, expected, is_error) in cases {
+        let mut config = MockConfigService::new();
+        config
+            .expect_migrate_legacy_config()
+            .returning(|_, _| Ok(false));
+        config.expect_load_config().returning(move |_| {
+            if not_found {
+                Err(Box::new(std::io::Error::from(std::io::ErrorKind::NotFound)))
+            } else {
+                Err("broken".into())
+            }
+        });
+        config.expect_create_sample_config().returning(move |_| {
+            if create_ok {
+                Ok(())
+            } else {
+                Err("denied".into())
+            }
+        });
+        let mut services = mock_services();
+        services.config_service = Box::new(config);
+        let mut app = ZoomDownloaderApp::new_with_services(services);
+        click_button(&mut app, "設定を読込");
+        assert!(
+            app.status_message().contains(expected),
+            "{expected}: {}",
+            app.status_message()
+        );
+        assert_eq!(
+            app.status_is_error(),
+            is_error,
+            "{expected}: {}",
+            app.status_message()
+        );
+    }
+}
+
+/// 指定のリトライ付きエラーを受け取って処理する
+fn receive_error(app: &mut ZoomDownloaderApp, retry: RetryAction) {
+    app.sender()
+        .send(AppMessage::Error(ErrorReport {
+            message: "diag error".to_string(),
+            kind: ErrorKind::Network,
+            retry: Some(retry),
+        }))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(app.status_is_error());
+}
+
+/// ST-028(d): 再実行するものがないリトライでも、古い `Error:` はステータスに残らないこと
+#[test]
+fn st028_retry_without_anything_to_rerun_resets_the_status_to_ready() {
+    let mut app = create_test_app();
+    receive_error(&mut app, RetryAction::ExchangeToken);
+    app.retry_last_operation();
+    assert_eq!(app.status_message(), "Ready");
+    assert!(!app.status_is_error());
+}
+
+/// ST-028(d): 認証のリトライは、結果が届くまで `Retrying...`（通常）を表示すること
+///
+/// モックの処理は、テストが合図（送信側を drop）するまで止めておく。
+/// アサーションが失敗しても、送信側が drop されるのでスレッドは残らない。
+#[test]
+fn st028_retry_of_auth_shows_retrying_until_the_result_arrives() {
+    use std::sync::{mpsc, Mutex};
+    use zoom_video_mover_lib::services::MockAuthService;
+
+    // (i) GenerateAuthUrl
+    let (gate, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let mut auth = MockAuthService::new();
+    auth.expect_generate_auth_url().returning(move |_, _| {
+        let _ = wait.lock().unwrap().recv();
+        Ok("https://diag.invalid/oauth".to_string())
+    });
+    let mut services = mock_services();
+    services.auth_service = Arc::new(auth);
+    let mut app = ZoomDownloaderApp::new_with_services(services);
+    receive_error(&mut app, RetryAction::GenerateAuthUrl);
+    app.retry_last_operation();
+    assert_eq!(app.status_message(), "Retrying...");
+    assert!(!app.status_is_error());
+    drop(gate);
+    pump_until(&mut app, |a| {
+        a.status_message().contains("Auth URL generated")
+    });
+    assert!(!app.status_is_error());
+
+    // (ii) ExchangeToken
+    let (gate, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let mut auth = MockAuthService::new();
+    auth.expect_exchange_code_for_token()
+        .returning(move |_, _, _| {
+            let _ = wait.lock().unwrap().recv();
+            Ok(test_session("diag_token"))
+        });
+    let mut services = mock_services();
+    services.auth_service = Arc::new(auth);
+    let mut app = super::fixtures::auth_app_with(super::fixtures::AUTH_URL, services);
+    app.process_messages_for_test();
+    receive_error(&mut app, RetryAction::ExchangeToken);
+    app.retry_last_operation();
+    assert_eq!(app.status_message(), "Retrying...");
+    assert!(!app.status_is_error());
+    drop(gate);
+    pump_until(&mut app, |a| {
+        a.status_message() == "Authentication completed."
+    });
+    assert!(!app.status_is_error());
+}
+
+/// ST-029(7): 設定の移行の追記は、元のメッセージの種類を変えないこと
+#[test]
+fn st029_migration_notice_keeps_the_status_kind() {
+    use zoom_video_mover_lib::services::MockConfigService;
+    if zoom_video_mover_lib::default_config_path().is_none() {
+        eprintln!("skip: 設定のパスが取れない環境では移行の処理が呼ばれない");
+        return;
+    }
+    // (ファイルなしか, 期待する文字, エラーか)
+    let cases = [
+        (false, "Failed to load configuration", true),
+        (true, "Created", false),
+    ];
+    for (not_found, expected, is_error) in cases {
+        let mut config = MockConfigService::new();
+        config
+            .expect_migrate_legacy_config()
+            .returning(|_, _| Ok(true));
+        config.expect_load_config().returning(move |_| {
+            if not_found {
+                Err(Box::new(std::io::Error::from(std::io::ErrorKind::NotFound)))
+            } else {
+                Err("broken".into())
+            }
+        });
+        config.expect_create_sample_config().returning(|_| Ok(()));
+        let mut services = mock_services();
+        services.config_service = Box::new(config);
+        let mut app = ZoomDownloaderApp::new_with_services(services);
+        click_button(&mut app, "設定を読込");
+        assert!(
+            app.status_message().contains("Settings were migrated"),
+            "{}",
+            app.status_message()
+        );
+        assert!(
+            app.status_message().contains(expected),
+            "{expected}: {}",
+            app.status_message()
+        );
+        assert_eq!(app.status_is_error(), is_error, "{}", app.status_message());
+    }
+}

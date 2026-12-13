@@ -5,6 +5,7 @@
 //! `label`、ラベル・テキスト入力の文字は `value` に入る。
 //! クリップされたりウィンドウの外にあるウィジェットもノードとして存在するため、
 //! 「見えているか」は矩形で判定する（`window.contains_rect(rect)`）。
+//! 文字の色は accesskit にはないので、フレームが出力する図形（Shape）の文字から読む（`text_color`）。
 
 use super::helpers::run_frame;
 use super::screenshot::default_window_rect;
@@ -45,6 +46,28 @@ impl Node {
 pub struct Measured {
     nodes: Vec<Node>,
     focused: Option<Node>,
+    /// 描画された文字（全文）と色
+    texts: Vec<(String, egui::Color32)>,
+}
+
+/// 図形から文字と色を集める（`Shape::Vec` は再帰でたどる）
+///
+/// 色の決め方は epaint の tessellator と同じ: `override_text_color`、なければ先頭セクションの色、
+/// それが `PLACEHOLDER` なら `fallback_color`（セクションが空のときも `fallback_color`）。
+fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Color32)>) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_texts(s, out)),
+        egui::Shape::Text(t) => {
+            let color = t.override_text_color.unwrap_or_else(|| {
+                match t.galley.job.sections.first().map(|s| s.format.color) {
+                    Some(c) if c != egui::Color32::PLACEHOLDER => c,
+                    _ => t.fallback_color,
+                }
+            });
+            out.push((t.galley.text().to_string(), color));
+        }
+        _ => {}
+    }
 }
 
 impl Measured {
@@ -133,6 +156,28 @@ impl Measured {
                 self.all(Role::Label)
                     .iter()
                     .map(|n| format!("    {}", n.describe()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        }
+    }
+
+    /// 文字が完全一致する描画テキストの色（ちょうど1個でなければパニック）
+    pub fn text_color(&self, text: &str) -> egui::Color32 {
+        let hits: Vec<egui::Color32> = self
+            .texts
+            .iter()
+            .filter(|(t, _)| t == text)
+            .map(|(_, c)| *c)
+            .collect();
+        match hits.as_slice() {
+            [one] => *one,
+            _ => panic!(
+                "描画テキスト {text:?} に一致するものが {} 個ある（ちょうど1個のはず）。\n  描画されたテキスト一覧:\n{}",
+                hits.len(),
+                self.texts
+                    .iter()
+                    .map(|(t, c)| format!("    {t:?} color={c:?}"))
                     .collect::<Vec<_>>()
                     .join("\n")
             ),
@@ -246,8 +291,16 @@ impl Probe {
             .iter()
             .find(|(id, _)| *id == update.focus && Some(*id) != root)
             .and_then(|(_, n)| to_node(n));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
         output.drop_without_applying_deltas();
-        Measured { nodes, focused }
+        Measured {
+            nodes,
+            focused,
+            texts,
+        }
     }
 
     /// `n` フレーム実行して、最後のフレームのノードを返す

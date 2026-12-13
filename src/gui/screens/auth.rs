@@ -1,10 +1,11 @@
 //! SC003: 認証画面
 
+use crate::gui::state::{StatusLine, STATUS_AUTH_URL_READY, STATUS_BROWSER_OPEN_FAILED};
 use crate::gui::theme::{
     button_row, card_frame, screen_scroll, PRIMARY, SUCCESS_BG, SUCCESS_TEXT, TEXT_EDIT_MARGIN,
     TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
 };
-use crate::gui::ZoomDownloaderApp;
+use crate::gui::{LogLevel, ZoomDownloaderApp};
 use eframe::egui;
 use egui::emath::GuiRounding as _;
 use egui::Color32;
@@ -115,7 +116,24 @@ impl ZoomDownloaderApp {
                         .fill(PRIMARY)
                         .corner_radius(egui::CornerRadius::same(8));
                 if ui.add(open_btn).clicked() {
-                    let _ = self.services.browser_launcher.open_url(&url_for_open);
+                    match self.services.browser_launcher.open_url(&url_for_open) {
+                        Ok(()) => {
+                            // 前回の失敗の案内が残っていたら、URL 生成後の案内に戻す。
+                            // それ以外のときはステータスを変えない
+                            if self.status.message == STATUS_BROWSER_OPEN_FAILED {
+                                self.status = StatusLine::info(STATUS_AUTH_URL_READY);
+                            }
+                        }
+                        // 起動エラーの文には起動コマンド（認可 URL を含みうる）が入るので、表示もログもしない
+                        Err(_) => {
+                            self.status = StatusLine::error(STATUS_BROWSER_OPEN_FAILED);
+                            self.add_log_entry(
+                                LogLevel::Error,
+                                "Failed to open the browser".to_string(),
+                                None,
+                            );
+                        }
+                    }
                 }
             });
 
