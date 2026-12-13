@@ -89,17 +89,20 @@ fn font_definitions() -> egui::FontDefinitions {
 ///
 /// 事後条件:
 /// - 日本語フォント（NotoSansJP）が設定される
-/// - ライトテーマが適用される
+/// - OS のテーマ設定（ライト／ダーク）によらず、ライトテーマが適用される
 /// - フォントサイズ・スペーシング・色が読みやすく調整される
 pub fn setup_gui_appearance(ctx: &egui::Context) {
     // 日本語フォント（NotoSansJP）を埋め込み設定
     ctx.set_fonts(font_definitions());
 
-    // ライトテーマを明示的に設定（カラーパレット適用）
-    ctx.set_visuals(egui::Visuals::light());
+    // テーマとスタイルの設定。
+    // egui はダーク用とライト用のスタイルを別々に持ち、OS のテーマ設定に合わせて切り替える。
+    // この関数が呼ばれる時点（最初のフレームより前）では egui は OS のテーマを知らないので、
+    // 両方に同じ設定を入れる。片方だけだと、OS がもう片方のテーマのときに egui の既定の見た目になる。
+    ctx.all_styles_mut(|style| {
+        // ライトテーマを明示的に設定（カラーパレット適用）
+        style.visuals = egui::Visuals::light();
 
-    // フォントとスタイルの設定
-    ctx.global_style_mut(|style| {
         // フォントサイズを大幅に拡大（日本語の可読性向上）
         for font_id in style.text_styles.values_mut() {
             font_id.size = (font_id.size * 1.5).max(20.0);
@@ -220,6 +223,48 @@ pub(in crate::gui) fn add_progress_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OS のテーマ設定（ライト／ダーク／不明）によらず、アプリのテーマが適用されること
+    ///
+    /// egui はダーク用とライト用のスタイルを別々に持ち、OS のテーマに合わせて切り替える。
+    /// `setup_gui_appearance` が呼ばれるのは egui が OS のテーマを知る前（最初のフレームより前）
+    /// なので、片方だけに設定すると、OS がもう片方のテーマのときに egui の既定の見た目になる。
+    #[test]
+    fn appearance_is_applied_under_any_system_theme() {
+        for system_theme in [None, Some(egui::Theme::Dark), Some(egui::Theme::Light)] {
+            let ctx = egui::Context::default();
+            setup_gui_appearance(&ctx);
+
+            // 最初のフレームで、egui は OS のテーマを受け取る
+            let raw_input = egui::RawInput {
+                system_theme,
+                ..Default::default()
+            };
+            let mut style = None;
+            ctx.run_ui(raw_input, |ui| style = Some(ui.ctx().global_style()))
+                .drop_without_applying_deltas();
+            let style = style.expect("フレームが実行されていない");
+
+            assert!(
+                !style.visuals.dark_mode,
+                "OS のテーマが {system_theme:?} のとき、ライトテーマになっていない"
+            );
+            assert_eq!(
+                style.visuals.panel_fill, BG_BASE,
+                "OS のテーマが {system_theme:?} のとき、配色が適用されていない"
+            );
+            assert_eq!(
+                style.spacing.button_padding,
+                egui::vec2(20.0, 10.0),
+                "OS のテーマが {system_theme:?} のとき、余白が適用されていない"
+            );
+            assert_eq!(
+                style.visuals.text_options.color_transfer_function,
+                egui::epaint::FontColorTransferFunction::Gamma(0.55),
+                "OS のテーマが {system_theme:?} のとき、文字の濃さの補正が適用されていない"
+            );
+        }
+    }
 
     /// フォントの構成が Cargo.toml の機能指定どおりであること
     ///
