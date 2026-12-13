@@ -2,7 +2,8 @@
 name = "zoom_video_mover"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.100"
+resolver = "3"
 build = "build.rs"
 publish = false
 

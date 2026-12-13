@@ -306,7 +306,7 @@ impl ZoomDownloaderApp {
         egui::Frame::new()
             .fill(BG_CARD)
             .corner_radius(egui::CornerRadius::same(8))
-            .stroke(egui::Stroke::new(1.0, BORDER_DEFAULT))
+            .stroke(egui::Stroke::new(1.0_f32, BORDER_DEFAULT))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {

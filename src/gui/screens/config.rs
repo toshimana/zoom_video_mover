@@ -106,7 +106,7 @@ impl ZoomDownloaderApp {
             egui::Frame::new()
                 .fill(WARNING_BG)
                 .corner_radius(egui::CornerRadius::same(8))
-                .stroke(egui::Stroke::new(1.0, WARNING_TEXT))
+                .stroke(egui::Stroke::new(1.0_f32, WARNING_TEXT))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(
@@ -117,7 +117,7 @@ impl ZoomDownloaderApp {
             egui::Frame::new()
                 .fill(WARNING_BG)
                 .corner_radius(egui::CornerRadius::same(8))
-                .stroke(egui::Stroke::new(1.0, WARNING_TEXT))
+                .stroke(egui::Stroke::new(1.0_f32, WARNING_TEXT))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(
@@ -128,7 +128,7 @@ impl ZoomDownloaderApp {
             egui::Frame::new()
                 .fill(SUCCESS_BG)
                 .corner_radius(egui::CornerRadius::same(8))
-                .stroke(egui::Stroke::new(1.0, SUCCESS_TEXT))
+                .stroke(egui::Stroke::new(1.0_f32, SUCCESS_TEXT))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(

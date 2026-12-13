@@ -15,6 +15,21 @@
 - [x] Phase 4: デッドコード削除、依存の整理と更新、`gui.rs` 分割
 - [x] Phase 5: リポジトリ整理、CI、テスト、ドキュメント
 
+## 追加計画: ツールチェーン・egui・ライセンス（2026-12-13 承認）
+
+ユーザーの指示: ツールチェーンを上げる、egui も最新へ、ライセンスは MIT、chrono の勧告は理由付きで除外。
+
+実装の担当は Fable を含めて問題の複雑さで選ぶ（低 = Haiku、中 = Sonnet、高 = Opus、誤りが既存のテストで検出されない判断 = Fable）。差分のレビューは公式の `code-review` スキルで行う。ステップごとに検証してコミットする。push はしない。
+
+- [x] Step 1（Sonnet）: ツールチェーンを 1.100.1 に固定（`rust-toolchain.toml`、`rust-version = "1.100"`、`resolver = "3"`、CI は `rustup toolchain install`）。依存の版は変えない
+- [ ] Step 2: eframe / egui を 0.38 へ
+  - [ ] 2a（Fable）: 中核。`logic` と `ui` の分割、glow の維持、機能指定（`clipboard`、絵文字フォント、Linux 向け winit）
+  - [ ] 2b（Opus）: 画面コードとテストの追従、テスト用の描画コードの wgpu 30 対応
+  - [ ] 2c（Fable）: 見た目の判定（文字の濃さの補正の要否）、実機描画のスモークテスト
+- [ ] Step 3（Sonnet）: 依存の更新（`cargo update`、`image` を PNG のみに）、`cargo deny check` の全項目通過、chrono の除外
+- [ ] Step 4（Haiku）: MIT の LICENSE、`license = "MIT"`、README のライセンス節、版の記述の更新
+- [ ] 記録: レビューの追記、「未解決」の整理
+
 ## 未検証の前提
 
 - チャンク境界日の重複と `meeting:read` スコープの付与は Zoom API の挙動に依存し、実機では未確認。
@@ -76,6 +91,15 @@
 - CI は push していないため、ワークフロー自体は未実行。Linux / macOS ジョブとタグ契機のリリースジョブは未検証。
 - ツールチェーンは 1.87.0 に固定（`rust-toolchain.toml` と `ci.yml` の `dtolnay/rust-toolchain@` を同時に上げること）。
 - `cargo deny check` は bans / licenses / sources が成功、advisories が失敗。CI では成功する 3 項目のみ実行。
+
+### 追加計画 Step 1: ツールチェーン 1.100.1（2026-12-13 完了）
+
+- 検証: fmt / clippy / `cargo test --locked --all-features`（156 件）/ `cargo build --locked` / `cargo audit`（quick-xml 2 件を除外）/ `cargo deny check bans licenses sources` / actionlint がすべて成功。`Cargo.lock` は無変更。公式の `code-review`（low）から指摘は返らなかった。
+- ツールチェーンの版は `rust-toolchain.toml` だけで決まる。CI は各ジョブで引数なしの `rustup toolchain install` を実行する（ローカルで同じコマンドを実行して確認。CI 上では未実行）。Phase 5 の「`ci.yml` の `dtolnay/rust-toolchain@` を同時に上げる」は不要になった。
+- 新しい rustc の指摘 13 か所（`Stroke::new(1.0, …)` の浮動小数リテラルを f32 と推論する動作が将来エラーになる）と、clippy の `for_kv_map` 1 か所を修正。挙動は変わらない。
+- `resolver = "3"` により、`cargo update` は `rust-version` と互換の版を既定で選ぶ。Phase 4 の「`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` を付ける」は不要になった。
+- ローカルの cargo-deny を 0.22.3 に入れ替えた（0.18.3 は現在の勧告データベースを読めない）。
+- 注意: 新しいツールチェーンでの初回ビルドで、`aws-lc-sys` の C コンパイルが 2 回続けて失敗し、3 回目で成功した（サブエージェントの報告。失敗の内容は未確認）。CI の再試行は 1 回なので、CI で失敗が続く場合は回数の見直しが必要。
 
 ## 未解決（判断が必要）
 

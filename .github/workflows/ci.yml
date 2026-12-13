@@ -7,11 +7,10 @@
 #   cargo-deny     … cargo deny check bans licenses sources（重複バージョンは警告のみ）
 #   release        … v* タグの push 時のみ。Windows x86_64 バイナリを GitHub Release に添付する
 #
-# ツールチェーン: rust-toolchain.toml（channel = "stable", rustfmt, clippy）に従う。
-#   dtolnay/rust-toolchain@1.87.0 は同じチャンネルを導入し、以降の cargo は rustup がファイルを読んで同じものを使う。
-# MSRV について: Cargo.toml の rust-version（現在 1.87）は開発環境の stable と一致しているため、
-#   独立した MSRV ジョブは置いていない。CI の stable は 1.87 より新しくなりうるので、
-#   rust-version を上げ下げする際はローカル（1.87）での `cargo build` と合わせて見直すこと。
+# ツールチェーン: 版は rust-toolchain.toml だけで決まる（channel = "1.100.1", rustfmt, clippy, rust-src）。
+#   CI は各ジョブで `rustup toolchain install`（引数なし）を実行し、そのファイルが指す版とコンポーネントを導入する。
+# MSRV について: Cargo.toml の rust-version（現在 1.100）は rust-toolchain.toml の版と同じ系列に揃えているため、
+#   独立した MSRV ジョブは置いていない。rust-toolchain.toml の版を上げ下げする際は rust-version も合わせて見直すこと。
 
 name: CI
 
@@ -42,9 +41,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust (channel from rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.87.0
-        with:
-          components: rustfmt, clippy
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
 
@@ -89,7 +86,7 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
 
       - name: Install Rust (channel from rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.87.0
+        run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
 
@@ -104,6 +101,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: Install Rust (channel from rust-toolchain.toml)
+        run: rustup toolchain install
 
       # ビルド済みバイナリを導入する（ソースからのビルドは不要。ローカル検証と同じ 0.22.1 に固定）
       - name: Install cargo-audit
@@ -130,7 +130,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust (channel from rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.87.0
+        run: rustup toolchain install
 
       # ビルド済みバイナリ（ローカル検証と同じ 0.22.3）。現在のアドバイザリDB（CVSS 4.0）を読めるのは 0.19 以降。
       - name: Install cargo-deny
@@ -154,7 +154,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust (channel from rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@1.87.0
+        run: rustup toolchain install
 
       - name: Build release binary
         shell: bash

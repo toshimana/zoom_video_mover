@@ -75,7 +75,7 @@ pub fn setup_gui_appearance(ctx: &egui::Context) {
     // フォントとスタイルの設定
     ctx.style_mut(|style| {
         // フォントサイズを大幅に拡大（日本語の可読性向上）
-        for (_, font_id) in style.text_styles.iter_mut() {
+        for font_id in style.text_styles.values_mut() {
             font_id.size = (font_id.size * 1.5).max(20.0);
         }
 
@@ -95,26 +95,26 @@ pub fn setup_gui_appearance(ctx: &egui::Context) {
         // noninteractive
         style.visuals.widgets.noninteractive.bg_fill = BG_CARD;
         style.visuals.widgets.noninteractive.corner_radius = rounding;
-        style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+        style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
 
         // inactive
         style.visuals.widgets.inactive.bg_fill = Color32::from_gray(245);
         style.visuals.widgets.inactive.weak_bg_fill = Color32::from_gray(240);
         style.visuals.widgets.inactive.corner_radius = rounding;
-        style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
-        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_DEFAULT);
+        style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
+        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_DEFAULT);
 
         // hovered
         style.visuals.widgets.hovered.bg_fill = Color32::from_gray(230);
         style.visuals.widgets.hovered.weak_bg_fill = Color32::from_gray(225);
         style.visuals.widgets.hovered.corner_radius = rounding;
-        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+        style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
 
         // active
         style.visuals.widgets.active.bg_fill = PRIMARY;
         style.visuals.widgets.active.weak_bg_fill = PRIMARY_HOVER;
         style.visuals.widgets.active.corner_radius = rounding;
-        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, TEXT_ON_PRIMARY);
+        style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_ON_PRIMARY);
 
         // パネル・ウィンドウ背景
         style.visuals.panel_fill = BG_BASE;
@@ -145,7 +145,7 @@ pub(in crate::gui) fn card_frame() -> egui::Frame {
             spread: 0,
             color: Color32::from_black_alpha(15),
         })
-        .stroke(egui::Stroke::new(1.0, BORDER_DEFAULT))
+        .stroke(egui::Stroke::new(1.0_f32, BORDER_DEFAULT))
         .inner_margin(egui::Margin::same(20))
         .outer_margin(egui::Margin::symmetric(0, 6))
 }
@@ -158,7 +158,7 @@ pub(in crate::gui) fn error_card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(ERROR_BG)
         .corner_radius(egui::CornerRadius::same(12))
-        .stroke(egui::Stroke::new(2.0, ERROR))
+        .stroke(egui::Stroke::new(2.0_f32, ERROR))
         .inner_margin(egui::Margin::same(20))
         .outer_margin(egui::Margin::symmetric(0, 6))
 }

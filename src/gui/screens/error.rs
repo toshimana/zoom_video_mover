@@ -114,7 +114,7 @@ impl ZoomDownloaderApp {
 
                 let back_btn = egui::Button::new("設定に戻る")
                     .corner_radius(egui::CornerRadius::same(8))
-                    .stroke(egui::Stroke::new(1.0, PRIMARY));
+                    .stroke(egui::Stroke::new(1.0_f32, PRIMARY));
                 if ui.add_sized([120.0, 40.0], back_btn).clicked() {
                     self.error_message.clear();
                     self.error_details.clear();
