@@ -2,18 +2,10 @@
 # https://embarkstudios.github.io/cargo-deny/
 #
 # 実行: cargo deny check
-# cargo-deny はビルド済みバイナリ（0.22.3）を使う。0.19 以降は rustc 1.88 以上を要するため
-# rustc 1.87 では `cargo install` できず、ビルドできる 0.18.3 は現在のアドバイザリDB（CVSS 4.0）を読めない。
-#
-# 現状（2026-12 時点）: bans / licenses / sources は通過、advisories は以下の理由で失敗する。
-# CI では `cargo deny check bans licenses sources` のみ実行し、解消後に `cargo deny check` へ切り替える。
-#   licenses:   Cargo.toml の `publish = false` により [licenses.private] で自身は対象外（通過）。
-#   advisories: いずれも推移的・既知の警告で、cargo audit では警告扱い（CI は失敗しない）。
-#     - RUSTSEC-2026-0543 chrono は保守終了（直接依存。安全な更新先なし。jiff / time への移行判断が必要）
-#     - RUSTSEC-2026-0386 tokio 1.49 の AsyncFd（Unix のみ）が unsound。修正版 1.51.6+ は
-#       rust-version 1.87 では解決されない（`cargo update -p tokio` は 1.50 止まり）
-#     - yanked: owned_ttf_parser 0.25.1 は 0.25.2 以降へ上げると ab_glyph 0.2.32 がビルドできないため
-#       ab_glyph の更新とセットで解消する。core2 は全バージョンが yank 済み（上流の置き換え待ち）
+# cargo-deny はローカルも CI も 0.22.3 を使う（0.18.3 では現在の勧告データベースを読めなかった）。
+# 全項目（advisories / bans / licenses / sources）が通る状態を保つ。
+#   licenses:   Cargo.toml の `publish = false` により [licenses.private] で自身は対象外にしている。
+#   advisories: 除外している勧告とその理由は [advisories] ignore のコメントに記載している。
 
 [graph]
 # 判定対象のプラットフォーム。リリース対象（Windows x86_64）に加え、
@@ -33,13 +25,11 @@ unmaintained = "workspace"
 unsound = "workspace"
 yanked = "deny"
 ignore = [
-    # quick-xml 0.38.4 の脆弱性（2件）。依存経路は Linux のアクセシビリティ層のみ:
-    #   eframe -> egui-winit -> accesskit_unix -> atspi -> zbus_xml -> quick-xml
-    # Windows 版（リリース対象）には含まれず、上流（zbus_xml / atspi）の新リリースが出るまで更新できない。
-    # 解除条件: `cargo update -p quick-xml` 等で修正版に上がるか、依存経路が無くなった時点で削除すること。
-    # （.github/workflows/ci.yml の cargo audit の --ignore と同期させる）
-    { id = "RUSTSEC-2026-0194", reason = "quick-xml via Linux-only accesskit_unix/zbus_xml; no fixed release reachable upstream yet" },
-    { id = "RUSTSEC-2026-0195", reason = "quick-xml via Linux-only accesskit_unix/zbus_xml; no fixed release reachable upstream yet" },
+    # chrono は「保守されていない」という情報提供の勧告（脆弱性ではなく、修正版は存在しない）。
+    # 自前のコードも chrono を使うが、oauth2 5.0 も chrono に依存しているため、
+    # 自前のコードを別のクレートへ移行しても依存ツリーからは消えない。
+    # 解除条件: oauth2 が chrono への依存を外したら、自前のコードの移行（jiff など）と合わせて再検討する。
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (informational, no fixed version); oauth2 5.0 also depends on it, so migrating our own code would not remove it" },
 ]
 
 [licenses]

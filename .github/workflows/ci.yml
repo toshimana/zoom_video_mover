@@ -3,8 +3,8 @@
 # ジョブ構成:
 #   windows        … 必須。fmt / build / clippy / test（全フィーチャー）。リリース対象と同じ Windows x86_64
 #   other-os       … 参考。Linux / macOS でのビルドとテスト（未検証のため失敗してもワークフローは失敗にしない）
-#   security-audit … cargo audit（脆弱性があれば失敗。下記の既知2件のみ除外）
-#   cargo-deny     … cargo deny check bans licenses sources（重複バージョンは警告のみ）
+#   security-audit … cargo audit（脆弱性があれば失敗。除外なし）
+#   cargo-deny     … cargo deny check（advisories / bans / licenses / sources の全項目。重複バージョンは警告のみ）
 #   release        … v* タグの push 時のみ。Windows x86_64 バイナリを GitHub Release に添付する
 #
 # ツールチェーン: 版は rust-toolchain.toml だけで決まる（channel = "1.100.1", rustfmt, clippy, rust-src）。
@@ -112,16 +112,8 @@ jobs:
           tool: cargo-audit@0.22.1
 
       # 脆弱性（vulnerability）が見つかれば失敗する。unmaintained / unsound / yanked は警告として表示のみ。
-      # 除外しているのは quick-xml 0.38.4 の2件だけ:
-      #   依存経路は Linux のアクセシビリティ層のみ（eframe -> egui-winit -> accesskit_unix -> atspi -> zbus_xml -> quick-xml）で、
-      #   リリース対象の Windows 版には含まれず、上流（zbus_xml / atspi）の新リリースが出るまで更新できない。
-      #   解除条件: quick-xml が修正版に上がる（`cargo update -p quick-xml` が通る）か、依存経路が無くなったら --ignore を削除する。
-      #   deny.toml の [advisories] ignore と同期させること。
       - name: cargo audit
-        run: >-
-          cargo audit
-          --ignore RUSTSEC-2026-0194
-          --ignore RUSTSEC-2026-0195
+        run: cargo audit
 
   cargo-deny:
     name: Dependency policy (cargo deny)
@@ -138,10 +130,9 @@ jobs:
         with:
           tool: cargo-deny@0.22.3
 
-      # advisories は現時点でローカルでも通らないため対象外（理由と解消条件は deny.toml 冒頭を参照）。
-      # 通るようになったら `cargo deny check` に置き換えること。
-      - name: cargo deny check bans licenses sources
-        run: cargo deny check bans licenses sources
+      # advisories / bans / licenses / sources の全項目を実行する。除外している勧告の理由は deny.toml の [advisories] ignore を参照。
+      - name: cargo deny check
+        run: cargo deny check
 
   release:
     name: Release (Windows x86_64)

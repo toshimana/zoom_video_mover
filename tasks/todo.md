@@ -27,7 +27,7 @@
   - [x] 2b（Opus）: 画面コードとテストの追従、テスト用の描画コードの wgpu 30 対応
   - [x] 2c（Fable）: 見た目の判定（文字の濃さの補正の要否）、実機描画のスモークテスト、入力欄の高さの退行の修正
 - [x] 追加（Fable）: OS がライトテーマのときに、アプリのテーマ（文字の大きさ・余白・配色）が適用されない問題を修正（Step 2 のレビューで判明。以前からある問題）
-- [ ] Step 3（Sonnet）: 依存の更新（`cargo update`、`image` を PNG のみに）、`cargo deny check` の全項目通過、chrono の除外
+- [x] Step 3（Sonnet）: 依存の更新（`cargo update`、`image` を PNG のみに）、`cargo deny check` の全項目通過、chrono の除外
 - [ ] Step 4（Haiku）: MIT の LICENSE、`license = "MIT"`、README のライセンス節、版の記述の更新
 - [ ] 記録: レビューの追記、「未解決」の整理
 
@@ -126,11 +126,24 @@
 - 修正: 両方のスタイルに同じ設定を入れる（`Context::all_styles_mut`）。OS のテーマへの追従（タイトルバーの色）は変えていない。
 - 検証: 再現テスト（OS のテーマが不明・ダーク・ライトの 3 通り）を追加。修正前はライトで失敗し、修正後は成功。OS がライトの条件で描画したスクリーンショット 5 枚が、通常の条件のものとバイト単位で一致。fmt / clippy / `cargo test --locked --all-features`（160 件）/ `cargo build --locked` が成功。OS がライトテーマの実機では未確認。
 
+### 追加計画 Step 3: 依存の更新と `cargo deny`（2026-12-13 完了）
+
+- 検証: fmt / clippy / `cargo test --locked --all-features`（160 件）/ `cargo build --locked` / `cargo audit`（除外なし）/ `cargo deny check`（advisories / bans / licenses / sources の全項目）/ actionlint がすべて成功。リリース構成のビルド（`cargo build --locked --release`。出力先は作業用フォルダ）も成功。
+- レビュー: 公式の `code-review`（low）の指摘は 2 件で、どちらも「確認せよ」という内容。確認の結果、変更は不要だった（ロックファイルに quick-xml 0.38.4・yanked のクレート・古い tokio が残っていないこと、`image` の用途がテストでの PNG 保存だけであること）。
+- `cargo update`（全体）を 1 回実行した。ロックファイルのパッケージ数は 663 から 587 に減った。
+  - tokio 1.50.0 → 1.54.2（RUSTSEC-2026-0386 を解消）。
+  - owned_ttf_parser 0.25.1 → 0.25.3、ab_glyph 0.2.32 → 0.2.33（yanked を解消）。
+  - quick-xml 0.38.4 が消えた（zbus_xml 5.2.1 が quick-xml への依存をやめた）。RUSTSEC-2026-0194 / 0195 の除外を `deny.toml` と `ci.yml` の両方から削除した。
+  - テスト用の `image` を PNG のみにして、core2（全版 yanked）と rav1e などの AVIF・EXR 系の依存が消えた。
+  - 最新より遅れているのは 2 件だけ。generic-array 0.14.7（crypto-common 0.1.7 が `=0.14.7` と指定）と wgpu 30.0.2（egui-wgpu 0.38 が 30 系を要求）。
+- 勧告の除外は chrono（RUSTSEC-2026-0543）の 1 件だけ。理由と解除条件は `deny.toml` に書いた。`cargo audit` の警告は 5 件で、すべて「保守されていない」という情報提供（chrono、ttf-parser、zbus_names、zvariant、zvariant_derive）。chrono 以外は推移的依存のため `cargo deny` では失敗にならない。
+- 更新の前後で変わらないことを確認した: 5 画面のスクリーンショットと実機（glow）のウィンドウの描画結果（どちらもバイト単位で一致）、3 ターゲットの機能指定（eframe・egui・winit など）、通常ビルドに wgpu が入らないこと、`openssl-sys`・`native-tls` が「該当なし」のままであること。
+- Windows の通常ビルドに新しく入ったクレートは 3 つ: `core_detect`・`multiversion_no_op`（encoding_rs 経由）、`utf_types`（utf8_iter 経由）。いずれも crates.io から取得され、ビルドスクリプトを持たない。
+- 訂正: Phase 5 の時点では「tokio の修正版は rustc 1.87 では選ばれない」と記録していたが、原因は rustc の版ではなかった。`cargo update -p tokio` は tokio 自身の依存（mio、socket2、tokio-macros）を動かさないため上がらなかった。
+- CI は未実行（push していない）。`cargo audit` と `cargo deny check` は、新しい勧告が公開されると、コードを変えていなくても失敗する（意図どおり）。
+
 ## 未解決（判断が必要）
 
-- `chrono` が「保守されていない」勧告（RUSTSEC-2026-0543）。除外するか `jiff` / `time` へ移行するか。
-- `tokio` 1.50.0 の勧告（RUSTSEC-2026-0386、Unix の `AsyncFd` のみ）。修正版 1.51.6 以降は rustc 1.87 では選ばれない。ツールチェーンを上げれば解消でき、egui 0.33 以降にも追随できる。
-- yanked の `owned_ttf_parser` 0.25.1 は `ab_glyph` と同時更新が必要（未実施）。`core2` は全版 yanked。
 - LICENSE 未追加（種類が未定）。`.devcontainer` は Rust が入っておらず未修正。dependabot 未設定。
 - 履歴に残る約 170 MB（node_modules、plantuml.jar）は未削除。削除には履歴の書き換えが必要。
 - `.pre-commit-config.yaml` の `security-check` フックを削除した（"token" 等の単語で毎回止まるため）。代わりに gitleaks 等の導入を検討。
