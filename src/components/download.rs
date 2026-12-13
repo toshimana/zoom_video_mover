@@ -19,12 +19,193 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, RwLock};
 
 /// リトライ待機時間の基準値（指数バックオフの初回待機時間）
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
 /// リトライ待機時間の上限
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
+/// 進捗イベントの送信間隔（タスクごと）
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// ダウンロード制御状態
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlState {
+    /// 実行中
+    Running,
+    /// 一時停止中
+    Paused,
+    /// キャンセル済み（終端状態）
+    Cancelled,
+}
+
+/// キャンセルにより処理が中断されたことを表すマーカー
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelledError;
+
+/// ダウンロードの一時停止・再開・キャンセルをワーカーへ伝える制御ハンドル
+///
+/// GUIスレッド（同期）から操作し、ダウンロードワーカー（非同期）が監視する。
+/// クローンはすべて同じ状態を共有する。
+///
+/// # 不変条件
+/// - Cancelled は終端状態であり、以降 pause / resume で状態は変わらない
+#[derive(Debug, Clone)]
+pub struct DownloadControl {
+    state: Arc<watch::Sender<ControlState>>,
+}
+
+impl Default for DownloadControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DownloadControl {
+    /// 実行中状態の制御ハンドルを作成する
+    ///
+    /// # 事後条件
+    /// - state() == ControlState::Running
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(ControlState::Running);
+        Self {
+            state: Arc::new(tx),
+        }
+    }
+
+    /// 一時停止を要求する
+    ///
+    /// # 副作用
+    /// - 共有状態を更新し、待機中のワーカーに通知する
+    ///
+    /// # 事後条件
+    /// - Running だった場合のみ Paused になる
+    pub fn pause(&self) {
+        self.state.send_if_modified(|s| {
+            let changed = *s == ControlState::Running;
+            if changed {
+                *s = ControlState::Paused;
+            }
+            changed
+        });
+    }
+
+    /// 再開を要求する
+    ///
+    /// # 副作用
+    /// - 共有状態を更新し、待機中のワーカーに通知する
+    ///
+    /// # 事後条件
+    /// - Paused だった場合のみ Running になる
+    pub fn resume(&self) {
+        self.state.send_if_modified(|s| {
+            let changed = *s == ControlState::Paused;
+            if changed {
+                *s = ControlState::Running;
+            }
+            changed
+        });
+    }
+
+    /// キャンセルを要求する
+    ///
+    /// # 副作用
+    /// - 共有状態を更新し、待機中のワーカーに通知する
+    ///
+    /// # 事後条件
+    /// - state() == ControlState::Cancelled（以降変化しない）
+    pub fn cancel(&self) {
+        self.state.send_replace(ControlState::Cancelled);
+    }
+
+    /// 現在の制御状態を返す
+    pub fn state(&self) -> ControlState {
+        *self.state.borrow()
+    }
+
+    /// キャンセル済みか
+    pub fn is_cancelled(&self) -> bool {
+        self.state() == ControlState::Cancelled
+    }
+
+    /// 一時停止中か
+    pub fn is_paused(&self) -> bool {
+        self.state() == ControlState::Paused
+    }
+
+    /// キャンセルされるまで待機する
+    ///
+    /// # 事後条件
+    /// - 戻った時点で is_cancelled() == true
+    pub async fn cancelled(&self) {
+        let mut rx = self.state.subscribe();
+        // 送信側は self が保持しているため Err（送信側破棄）にはならない
+        let _ = rx.wait_for(|s| *s == ControlState::Cancelled).await;
+    }
+
+    /// 一時停止が解除されるまで待機する
+    ///
+    /// # 事後条件
+    /// - Ok: 戻った時点で Running
+    /// - Err(CancelledError): 待機前または待機中にキャンセルされた
+    pub async fn wait_while_paused(&self) -> Result<(), CancelledError> {
+        let mut rx = self.state.subscribe();
+        let state = rx
+            .wait_for(|s| *s != ControlState::Paused)
+            .await
+            .map(|s| *s)
+            .unwrap_or(ControlState::Cancelled);
+        match state {
+            ControlState::Running => Ok(()),
+            _ => Err(CancelledError),
+        }
+    }
+
+    /// キャンセルで中断可能な待機
+    ///
+    /// # 事後条件
+    /// - Ok: duration 経過した
+    /// - Err(CancelledError): 待機前または待機中にキャンセルされた（即座に戻る）
+    pub async fn sleep(&self, duration: Duration) -> Result<(), CancelledError> {
+        if self.is_cancelled() {
+            return Err(CancelledError);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => Ok(()),
+            _ = self.cancelled() => Err(CancelledError),
+        }
+    }
+}
+
+/// 1ファイルの処理を中断・失敗させた原因
+#[derive(Debug)]
+enum TaskError {
+    /// ユーザーによるキャンセル
+    Cancelled,
+    /// ダウンロード失敗
+    Failed(AppError),
+}
+
+impl From<AppError> for TaskError {
+    fn from(e: AppError) -> Self {
+        TaskError::Failed(e)
+    }
+}
+
+impl From<CancelledError> for TaskError {
+    fn from(_: CancelledError) -> Self {
+        TaskError::Cancelled
+    }
+}
+
+/// 1ファイルの処理結果（成功時）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileOutcome {
+    /// ダウンロードして保存した
+    Downloaded,
+    /// 期待サイズの最終ファイルが既にあったためスキップした
+    AlreadyExists,
+}
 
 /// ダウンロード設定
 #[derive(Debug, Clone)]
@@ -136,40 +317,42 @@ impl DownloadProgress {
     }
 }
 
-/// 全体進捗情報
-#[derive(Debug, Clone)]
-pub struct OverallProgress {
-    /// 総タスク数
-    pub total_tasks: u32,
-    /// 完了タスク数
-    pub completed_tasks: u32,
-    /// 失敗タスク数
-    pub failed_tasks: u32,
-    /// アクティブタスク数
-    pub active_tasks: u32,
-    /// 全体進捗率
-    pub overall_percentage: f64,
-}
-
 /// ダウンロードイベント
+///
+/// キューに追加された各タスクは、終端イベント（TaskCompleted / TaskSkipped /
+/// TaskFailed / TaskCancelled）のいずれかをちょうど1回送信する。
+/// 全体進捗は受信側が終端イベントと ProgressUpdate から集計する。
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
     /// タスク開始
     TaskStarted { task_id: String },
-    /// 進捗更新
+    /// 進捗更新（タスクごとに PROGRESS_INTERVAL 以上の間隔で送信）
     ProgressUpdate {
         task_id: String,
         progress: DownloadProgress,
+    },
+    /// 失敗後のリトライ待機に入った
+    TaskRetrying {
+        task_id: String,
+        /// 次の試行番号（2 以上）
+        attempt: u32,
+        delay: Duration,
+        error: String,
     },
     /// タスク完了
     TaskCompleted {
         task_id: String,
         output_path: PathBuf,
     },
+    /// 期待サイズの最終ファイルが既に存在したためスキップ
+    TaskSkipped {
+        task_id: String,
+        output_path: PathBuf,
+    },
     /// タスク失敗
     TaskFailed { task_id: String, error: String },
-    /// 全体進捗更新
-    OverallProgressUpdate(OverallProgress),
+    /// キャンセルにより中断または未開始のまま終了
+    TaskCancelled { task_id: String },
 }
 
 /// ダウンロード実行コンポーネント
@@ -188,6 +371,33 @@ pub struct DownloadComponent {
     shutdown_signal: Arc<RwLock<bool>>,
     /// 認証トークンプロバイダ（設定時は各ファイルのダウンロード開始時にBearerトークンを取得）
     token_provider: Option<Arc<dyn TokenProvider>>,
+    /// 一時停止・再開・キャンセルの制御ハンドル
+    control: DownloadControl,
+    /// リトライ待機（指数バックオフ）の基準値
+    retry_base_delay: Duration,
+}
+
+/// ワーカーが共有する実行時コンテキスト
+#[derive(Clone)]
+struct WorkerContext {
+    task_queue: Arc<Mutex<VecDeque<DownloadTask>>>,
+    active_tasks: Arc<RwLock<HashMap<String, DownloadTask>>>,
+    http_client: Client,
+    event_sender: Option<mpsc::UnboundedSender<DownloadEvent>>,
+    shutdown_signal: Arc<RwLock<bool>>,
+    config: DownloadConfig,
+    token_provider: Option<Arc<dyn TokenProvider>>,
+    control: DownloadControl,
+    retry_base_delay: Duration,
+}
+
+impl WorkerContext {
+    /// イベントを送信する（リスナー未設定なら何もしない）
+    fn emit(&self, event: DownloadEvent) {
+        if let Some(sender) = &self.event_sender {
+            let _ = sender.send(event);
+        }
+    }
 }
 
 impl DownloadComponent {
@@ -213,7 +423,38 @@ impl DownloadComponent {
             event_sender: None,
             shutdown_signal: Arc::new(RwLock::new(false)),
             token_provider: None,
+            control: DownloadControl::new(),
+            retry_base_delay: RETRY_BASE_DELAY,
         }
+    }
+
+    /// 一時停止・再開・キャンセルの制御ハンドルを設定する
+    ///
+    /// # 副作用
+    /// - 内部の control が置き換えられる
+    ///
+    /// # 事前条件
+    /// - start_downloads() より前に呼び出す
+    ///
+    /// # 事後条件
+    /// - control.pause(): 実行中のダウンロードは次のチャンク受信時点で書き込みを止め、新しいファイルは開始されない
+    /// - control.resume(): 停止していたダウンロードが続きから再開する
+    /// - control.cancel(): 実行中のダウンロードは中断され（.part は削除）、未開始のタスクは開始されない
+    pub fn set_control(&mut self, control: DownloadControl) {
+        self.control = control;
+    }
+
+    /// 制御ハンドルを返す（クローンは同じ状態を共有する）
+    pub fn control(&self) -> DownloadControl {
+        self.control.clone()
+    }
+
+    /// リトライ待機の基準値を設定する（主にテスト用）
+    ///
+    /// # 事後条件
+    /// - n 回目の失敗後の待機時間は delay * 2^(n-1)（RETRY_MAX_DELAY で頭打ち）
+    pub fn set_retry_base_delay(&mut self, delay: Duration) {
+        self.retry_base_delay = delay;
     }
 
     /// 認証トークンプロバイダを設定
@@ -315,28 +556,22 @@ impl DownloadComponent {
     /// - ダウンロードワーカーが起動される
     pub async fn start_downloads(&self) -> AppResult<()> {
         let concurrent_downloads = self.config.concurrent_downloads;
+        let ctx = WorkerContext {
+            task_queue: self.task_queue.clone(),
+            active_tasks: self.active_tasks.clone(),
+            http_client: self.http_client.clone(),
+            event_sender: self.event_sender.clone(),
+            shutdown_signal: self.shutdown_signal.clone(),
+            config: self.config.clone(),
+            token_provider: self.token_provider.clone(),
+            control: self.control.clone(),
+            retry_base_delay: self.retry_base_delay,
+        };
 
         for worker_id in 0..concurrent_downloads {
-            let task_queue = self.task_queue.clone();
-            let active_tasks = self.active_tasks.clone();
-            let http_client = self.http_client.clone();
-            let event_sender = self.event_sender.clone();
-            let shutdown_signal = self.shutdown_signal.clone();
-            let config = self.config.clone();
-            let token_provider = self.token_provider.clone();
-
+            let ctx = ctx.clone();
             tokio::spawn(async move {
-                Self::download_worker(
-                    worker_id,
-                    task_queue,
-                    active_tasks,
-                    http_client,
-                    event_sender,
-                    shutdown_signal,
-                    config,
-                    token_provider,
-                )
-                .await;
+                Self::download_worker(worker_id, ctx).await;
             });
         }
 
@@ -345,147 +580,197 @@ impl DownloadComponent {
     }
 
     /// ダウンロードワーカー
-    #[allow(clippy::too_many_arguments)]
-    async fn download_worker(
-        worker_id: usize,
-        task_queue: Arc<Mutex<VecDeque<DownloadTask>>>,
-        active_tasks: Arc<RwLock<HashMap<String, DownloadTask>>>,
-        http_client: Client,
-        event_sender: Option<mpsc::UnboundedSender<DownloadEvent>>,
-        shutdown_signal: Arc<RwLock<bool>>,
-        config: DownloadConfig,
-        token_provider: Option<Arc<dyn TokenProvider>>,
-    ) {
+    ///
+    /// # 副作用
+    /// - キューからタスクを取り出してダウンロードし、イベントを送信する
+    ///
+    /// # 事後条件
+    /// - 取り出した各タスクについて終端イベントをちょうど1回送信する
+    /// - 一時停止中は新しいタスクを取り出さない
+    /// - キャンセル時は未開始のタスクをキューから取り除き TaskCancelled を送信して終了する
+    async fn download_worker(worker_id: usize, ctx: WorkerContext) {
         log::info!("Download worker {} started", worker_id);
 
         loop {
             // シャットダウンチェック
-            if *shutdown_signal.read().await {
+            if *ctx.shutdown_signal.read().await {
                 log::info!("Download worker {} shutting down", worker_id);
+                break;
+            }
+
+            // 一時停止中は新しいファイルを開始しない。キャンセルされたら未開始タスクを破棄して終了
+            if ctx.control.wait_while_paused().await.is_err() {
+                Self::cancel_queued_tasks(&ctx).await;
+                log::info!("Download worker {} stopped by cancel", worker_id);
                 break;
             }
 
             // タスク取得
             let task = {
-                let mut queue = task_queue.lock().await;
+                let mut queue = ctx.task_queue.lock().await;
                 queue.pop_front()
             };
 
             match task {
-                Some(mut task) => {
-                    let task_id = task.task_id.clone();
-
-                    // タスク開始イベント
-                    if let Some(sender) = &event_sender {
-                        let _ = sender.send(DownloadEvent::TaskStarted {
-                            task_id: task_id.clone(),
-                        });
-                    }
-
-                    // アクティブタスクに追加
-                    task.state = TaskState::InProgress;
-                    active_tasks
-                        .write()
-                        .await
-                        .insert(task_id.clone(), task.clone());
-
-                    // ダウンロード実行（失敗時は指数バックオフでリトライ）
-                    let result = loop {
-                        match Self::download_file(
-                            &http_client,
-                            &mut task,
-                            &event_sender,
-                            &config,
-                            token_provider.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok(()) => break Ok(()),
-                            Err(e) => {
-                                task.error = Some(e.to_string());
-                                task.retry_count += 1;
-
-                                // 不完全な一時ファイルを削除（既存の最終ファイルには触れない）
-                                let part_path = Self::part_path(&task.output_path);
-                                if tokio::fs::remove_file(&part_path).await.is_ok() {
-                                    log::info!("Removed incomplete file: {}", part_path.display());
-                                }
-
-                                if !Self::is_retryable(&e) {
-                                    log::error!(
-                                        "Download failed with non-retryable error: {} - {}",
-                                        task_id,
-                                        e
-                                    );
-                                    break Err(e);
-                                }
-                                if task.retry_count >= config.max_retries {
-                                    log::error!(
-                                        "Download failed after {} attempts: {}",
-                                        task.retry_count,
-                                        task_id
-                                    );
-                                    break Err(e);
-                                }
-
-                                let delay = Self::retry_backoff_delay(task.retry_count);
-                                log::warn!(
-                                    "Download failed, retrying in {:?}: {} (attempt {}) - {}",
-                                    delay,
-                                    task_id,
-                                    task.retry_count + 1,
-                                    e
-                                );
-                                tokio::time::sleep(delay).await;
-                            }
-                        }
-                    };
-
-                    // 結果処理
-                    match result {
-                        Ok(()) => {
-                            task.state = TaskState::Completed;
-                            if let Some(sender) = &event_sender {
-                                let _ = sender.send(DownloadEvent::TaskCompleted {
-                                    task_id: task_id.clone(),
-                                    output_path: task.output_path.clone(),
-                                });
-                            }
-                            log::info!("Download completed: {}", task_id);
-                        }
-                        Err(e) => {
-                            task.state = TaskState::Failed;
-                            if let Some(sender) = &event_sender {
-                                let _ = sender.send(DownloadEvent::TaskFailed {
-                                    task_id: task_id.clone(),
-                                    error: e.to_string(),
-                                });
-                            }
-                        }
-                    }
-
-                    // アクティブタスクから削除
-                    active_tasks.write().await.remove(&task_id);
-
-                    // 全体進捗更新
-                    Self::update_overall_progress(&active_tasks, &event_sender).await;
-                }
+                Some(task) => Self::run_task(&ctx, task).await,
                 None => {
-                    // タスクがない場合は少し待機
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    // タスクがない場合は少し待機（キャンセルで即座に起床）
+                    let _ = ctx.control.sleep(Duration::from_millis(100)).await;
                 }
             }
         }
     }
 
+    /// キュー内の未開始タスクをすべて取り除き、TaskCancelled を送信する
+    ///
+    /// # 副作用
+    /// - task_queue が空になる
+    async fn cancel_queued_tasks(ctx: &WorkerContext) {
+        let drained: Vec<DownloadTask> = ctx.task_queue.lock().await.drain(..).collect();
+        for task in drained {
+            log::info!("Download cancelled before start: {}", task.task_id);
+            ctx.emit(DownloadEvent::TaskCancelled {
+                task_id: task.task_id,
+            });
+        }
+    }
+
+    /// 1タスクを実行する（失敗時は指数バックオフでリトライ）
+    ///
+    /// # 副作用
+    /// - HTTPリクエスト、ファイル書き込み、イベント送信
+    ///
+    /// # 事後条件
+    /// - 終端イベント（Completed / Skipped / Failed / Cancelled）をちょうど1回送信する
+    /// - 失敗・キャンセル時は .part ファイルが残らない
+    async fn run_task(ctx: &WorkerContext, mut task: DownloadTask) {
+        let task_id = task.task_id.clone();
+        ctx.emit(DownloadEvent::TaskStarted {
+            task_id: task_id.clone(),
+        });
+
+        task.state = TaskState::InProgress;
+        ctx.active_tasks
+            .write()
+            .await
+            .insert(task_id.clone(), task.clone());
+
+        let result = loop {
+            let error = match Self::download_file(ctx, &mut task).await {
+                Ok(outcome) => break Ok(outcome),
+                Err(TaskError::Cancelled) => break Err(TaskError::Cancelled),
+                Err(TaskError::Failed(e)) => e,
+            };
+            task.error = Some(error.to_string());
+            task.retry_count += 1;
+
+            // 不完全な一時ファイルを削除（既存の最終ファイルには触れない）
+            Self::remove_part_file(&task.output_path).await;
+
+            if !Self::is_retryable(&error) {
+                log::error!(
+                    "Download failed with non-retryable error: {} - {}",
+                    task_id,
+                    error
+                );
+                break Err(TaskError::Failed(error));
+            }
+            if task.retry_count >= ctx.config.max_retries {
+                log::error!(
+                    "Download failed after {} attempts: {}",
+                    task.retry_count,
+                    task_id
+                );
+                break Err(TaskError::Failed(error));
+            }
+
+            let delay = Self::retry_backoff_delay(ctx.retry_base_delay, task.retry_count);
+            log::warn!(
+                "Download failed, retrying in {:?}: {} (attempt {}) - {}",
+                delay,
+                task_id,
+                task.retry_count + 1,
+                error
+            );
+            ctx.emit(DownloadEvent::TaskRetrying {
+                task_id: task_id.clone(),
+                attempt: task.retry_count + 1,
+                delay,
+                error: error.to_string(),
+            });
+            // バックオフ待機もキャンセルで中断する
+            if ctx.control.sleep(delay).await.is_err() {
+                break Err(TaskError::Cancelled);
+            }
+        };
+
+        match result {
+            Ok(outcome) => {
+                task.state = TaskState::Completed;
+                let output_path = task.output_path.clone();
+                let task_id = task_id.clone();
+                ctx.emit(match outcome {
+                    FileOutcome::Downloaded => DownloadEvent::TaskCompleted {
+                        task_id,
+                        output_path,
+                    },
+                    FileOutcome::AlreadyExists => DownloadEvent::TaskSkipped {
+                        task_id,
+                        output_path,
+                    },
+                });
+                log::info!("Download completed: {}", task.task_id);
+            }
+            Err(TaskError::Cancelled) => {
+                task.state = TaskState::Cancelled;
+                Self::remove_part_file(&task.output_path).await;
+                log::info!("Download cancelled: {}", task_id);
+                ctx.emit(DownloadEvent::TaskCancelled {
+                    task_id: task_id.clone(),
+                });
+            }
+            Err(TaskError::Failed(e)) => {
+                task.state = TaskState::Failed;
+                ctx.emit(DownloadEvent::TaskFailed {
+                    task_id: task_id.clone(),
+                    error: e.to_string(),
+                });
+            }
+        }
+
+        // アクティブタスクから削除
+        ctx.active_tasks.write().await.remove(&task_id);
+    }
+
+    /// 不完全な一時ファイル(.part)があれば削除する
+    ///
+    /// # 副作用
+    /// - `<output_path>.part` の削除
+    async fn remove_part_file(output_path: &Path) {
+        let part_path = Self::part_path(output_path);
+        if tokio::fs::remove_file(&part_path).await.is_ok() {
+            log::info!("Removed incomplete file: {}", part_path.display());
+        }
+    }
+
     /// ファイルをダウンロード
+    ///
+    /// # 副作用
+    /// - HTTPリクエスト、`.part` への書き込みと最終名へのリネーム、ProgressUpdate の送信
+    ///
+    /// # 事後条件
+    /// - Ok(Downloaded): 検証済みのファイルが output_path に存在する
+    /// - Ok(AlreadyExists): 期待サイズの既存ファイルがあり、通信していない
+    /// - Err(Cancelled): キャンセルにより中断した（ストリームは破棄済み、.part は呼び出し側で削除）
+    /// - 一時停止中はチャンクを書き込まず、再開まで待機する
     async fn download_file(
-        http_client: &Client,
+        ctx: &WorkerContext,
         task: &mut DownloadTask,
-        event_sender: &Option<mpsc::UnboundedSender<DownloadEvent>>,
-        config: &DownloadConfig,
-        token_provider: Option<&Arc<dyn TokenProvider>>,
-    ) -> AppResult<()> {
+    ) -> Result<FileOutcome, TaskError> {
+        if ctx.control.is_cancelled() {
+            return Err(TaskError::Cancelled);
+        }
+
         // 出力ディレクトリの作成
         if let Some(parent) = task.output_path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -493,7 +778,7 @@ impl DownloadComponent {
                 .map_err(|e| AppError::io("Failed to create output directory", Some(e)))?;
         }
 
-        // 期待サイズと一致する最終ファイルが既にあればダウンロードをスキップ（完了扱い）
+        // 期待サイズと一致する最終ファイルが既にあればダウンロードをスキップ
         if Self::is_already_downloaded(task).await {
             log::info!(
                 "File already exists with expected size, skipping: {}",
@@ -502,12 +787,19 @@ impl DownloadComponent {
             if let Some(size) = task.expected_size {
                 task.progress.update(size, Some(size), 0.0);
             }
-            return Ok(());
+            return Ok(FileOutcome::AlreadyExists);
         }
 
-        // HTTPリクエスト（トークンはこの時点で取得する）
-        let response =
-            Self::send_download_request(http_client, &task.download_url, token_provider).await?;
+        // HTTPリクエスト（トークンはこの時点で取得する）。応答待ちもキャンセルで中断する
+        let response = tokio::select! {
+            biased;
+            _ = ctx.control.cancelled() => return Err(TaskError::Cancelled),
+            response = Self::send_download_request(
+                &ctx.http_client,
+                &task.download_url,
+                ctx.token_provider.as_ref(),
+            ) => response?,
+        };
 
         // ステータスチェック
         if !response.status().is_success() {
@@ -528,16 +820,19 @@ impl DownloadComponent {
                     crate::truncate_at_char_boundary(&error_body, 200)
                 ),
                 None::<std::io::Error>,
-            ));
+            )
+            .into());
         }
 
         // ファイルサイズ取得
-        let total_size = response
+        let content_length = response
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
             .and_then(|ct_len| ct_len.to_str().ok())
             .and_then(|ct_len| ct_len.parse::<u64>().ok());
+        let total_size = content_length.or(task.expected_size);
 
+        task.progress = DownloadProgress::new();
         task.progress.total_bytes = total_size;
 
         // 一時ファイル(.part)に書き込み、検証後に最終名へリネームする
@@ -552,17 +847,30 @@ impl DownloadComponent {
         let start_time = Instant::now();
         let mut last_update_time = start_time;
 
-        while let Some(chunk_result) = tokio::time::timeout(config.timeout, stream.next())
-            .await
-            .map_err(|_| {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = ctx.control.cancelled() => return Err(TaskError::Cancelled),
+                next = tokio::time::timeout(ctx.config.timeout, stream.next()) => next,
+            };
+            let Some(chunk_result) = next.map_err(|_| {
                 AppError::network::<reqwest::Error>(
                     "Chunk read timed out: no data received within timeout period",
                     None,
                 )
             })?
-        {
+            else {
+                break;
+            };
             let chunk =
                 chunk_result.map_err(|e| AppError::network("Failed to download chunk", Some(e)))?;
+
+            // 一時停止中は書き込まずに待機する（ストリームは保持し、再開後に続きを読む）
+            if ctx.control.is_paused() {
+                log::info!("Download paused: {}", task.task_id);
+                ctx.control.wait_while_paused().await?;
+                log::info!("Download resumed: {}", task.task_id);
+            }
 
             file.write_all(&chunk)
                 .await
@@ -570,9 +878,9 @@ impl DownloadComponent {
 
             downloaded += chunk.len() as u64;
 
-            // 進捗更新（100msごと）
+            // 進捗更新（タスクごとに PROGRESS_INTERVAL 間隔に間引く）
             let now = Instant::now();
-            if now.duration_since(last_update_time) > Duration::from_millis(100) {
+            if now.duration_since(last_update_time) > PROGRESS_INTERVAL {
                 let elapsed = now.duration_since(start_time).as_secs_f64();
                 let speed = if elapsed > 0.0 {
                     downloaded as f64 / elapsed
@@ -581,13 +889,10 @@ impl DownloadComponent {
                 };
 
                 task.progress.update(downloaded, total_size, speed);
-
-                if let Some(sender) = event_sender {
-                    let _ = sender.send(DownloadEvent::ProgressUpdate {
-                        task_id: task.task_id.clone(),
-                        progress: task.progress.clone(),
-                    });
-                }
+                ctx.emit(DownloadEvent::ProgressUpdate {
+                    task_id: task.task_id.clone(),
+                    progress: task.progress.clone(),
+                });
 
                 last_update_time = now;
             }
@@ -604,12 +909,13 @@ impl DownloadComponent {
         task.progress.percentage = 1.0;
 
         // サイズ検証（APIの期待サイズ優先、なければContent-Length）
-        if let Some(expected_size) = task.expected_size.or(total_size) {
+        if let Some(expected_size) = task.expected_size.or(content_length) {
             if downloaded != expected_size {
                 return Err(AppError::data_integrity(format!(
                     "File size mismatch: expected {}, got {}",
                     expected_size, downloaded
-                )));
+                ))
+                .into());
             }
         }
 
@@ -618,7 +924,7 @@ impl DownloadComponent {
             .await
             .map_err(|e| AppError::io("Failed to rename downloaded file", Some(e)))?;
 
-        Ok(())
+        Ok(FileOutcome::Downloaded)
     }
 
     /// ダウンロード要求を送信する
@@ -670,7 +976,7 @@ impl DownloadComponent {
     ///
     /// # 不変条件
     /// - 純粋関数（ファイルシステムにはアクセスしない）
-    fn part_path(output_path: &Path) -> PathBuf {
+    pub(crate) fn part_path(output_path: &Path) -> PathBuf {
         let mut part = output_path.as_os_str().to_owned();
         part.push(".part");
         PathBuf::from(part)
@@ -717,23 +1023,15 @@ impl DownloadComponent {
     /// - failed_attempts は失敗済み試行回数（1以上）
     ///
     /// # 事後条件
-    /// - RETRY_BASE_DELAY * 2^(failed_attempts-1) を RETRY_MAX_DELAY で頭打ちにした値
+    /// - base_delay * 2^(failed_attempts-1) を RETRY_MAX_DELAY で頭打ちにした値
     ///
     /// # 不変条件
     /// - 純粋関数
-    fn retry_backoff_delay(failed_attempts: u32) -> Duration {
+    fn retry_backoff_delay(base_delay: Duration, failed_attempts: u32) -> Duration {
         let exponent = failed_attempts.saturating_sub(1).min(16);
-        RETRY_BASE_DELAY
+        base_delay
             .saturating_mul(1u32 << exponent)
             .min(RETRY_MAX_DELAY)
-    }
-
-    /// 全体進捗を更新
-    async fn update_overall_progress(
-        _active_tasks: &Arc<RwLock<HashMap<String, DownloadTask>>>,
-        _event_sender: &Option<mpsc::UnboundedSender<DownloadEvent>>,
-    ) {
-        // TODO: 全体進捗の計算・通知
     }
 
     /// ダウンロードを停止
@@ -922,18 +1220,21 @@ mod tests {
         )));
 
         assert_eq!(
-            DownloadComponent::retry_backoff_delay(1),
+            DownloadComponent::retry_backoff_delay(RETRY_BASE_DELAY, 1),
             Duration::from_secs(2)
         );
         assert_eq!(
-            DownloadComponent::retry_backoff_delay(2),
+            DownloadComponent::retry_backoff_delay(RETRY_BASE_DELAY, 2),
             Duration::from_secs(4)
         );
         assert_eq!(
-            DownloadComponent::retry_backoff_delay(3),
+            DownloadComponent::retry_backoff_delay(RETRY_BASE_DELAY, 3),
             Duration::from_secs(8)
         );
-        assert_eq!(DownloadComponent::retry_backoff_delay(100), RETRY_MAX_DELAY);
+        assert_eq!(
+            DownloadComponent::retry_backoff_delay(RETRY_BASE_DELAY, 100),
+            RETRY_MAX_DELAY
+        );
     }
 
     mod http {
@@ -981,10 +1282,9 @@ mod tests {
             let mut results = Vec::new();
             tokio::time::timeout(Duration::from_secs(20), async {
                 while results.len() < total {
-                    match rx.recv().await.expect("event channel closed") {
-                        ev @ DownloadEvent::TaskCompleted { .. } => results.push(ev),
-                        ev @ DownloadEvent::TaskFailed { .. } => results.push(ev),
-                        _ => {}
+                    let ev = rx.recv().await.expect("event channel closed");
+                    if is_terminal(&ev) {
+                        results.push(ev);
                     }
                 }
             })
@@ -1149,10 +1449,9 @@ mod tests {
 
             let event = tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    match rx.recv().await.expect("event channel closed") {
-                        ev @ DownloadEvent::TaskCompleted { .. } => break ev,
-                        ev @ DownloadEvent::TaskFailed { .. } => break ev,
-                        _ => {}
+                    let ev = rx.recv().await.expect("event channel closed");
+                    if is_terminal(&ev) {
+                        break ev;
                     }
                 }
             })
@@ -1224,7 +1523,7 @@ mod tests {
             assert!(!DownloadComponent::part_path(&final_path).exists());
         }
 
-        /// 回帰テスト: 期待サイズと同じ既存ファイルはダウンロードせず完了扱い
+        /// 回帰テスト: 期待サイズと同じ既存ファイルはダウンロードせずスキップ扱い
         #[tokio::test]
         async fn test_download_skips_existing_file_with_expected_size() {
             let server = MockServer::start().await;
@@ -1247,7 +1546,7 @@ mod tests {
             .await;
 
             match event {
-                DownloadEvent::TaskCompleted { output_path, .. } => {
+                DownloadEvent::TaskSkipped { output_path, .. } => {
                     assert_eq!(output_path, final_path)
                 }
                 other => panic!("unexpected event: {:?}", other),
@@ -1287,5 +1586,432 @@ mod tests {
             assert!(!dir.path().join("video.mp4").exists());
             server.verify().await;
         }
+
+        /// 制御ハンドル付きでコンポーネントを起動する
+        async fn start_with_control(
+            output_dir: &Path,
+            tasks: Vec<(String, String, Option<u64>)>,
+            control: DownloadControl,
+            max_retries: u32,
+            retry_base_delay: Duration,
+        ) -> (DownloadComponent, mpsc::UnboundedReceiver<DownloadEvent>) {
+            let config = DownloadConfig {
+                concurrent_downloads: 1,
+                max_retries,
+                output_directory: output_dir.to_path_buf(),
+                ..DownloadConfig::default()
+            };
+            let mut component = DownloadComponent::new(config);
+            component.set_control(control);
+            component.set_retry_base_delay(retry_base_delay);
+            let (tx, rx) = mpsc::unbounded_channel();
+            component.set_event_listener(tx);
+            for (i, (url, name, size)) in tasks.into_iter().enumerate() {
+                component
+                    .add_download_task(format!("task-{}", i), url, name, size)
+                    .await
+                    .unwrap();
+            }
+            component.start_downloads().await.unwrap();
+            (component, rx)
+        }
+
+        /// 条件に合うイベントを受信するまで待つ（途中のイベントは返す）
+        async fn wait_for_event(
+            rx: &mut mpsc::UnboundedReceiver<DownloadEvent>,
+            within: Duration,
+            pred: impl Fn(&DownloadEvent) -> bool,
+        ) -> Vec<DownloadEvent> {
+            let mut seen = Vec::new();
+            tokio::time::timeout(within, async {
+                loop {
+                    let ev = rx.recv().await.expect("event channel closed");
+                    let done = pred(&ev);
+                    seen.push(ev);
+                    if done {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("expected event not received; got {:?}", seen));
+            seen
+        }
+
+        fn is_terminal(ev: &DownloadEvent) -> bool {
+            matches!(
+                ev,
+                DownloadEvent::TaskCompleted { .. }
+                    | DownloadEvent::TaskSkipped { .. }
+                    | DownloadEvent::TaskFailed { .. }
+                    | DownloadEvent::TaskCancelled { .. }
+            )
+        }
+
+        /// ファイルサイズが size になるまで待つ
+        async fn wait_for_file_len(path: &Path, size: u64) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if std::fs::metadata(path).map(|m| m.len()).ok() == Some(size) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{} never reached {} bytes", path.display(), size));
+        }
+
+        /// 本文の前半を送った後、release されるまで後半を送らないHTTPサーバー（1接続のみ）
+        async fn start_stalling_server(
+            first: Vec<u8>,
+            rest: Vec<u8>,
+            release: tokio::sync::oneshot::Receiver<()>,
+        ) -> String {
+            use tokio::io::AsyncReadExt;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    first.len() + rest.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&first).await;
+                let _ = socket.flush().await;
+                if release.await.is_ok() {
+                    let _ = socket.write_all(&rest).await;
+                    let _ = socket.flush().await;
+                }
+                // クライアントが読み終える（または切断する）まで接続を保持する
+                let _ = socket.read(&mut buf).await;
+            });
+            format!("http://{}/file", addr)
+        }
+
+        /// 応答待ちの間にキャンセルすると即座に中断し、ファイル・.part を残さず、未開始タスクを開始しない
+        #[tokio::test]
+        async fn test_cancel_during_slow_response_stops_and_skips_queued() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/slow"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(b"0123456789".to_vec())
+                        .set_delay(Duration::from_secs(30)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/queued"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"q".to_vec()))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let control = DownloadControl::new();
+            let (component, mut rx) = start_with_control(
+                dir.path(),
+                vec![
+                    (
+                        format!("{}/slow", server.uri()),
+                        "slow.mp4".into(),
+                        Some(10),
+                    ),
+                    (
+                        format!("{}/queued", server.uri()),
+                        "queued.mp4".into(),
+                        Some(1),
+                    ),
+                ],
+                control.clone(),
+                3,
+                RETRY_BASE_DELAY,
+            )
+            .await;
+
+            wait_for_event(&mut rx, Duration::from_secs(5), |e| {
+                matches!(e, DownloadEvent::TaskStarted { .. })
+            })
+            .await;
+            // リクエストがサーバーに届いてからキャンセルする
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while server.received_requests().await.unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let cancelled_at = Instant::now();
+            control.cancel();
+            let mut terminal = Vec::new();
+            while terminal.len() < 2 {
+                let events = wait_for_event(&mut rx, Duration::from_secs(2), is_terminal).await;
+                terminal.extend(events.into_iter().filter(is_terminal));
+            }
+            assert!(cancelled_at.elapsed() < Duration::from_secs(2));
+            assert!(
+                terminal
+                    .iter()
+                    .all(|e| matches!(e, DownloadEvent::TaskCancelled { .. })),
+                "{:?}",
+                terminal
+            );
+
+            let final_path = dir.path().join("slow.mp4");
+            assert!(!final_path.exists());
+            assert!(!DownloadComponent::part_path(&final_path).exists());
+            assert!(!dir.path().join("queued.mp4").exists());
+            component.stop_downloads().await.unwrap();
+            server.verify().await;
+        }
+
+        /// 受信途中でキャンセルすると .part を削除して中断する
+        #[tokio::test]
+        async fn test_cancel_mid_stream_removes_part_file() {
+            let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let url = start_stalling_server(vec![b'a'; 1000], vec![b'b'; 1000], release_rx).await;
+            let dir = tempfile::tempdir().unwrap();
+            let control = DownloadControl::new();
+            let (component, mut rx) = start_with_control(
+                dir.path(),
+                vec![(url, "v.mp4".into(), Some(2000))],
+                control.clone(),
+                3,
+                RETRY_BASE_DELAY,
+            )
+            .await;
+
+            let final_path = dir.path().join("v.mp4");
+            let part_path = DownloadComponent::part_path(&final_path);
+            wait_for_file_len(&part_path, 1000).await;
+
+            control.cancel();
+            let events = wait_for_event(&mut rx, Duration::from_secs(2), is_terminal).await;
+            assert!(
+                matches!(events.last(), Some(DownloadEvent::TaskCancelled { .. })),
+                "{:?}",
+                events
+            );
+            assert!(!final_path.exists());
+            assert!(!part_path.exists());
+            component.stop_downloads().await.unwrap();
+        }
+
+        /// 受信途中で一時停止すると書き込みが止まり、再開すると完了する
+        #[tokio::test]
+        async fn test_pause_mid_stream_halts_writes_and_resume_completes() {
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let url = start_stalling_server(vec![b'a'; 1000], vec![b'b'; 1000], release_rx).await;
+            let dir = tempfile::tempdir().unwrap();
+            let control = DownloadControl::new();
+            let (component, mut rx) = start_with_control(
+                dir.path(),
+                vec![(url, "v.mp4".into(), Some(2000))],
+                control.clone(),
+                3,
+                RETRY_BASE_DELAY,
+            )
+            .await;
+
+            let final_path = dir.path().join("v.mp4");
+            let part_path = DownloadComponent::part_path(&final_path);
+            wait_for_file_len(&part_path, 1000).await;
+
+            // 一時停止してから残りを送らせる: 受信しても書き込まれない
+            control.pause();
+            release_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(std::fs::metadata(&part_path).unwrap().len(), 1000);
+            assert!(!final_path.exists());
+            while let Ok(ev) = rx.try_recv() {
+                assert!(!is_terminal(&ev), "finished while paused: {:?}", ev);
+            }
+
+            control.resume();
+            let events = wait_for_event(&mut rx, Duration::from_secs(5), is_terminal).await;
+            assert!(
+                matches!(events.last(), Some(DownloadEvent::TaskCompleted { .. })),
+                "{:?}",
+                events
+            );
+            let content = std::fs::read(&final_path).unwrap();
+            assert_eq!(content.len(), 2000);
+            assert!(content[..1000].iter().all(|b| *b == b'a'));
+            assert!(content[1000..].iter().all(|b| *b == b'b'));
+            assert!(!part_path.exists());
+            component.stop_downloads().await.unwrap();
+        }
+
+        /// 一時停止中は新しいファイルを開始せず、再開すると開始して完了する
+        #[tokio::test]
+        async fn test_pause_before_start_defers_new_files_until_resume() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/file"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let control = DownloadControl::new();
+            control.pause();
+            let (component, mut rx) = start_with_control(
+                dir.path(),
+                vec![(format!("{}/file", server.uri()), "f.bin".into(), Some(5))],
+                control.clone(),
+                3,
+                RETRY_BASE_DELAY,
+            )
+            .await;
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(rx.try_recv().is_err(), "no task may start while paused");
+            assert!(server.received_requests().await.unwrap().is_empty());
+
+            control.resume();
+            let events = wait_for_event(&mut rx, Duration::from_secs(5), is_terminal).await;
+            assert!(
+                matches!(events.last(), Some(DownloadEvent::TaskCompleted { .. })),
+                "{:?}",
+                events
+            );
+            assert_eq!(std::fs::read(dir.path().join("f.bin")).unwrap(), b"hello");
+            component.stop_downloads().await.unwrap();
+            server.verify().await;
+        }
+
+        /// リトライ前のバックオフ待機はキャンセルで即座に中断される
+        #[tokio::test]
+        async fn test_cancel_interrupts_retry_backoff() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let control = DownloadControl::new();
+            let (component, mut rx) = start_with_control(
+                dir.path(),
+                vec![(format!("{}/file", server.uri()), "f.bin".into(), Some(5))],
+                control.clone(),
+                3,
+                Duration::from_secs(30),
+            )
+            .await;
+
+            let events = wait_for_event(&mut rx, Duration::from_secs(5), |e| {
+                matches!(e, DownloadEvent::TaskRetrying { .. })
+            })
+            .await;
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(DownloadEvent::TaskRetrying { attempt: 2, .. })
+                ),
+                "{:?}",
+                events
+            );
+
+            control.cancel();
+            let events = wait_for_event(&mut rx, Duration::from_secs(2), is_terminal).await;
+            assert!(
+                matches!(events.last(), Some(DownloadEvent::TaskCancelled { .. })),
+                "{:?}",
+                events
+            );
+            component.stop_downloads().await.unwrap();
+            server.verify().await;
+        }
+
+        /// 一時的なエラーは短縮したバックオフで再試行され、成功すれば完了する
+        #[tokio::test]
+        async fn test_retry_after_server_error_completes() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(503))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ok!".to_vec()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let (component, mut rx) = start_with_control(
+                dir.path(),
+                vec![(format!("{}/file", server.uri()), "f.bin".into(), Some(3))],
+                DownloadControl::new(),
+                3,
+                Duration::from_millis(10),
+            )
+            .await;
+
+            let events = wait_for_event(&mut rx, Duration::from_secs(5), is_terminal).await;
+            assert!(events
+                .iter()
+                .any(|e| matches!(e, DownloadEvent::TaskRetrying { .. })));
+            assert!(
+                matches!(events.last(), Some(DownloadEvent::TaskCompleted { .. })),
+                "{:?}",
+                events
+            );
+            component.stop_downloads().await.unwrap();
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_download_control_state_transitions() {
+        let control = DownloadControl::new();
+        assert_eq!(control.state(), ControlState::Running);
+        control.resume(); // Running では変化しない
+        assert_eq!(control.state(), ControlState::Running);
+        control.pause();
+        assert!(control.is_paused());
+
+        // 一時停止中の待機は再開で戻る
+        let waiter = {
+            let control = control.clone();
+            tokio::spawn(async move { control.wait_while_paused().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        control.resume();
+        assert_eq!(waiter.await.unwrap(), Ok(()));
+
+        // キャンセルは終端状態で、待機中の sleep / wait を即座に起こす
+        let sleeper = {
+            let control = control.clone();
+            tokio::spawn(async move { control.sleep(Duration::from_secs(60)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        control.cancel();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), sleeper)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(CancelledError)
+        );
+        control.pause();
+        control.resume();
+        assert!(control.is_cancelled());
+        assert_eq!(control.wait_while_paused().await, Err(CancelledError));
     }
 }

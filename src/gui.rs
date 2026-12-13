@@ -1,12 +1,22 @@
 use crate::components::api::RecordingSearchResponse;
 use crate::components::auth::TokenProvider;
+use crate::components::download::DownloadControl;
+use crate::services::DownloadOutcome;
 use crate::services_impl::AppServices;
 use crate::Config;
 use chrono::{Datelike, Local};
 use eframe::egui;
 use egui::Color32;
+use std::collections::VecDeque;
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Duration;
+
+/// ダウンロードログの最大保持行数（超えた分は古い行から捨てる）
+pub const DOWNLOAD_LOG_CAPACITY: usize = 1000;
+
+/// 処理中（検索・ダウンロード）の定期再描画間隔。メッセージ受信時は送信側が即座に起こす
+const BUSY_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
 
 // === Modern Color Palette ===
 // Primary
@@ -153,6 +163,277 @@ fn error_card_frame() -> egui::Frame {
         .outer_margin(egui::Margin::symmetric(0.0, 6.0))
 }
 
+/// バックグラウンド処理からGUIへメッセージを送る送信口
+///
+/// 送信のたびに再描画コールバック（本番では `egui::Context::request_repaint`）を呼び、
+/// アイドル時に常時再描画しなくてもメッセージが即座に処理されるようにする。
+/// テストではコールバックなしで生成できる。
+#[derive(Clone)]
+pub struct UiSender {
+    tx: mpsc::Sender<AppMessage>,
+    repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for UiSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiSender")
+            .field("has_repaint", &self.repaint.is_some())
+            .finish()
+    }
+}
+
+impl UiSender {
+    /// 再描画コールバックなしの送信口を作る（テスト用）
+    ///
+    /// # 事後条件
+    /// - send() はチャネルへの送信のみを行う
+    pub fn new(tx: mpsc::Sender<AppMessage>) -> Self {
+        Self { tx, repaint: None }
+    }
+
+    /// 再描画コールバック付きの送信口を作る
+    ///
+    /// # 事後条件
+    /// - send() のたびに repaint が呼ばれる
+    pub fn with_repaint(
+        tx: mpsc::Sender<AppMessage>,
+        repaint: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            tx,
+            repaint: Some(repaint),
+        }
+    }
+
+    /// メッセージを送信し、GUIを起こす
+    ///
+    /// # 副作用
+    /// - チャネルへの送信、再描画要求
+    ///
+    /// # 事後条件
+    /// - 受信側が破棄済みなら false（GUI終了時など。呼び出し側は無視してよい）
+    pub fn send(&self, msg: AppMessage) -> bool {
+        let ok = self.tx.send(msg).is_ok();
+        if let Some(repaint) = &self.repaint {
+            repaint();
+        }
+        ok
+    }
+}
+
+/// ダウンロード全体の進捗スナップショット
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverallProgressSnapshot {
+    /// 対象ファイル総数（URLなしでスキップしたものを含む）
+    pub total_files: usize,
+    /// 完了数
+    pub completed_files: usize,
+    /// スキップ数（既存ファイル・URLなし）
+    pub skipped_files: usize,
+    /// 失敗数
+    pub failed_files: usize,
+    /// 受信済みバイト数（完了・スキップ分と進行中の分を含む）
+    pub bytes_received: u64,
+    /// 総バイト数（全ファイルのサイズが既知の場合のみ）
+    pub total_bytes: Option<u64>,
+}
+
+impl OverallProgressSnapshot {
+    /// 終了（完了・スキップ・失敗）したファイル数
+    pub fn finished_files(&self) -> usize {
+        self.completed_files + self.skipped_files + self.failed_files
+    }
+
+    /// 全体進捗率（0.0〜1.0）
+    ///
+    /// # 事後条件
+    /// - 総バイト数が既知（>0）ならバイト数基準、そうでなければ終了ファイル数基準
+    /// - 戻り値は常に 0.0〜1.0
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    pub fn fraction(&self) -> f32 {
+        let fraction = match self.total_bytes {
+            Some(total) if total > 0 => self.bytes_received as f64 / total as f64,
+            _ if self.total_files > 0 => self.finished_files() as f64 / self.total_files as f64,
+            _ => 0.0,
+        };
+        fraction.clamp(0.0, 1.0) as f32
+    }
+}
+
+/// ダウンロード進捗の型付きイベント（GUIはこれらから進捗バー・現在ファイル・ログを導出する）
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadProgressEvent {
+    /// ファイルのダウンロード開始
+    FileStarted {
+        file_name: String,
+        total_bytes: Option<u64>,
+    },
+    /// 受信バイト数の更新（間引き済み）
+    FileProgress {
+        file_name: String,
+        bytes_received: u64,
+        total_bytes: Option<u64>,
+    },
+    /// 失敗したため待機後に再試行する
+    FileRetrying {
+        file_name: String,
+        attempt: u32,
+        delay: std::time::Duration,
+        error: String,
+    },
+    /// ファイル完了
+    FileCompleted { file_name: String, path: String },
+    /// ファイルをスキップ（既存・URLなし・要約なし等）
+    FileSkipped { file_name: String, reason: String },
+    /// ファイル失敗
+    FileFailed { file_name: String, error: String },
+    /// 全体進捗の更新
+    Overall(OverallProgressSnapshot),
+    /// 補足情報（AI要約の取得開始など）
+    Notice(String),
+}
+
+impl DownloadProgressEvent {
+    /// ログに残す1行を返す（進捗更新・全体更新はログに残さない）
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    pub fn log_line(&self) -> Option<String> {
+        match self {
+            Self::FileStarted { file_name, .. } => Some(format!("Downloading: {}", file_name)),
+            Self::FileProgress { .. } | Self::Overall(_) => None,
+            Self::FileRetrying {
+                file_name,
+                attempt,
+                delay,
+                error,
+            } => Some(format!(
+                "Retrying in {}s (attempt {}): {} - {}",
+                delay.as_secs(),
+                attempt,
+                file_name,
+                error
+            )),
+            Self::FileCompleted { path, .. } => Some(format!("Completed: {}", path)),
+            Self::FileSkipped { file_name, reason } => {
+                Some(format!("Skipped: {} ({})", file_name, reason))
+            }
+            Self::FileFailed { file_name, error } => {
+                Some(format!("Failed: {} - {}", file_name, error))
+            }
+            Self::Notice(message) => Some(message.clone()),
+        }
+    }
+}
+
+/// エラー種別（推奨アクションの表示に使う）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    Authentication,
+    Network,
+    FileSystem,
+    General,
+}
+
+impl ErrorKind {
+    /// エラー（とその source チェーン）の型から種別を判定する
+    ///
+    /// # 事後条件
+    /// - AppError の認証系/401/403 → Authentication、Network/RateLimit → Network、FileSystem → FileSystem
+    /// - std::io::Error → FileSystem、reqwest::Error → Network
+    /// - 型で判定できなければ General（メッセージ文字列では判定しない）
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    pub fn classify(error: &(dyn std::error::Error + 'static)) -> Self {
+        use crate::errors::AppError;
+        let mut current = Some(error);
+        while let Some(e) = current {
+            if let Some(app) = e.downcast_ref::<AppError>() {
+                return match app {
+                    AppError::Authentication { .. }
+                    | AppError::InvalidToken { .. }
+                    | AppError::Api {
+                        code: 401 | 403, ..
+                    } => Self::Authentication,
+                    AppError::Network { .. } | AppError::RateLimit { .. } => Self::Network,
+                    AppError::FileSystem { .. } => Self::FileSystem,
+                    _ => Self::General,
+                };
+            }
+            if e.downcast_ref::<std::io::Error>().is_some() {
+                return Self::FileSystem;
+            }
+            if e.downcast_ref::<reqwest::Error>().is_some() {
+                return Self::Network;
+            }
+            current = e.source();
+        }
+        Self::General
+    }
+
+    /// 画面表示用ラベル
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Authentication => "認証エラー",
+            Self::Network => "ネットワークエラー",
+            Self::FileSystem => "ファイルエラー",
+            Self::General => "一般エラー",
+        }
+    }
+}
+
+/// エラー画面の「リトライ」で再実行できる操作
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAction {
+    /// 認可URLの生成
+    GenerateAuthUrl,
+    /// 認可コードの交換（認証画面に戻ってコードを再送信する）
+    ExchangeToken,
+    /// 録画の検索
+    FetchRecordings,
+    /// 選択済み録画のダウンロード
+    Download,
+}
+
+/// GUIに表示するエラー
+#[derive(Debug, Clone, PartialEq)]
+pub struct ErrorReport {
+    pub message: String,
+    pub kind: ErrorKind,
+    /// 再実行できる操作（なければリトライボタンを出さない）
+    pub retry: Option<RetryAction>,
+}
+
+impl ErrorReport {
+    /// 種別不明・再実行なしのエラー
+    pub fn general(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ErrorKind::General,
+            retry: None,
+        }
+    }
+
+    /// エラー値から種別を判定して作成する
+    ///
+    /// # 事後条件
+    /// - message は "<context>: <error>" 形式、kind は ErrorKind::classify(error)
+    pub fn from_error(
+        context: &str,
+        error: &(dyn std::error::Error + 'static),
+        retry: Option<RetryAction>,
+    ) -> Self {
+        Self {
+            message: format!("{}: {}", context, error),
+            kind: ErrorKind::classify(error),
+            retry,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AppMessage {
     AuthUrlGenerated(String),
@@ -161,14 +442,17 @@ pub enum AppMessage {
     /// 保存済みトークンからの認証セッション復元
     SessionRestored(Arc<dyn TokenProvider>),
     RecordingsLoaded(RecordingSearchResponse),
-    DownloadProgress(String),
+    /// 検索中に1回だけ表示する警告（AI要約の権限不足など）
+    SearchWarning(String),
+    /// 型付きのダウンロード進捗
+    DownloadProgress(DownloadProgressEvent),
+    /// バッチ終了（キャンセルされずに最後まで処理した。個別の失敗はログに出る）
     DownloadComplete(Vec<String>),
-    DownloadPaused,
-    DownloadResumed,
-    DownloadCancelled,
+    /// バッチがキャンセルで終了した（キャンセル前に保存できたファイル）
+    DownloadCancelled(Vec<String>),
     LogExported(String),
     SearchProgress(String),
-    Error(String),
+    Error(ErrorReport),
 }
 
 #[derive(Debug, PartialEq)]
@@ -178,6 +462,92 @@ pub enum AppScreen {
     Recordings, // SC004: 録画リスト画面
     Progress,   // SC005: ダウンロード進捗画面
     Error,      // SC006: エラー表示画面
+}
+
+/// 進捗画面の表示状態（型付き進捗イベントから導出する）
+#[derive(Debug, Clone, Default)]
+struct DownloadView {
+    /// 全体進捗
+    overall: OverallProgressSnapshot,
+    /// 進行中のファイル（開始順）: (ファイル名, 受信バイト, 総バイト)
+    active_files: Vec<(String, u64, Option<u64>)>,
+    /// 現在表示中のファイル（最後に開始・更新されたもの）
+    current_file: Option<String>,
+}
+
+impl DownloadView {
+    /// 進捗イベントを反映する
+    ///
+    /// # 事後条件
+    /// - 開始・進捗イベントのファイルが現在ファイルになる
+    /// - 終了（完了・スキップ・失敗）したファイルは進行中から外れ、現在ファイルは残りの最新のものになる
+    fn apply(&mut self, event: &DownloadProgressEvent) {
+        match event {
+            DownloadProgressEvent::FileStarted {
+                file_name,
+                total_bytes,
+            } => self.update_file(file_name, 0, *total_bytes),
+            DownloadProgressEvent::FileProgress {
+                file_name,
+                bytes_received,
+                total_bytes,
+            } => self.update_file(file_name, *bytes_received, *total_bytes),
+            DownloadProgressEvent::FileRetrying { file_name, .. } => {
+                let total = self
+                    .active_files
+                    .iter()
+                    .find(|(name, _, _)| name == file_name)
+                    .and_then(|(_, _, total)| *total);
+                self.update_file(file_name, 0, total);
+            }
+            DownloadProgressEvent::FileCompleted { file_name, .. }
+            | DownloadProgressEvent::FileSkipped { file_name, .. }
+            | DownloadProgressEvent::FileFailed { file_name, .. } => {
+                self.active_files.retain(|(name, _, _)| name != file_name);
+                if self.current_file.as_deref() == Some(file_name.as_str()) {
+                    self.current_file = self.active_files.last().map(|(name, _, _)| name.clone());
+                }
+            }
+            DownloadProgressEvent::Overall(snapshot) => self.overall = snapshot.clone(),
+            DownloadProgressEvent::Notice(_) => {}
+        }
+    }
+
+    fn update_file(&mut self, file_name: &str, bytes: u64, total: Option<u64>) {
+        match self
+            .active_files
+            .iter_mut()
+            .find(|(name, _, _)| name == file_name)
+        {
+            Some(entry) => {
+                entry.1 = bytes;
+                entry.2 = total;
+            }
+            None => self
+                .active_files
+                .push((file_name.to_string(), bytes, total)),
+        }
+        self.current_file = Some(file_name.to_string());
+    }
+
+    /// 現在ファイルの (受信バイト, 総バイト)
+    fn current_entry(&self) -> Option<(u64, Option<u64>)> {
+        let current = self.current_file.as_deref()?;
+        self.active_files
+            .iter()
+            .find(|(name, _, _)| name == current)
+            .map(|(_, bytes, total)| (*bytes, *total))
+    }
+
+    /// 現在ファイルの進捗率（総バイト不明なら None）
+    fn current_fraction(&self) -> Option<f32> {
+        match self.current_entry()? {
+            (bytes, Some(total)) if total > 0 => {
+                Some((bytes as f64 / total as f64).min(1.0) as f32)
+            }
+            _ => None,
+        }
+    }
 }
 
 pub struct ZoomDownloaderApp {
@@ -197,7 +567,10 @@ pub struct ZoomDownloaderApp {
     is_downloading: bool,
     is_searching: bool,
     is_download_paused: bool,
-    download_can_resume: bool,
+    /// キャンセル要求済みで、ワーカーの停止を待っている
+    is_cancelling: bool,
+    /// 実行中ダウンロードの一時停止・再開・キャンセル制御
+    download_control: Option<DownloadControl>,
     /// 認証セッション（API呼び出し・ダウンロードは都度ここから有効なトークンを取得する）
     auth_session: Option<Arc<dyn TokenProvider>>,
 
@@ -205,15 +578,21 @@ pub struct ZoomDownloaderApp {
     recordings: Option<RecordingSearchResponse>,
     selected_recordings: std::collections::HashSet<String>,
 
+    /// 直近の検索で発生した警告（AI要約の権限不足など）
+    search_warning: Option<String>,
+
     // Progress
     status_message: String,
-    download_progress: Vec<String>,
-    current_file: String,
-    progress_percentage: f32,
+    /// ダウンロードログ（最大 DOWNLOAD_LOG_CAPACITY 行）
+    download_log: VecDeque<String>,
+    download_view: DownloadView,
 
     // Error State
     error_message: String,
     error_details: String,
+    error_kind: ErrorKind,
+    /// エラー画面の「リトライ」で再実行する操作
+    error_retry: Option<RetryAction>,
 
     // Logging
     log_entries: Vec<LogEntry>,
@@ -221,6 +600,8 @@ pub struct ZoomDownloaderApp {
     // Communication
     receiver: mpsc::Receiver<AppMessage>,
     sender: mpsc::Sender<AppMessage>,
+    /// バックグラウンドからの送信時にGUIを起こす再描画コールバック（初回描画時に設定）
+    repaint: Option<Arc<dyn Fn() + Send + Sync>>,
 
     // Services (DI)
     services: AppServices,
@@ -253,9 +634,22 @@ impl Default for ZoomDownloaderApp {
     /// - 全てのフィールドが適切なデフォルト値で初期化される
     /// - 内部通信チャンネルが正常に設定される
     fn default() -> Self {
-        let (sender, receiver) = mpsc::channel();
+        let mut app = Self::with_services(AppServices::default());
 
-        let mut app = Self {
+        // 初期ログエントリを追加
+        app.add_log_entry(LogLevel::Info, "Application started".to_string(), None);
+        app
+    }
+}
+
+impl ZoomDownloaderApp {
+    /// 指定サービスで初期状態のアプリを作成する
+    ///
+    /// # 事後条件
+    /// - 設定画面・未認証・処理なしの状態
+    fn with_services(services: AppServices) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
             current_screen: AppScreen::Config,
             client_id: String::new(),
             client_secret: String::new(),
@@ -269,29 +663,77 @@ impl Default for ZoomDownloaderApp {
             is_downloading: false,
             is_searching: false,
             is_download_paused: false,
-            download_can_resume: false,
+            is_cancelling: false,
+            download_control: None,
             auth_session: None,
             recordings: None,
             selected_recordings: std::collections::HashSet::new(),
+            search_warning: None,
             status_message: "Ready".to_string(),
-            download_progress: Vec::new(),
-            current_file: String::new(),
-            progress_percentage: 0.0,
+            download_log: VecDeque::new(),
+            download_view: DownloadView::default(),
             error_message: String::new(),
             error_details: String::new(),
+            error_kind: ErrorKind::General,
+            error_retry: None,
             log_entries: Vec::new(),
             receiver,
             sender,
-            services: AppServices::default(),
-        };
-
-        // 初期ログエントリを追加
-        app.add_log_entry(LogLevel::Info, "Application started".to_string(), None);
-        app
+            repaint: None,
+            services,
+        }
     }
-}
 
-impl ZoomDownloaderApp {
+    /// バックグラウンド処理用の送信口（送信時にGUIを起こす）を返す
+    fn ui_sender(&self) -> UiSender {
+        UiSender {
+            tx: self.sender.clone(),
+            repaint: self.repaint.clone(),
+        }
+    }
+
+    /// ダウンロードログに1行追加する
+    ///
+    /// # 事後条件
+    /// - download_log.len() <= DOWNLOAD_LOG_CAPACITY（超えた分は古い行から捨てる）
+    fn push_download_log(&mut self, line: String) {
+        if self.download_log.len() >= DOWNLOAD_LOG_CAPACITY {
+            self.download_log.pop_front();
+        }
+        self.download_log.push_back(line);
+    }
+
+    /// 型付き進捗イベントを表示状態とログに反映する
+    ///
+    /// # 事後条件
+    /// - 進捗バー・現在ファイルが更新される
+    /// - 意味のあるイベント（開始・完了・失敗・スキップ・再試行・補足）のみログ1行とステータスになる
+    /// - 画面遷移はしない
+    fn apply_download_event(&mut self, event: DownloadProgressEvent) {
+        self.download_view.apply(&event);
+        if let Some(line) = event.log_line() {
+            self.status_message = line.clone();
+            self.push_download_log(line);
+        }
+    }
+
+    /// ダウンロード終了時の共通状態リセット
+    ///
+    /// # 事後条件
+    /// - ダウンロード中・一時停止・キャンセル中フラグが解除され、制御ハンドルが破棄される
+    /// - 進捗画面を表示中なら録画リスト画面へ戻る（ログは「ダウンロード」タブで引き続き確認できる）
+    fn finish_download(&mut self) {
+        self.is_downloading = false;
+        self.is_download_paused = false;
+        self.is_cancelling = false;
+        self.download_control = None;
+        self.download_view.active_files.clear();
+        self.download_view.current_file = None;
+        if self.current_screen == AppScreen::Progress {
+            self.current_screen = AppScreen::Recordings;
+        }
+    }
+
     /// ログエントリを追加する
     ///
     /// # 事前条件
@@ -375,7 +817,10 @@ impl ZoomDownloaderApp {
             "Selected Recordings: {}\n",
             self.selected_recordings.len()
         ));
-        log_content.push_str(&format!("Progress: {:.1}%\n", self.progress_percentage));
+        log_content.push_str(&format!(
+            "Progress: {:.1}%\n",
+            self.download_view.overall.fraction() * 100.0
+        ));
 
         match std::fs::write(&filepath, log_content) {
             Ok(_) => Ok(filepath.to_string_lossy().to_string()),
@@ -384,52 +829,72 @@ impl ZoomDownloaderApp {
     }
 
     /// ダウンロードを一時停止する
-    fn pause_download(&mut self) {
-        if self.is_downloading && !self.is_download_paused {
+    ///
+    /// # 副作用
+    /// - ワーカーへ一時停止を通知する（実行中のファイルは次のチャンクで書き込みを止め、新しいファイルは開始しない）
+    ///
+    /// # 事後条件
+    /// - ダウンロード中かつ未停止・未キャンセルの場合のみ is_download_paused = true
+    pub fn pause_download(&mut self) {
+        if self.is_downloading && !self.is_download_paused && !self.is_cancelling {
+            if let Some(control) = &self.download_control {
+                control.pause();
+            }
             self.is_download_paused = true;
-            self.download_can_resume = true;
             self.status_message = "Download paused by user".to_string();
+            self.push_download_log("Paused".to_string());
             self.add_log_entry(
                 LogLevel::Info,
                 "Download paused".to_string(),
                 Some("User requested pause".to_string()),
             );
-
-            let _ = self.sender.send(AppMessage::DownloadPaused);
         }
     }
 
     /// ダウンロードを再開する
-    fn resume_download(&mut self) {
-        if self.is_download_paused && self.download_can_resume {
+    ///
+    /// # 副作用
+    /// - ワーカーへ再開を通知する
+    ///
+    /// # 事後条件
+    /// - 一時停止中かつ未キャンセルの場合のみ is_download_paused = false
+    pub fn resume_download(&mut self) {
+        if self.is_downloading && self.is_download_paused && !self.is_cancelling {
+            if let Some(control) = &self.download_control {
+                control.resume();
+            }
             self.is_download_paused = false;
             self.status_message = "Download resumed".to_string();
+            self.push_download_log("Resumed".to_string());
             self.add_log_entry(
                 LogLevel::Info,
                 "Download resumed".to_string(),
                 Some("User requested resume".to_string()),
             );
-
-            let _ = self.sender.send(AppMessage::DownloadResumed);
         }
     }
 
     /// ダウンロードをキャンセルする
-    fn cancel_download(&mut self) {
-        if self.is_downloading {
-            self.is_downloading = false;
+    ///
+    /// # 副作用
+    /// - ワーカーへキャンセルを通知する（実行中のダウンロードは中断され .part は削除、未開始のファイルは開始しない）
+    ///
+    /// # 事後条件
+    /// - is_cancelling = true。ワーカー停止後に DownloadCancelled を受けて is_downloading = false になる
+    pub fn cancel_download(&mut self) {
+        if self.is_downloading && !self.is_cancelling {
+            if let Some(control) = &self.download_control {
+                control.cancel();
+            }
+            self.is_cancelling = true;
             self.is_download_paused = false;
-            self.download_can_resume = false;
-            self.progress_percentage = 0.0;
-            self.current_screen = AppScreen::Recordings;
-            self.status_message = "Download cancelled by user".to_string();
+            self.status_message = "Cancelling download...".to_string();
+            self.push_download_log("Cancelling...".to_string());
             self.add_log_entry(
                 LogLevel::Warning,
-                "Download cancelled".to_string(),
+                "Download cancel requested".to_string(),
                 Some("User requested cancellation".to_string()),
             );
-
-            let _ = self.sender.send(AppMessage::DownloadCancelled);
         }
     }
 
@@ -465,50 +930,47 @@ impl ZoomDownloaderApp {
                 AppMessage::RecordingsLoaded(recordings) => {
                     self.recordings = Some(recordings);
                     self.is_searching = false;
-                    self.status_message = "Recordings loaded.".to_string();
+                    self.status_message = if self.search_warning.is_some() {
+                        "Recordings loaded (with warnings).".to_string()
+                    } else {
+                        "Recordings loaded.".to_string()
+                    };
+                }
+                AppMessage::SearchWarning(warning) => {
+                    self.add_log_entry(LogLevel::Warning, warning.clone(), None);
+                    self.search_warning = Some(warning);
                 }
                 AppMessage::SearchProgress(msg) => {
                     self.status_message = msg;
                 }
-                AppMessage::DownloadProgress(msg) => {
-                    self.download_progress.push(msg.clone());
-                    self.status_message = msg;
-                    self.current_screen = AppScreen::Progress;
+                AppMessage::DownloadProgress(event) => {
+                    self.apply_download_event(event);
                 }
                 AppMessage::DownloadComplete(files) => {
-                    self.is_downloading = false;
-                    self.current_screen = AppScreen::Recordings;
-                    self.status_message = format!("Download completed: {} files", files.len());
-                    self.download_progress
-                        .push(format!("Completed: Downloaded {} files", files.len()));
+                    let failed = self.download_view.overall.failed_files;
+                    self.finish_download();
+                    self.status_message = if failed > 0 {
+                        format!(
+                            "Download completed: {} files ({} failed)",
+                            files.len(),
+                            failed
+                        )
+                    } else {
+                        format!("Download completed: {} files", files.len())
+                    };
+                    self.push_download_log(format!("Completed: Downloaded {} files", files.len()));
                 }
-                AppMessage::DownloadPaused => {
-                    self.is_download_paused = true;
-                    self.download_can_resume = true;
-                    self.add_log_entry(
-                        LogLevel::Info,
-                        "Download paused by background task".to_string(),
-                        None,
+                AppMessage::DownloadCancelled(files) => {
+                    self.finish_download();
+                    self.status_message = format!(
+                        "Download cancelled ({} files saved before cancel)",
+                        files.len()
                     );
-                }
-                AppMessage::DownloadResumed => {
-                    self.is_download_paused = false;
-                    self.add_log_entry(
-                        LogLevel::Info,
-                        "Download resumed by background task".to_string(),
-                        None,
-                    );
-                }
-                AppMessage::DownloadCancelled => {
-                    self.is_downloading = false;
-                    self.is_download_paused = false;
-                    self.download_can_resume = false;
-                    self.current_screen = AppScreen::Recordings;
-                    self.add_log_entry(
-                        LogLevel::Warning,
-                        "Download cancelled by background task".to_string(),
-                        None,
-                    );
+                    self.push_download_log(format!(
+                        "Cancelled: {} files saved before cancel",
+                        files.len()
+                    ));
+                    self.add_log_entry(LogLevel::Warning, "Download cancelled".to_string(), None);
                 }
                 AppMessage::LogExported(filepath) => {
                     self.add_log_entry(
@@ -518,10 +980,19 @@ impl ZoomDownloaderApp {
                     );
                     self.status_message = format!("Log exported successfully: {}", filepath);
                 }
-                AppMessage::Error(err) => {
+                AppMessage::Error(report) => {
+                    let ErrorReport {
+                        message: err,
+                        kind,
+                        retry,
+                    } = report;
                     self.is_authenticating = false;
-                    self.is_downloading = false;
+                    if self.is_downloading {
+                        self.finish_download();
+                    }
                     self.is_searching = false;
+                    self.error_kind = kind;
+                    self.error_retry = retry;
                     self.error_message = err.clone();
                     self.error_details = format!(
                         "Timestamp: {}",
@@ -540,7 +1011,15 @@ impl ZoomDownloaderApp {
     }
 
     /// UI更新ロジック（テストからも呼び出し可能）
+    ///
+    /// # 副作用
+    /// - 初回呼び出し時に、バックグラウンド送信でGUIを起こす再描画コールバックを登録する
+    /// - 検索・ダウンロード中のみ定期再描画を予約する（アイドル時は入力かメッセージ受信まで再描画しない）
     pub fn update_ui(&mut self, ctx: &egui::Context) {
+        if self.repaint.is_none() {
+            let ctx = ctx.clone();
+            self.repaint = Some(Arc::new(move || ctx.request_repaint()));
+        }
         self.process_messages();
 
         let panel_frame = egui::Frame::none()
@@ -571,7 +1050,11 @@ impl ZoomDownloaderApp {
                             AppScreen::Recordings,
                             self.auth_session.is_some(),
                         ),
-                        ("ダウンロード", AppScreen::Progress, self.is_downloading),
+                        (
+                            "ダウンロード",
+                            AppScreen::Progress,
+                            self.is_downloading || !self.download_log.is_empty(),
+                        ),
                     ];
 
                     for (label, screen, visible) in tabs {
@@ -639,7 +1122,9 @@ impl ZoomDownloaderApp {
                     });
             });
 
-        ctx.request_repaint();
+        if self.is_downloading || self.is_searching {
+            ctx.request_repaint_after(BUSY_REPAINT_INTERVAL);
+        }
     }
 
     /// SC002: 設定画面をレンダリングする
@@ -668,21 +1153,28 @@ impl ZoomDownloaderApp {
                     ui.add(egui::Label::new(
                         egui::RichText::new("Client ID").color(TEXT_SECONDARY),
                     ));
-                    ui.add_sized(
-                        [field_width, 30.0],
-                        egui::TextEdit::singleline(&mut self.client_id),
-                    );
+                    let id_changed = ui
+                        .add_sized(
+                            [field_width, 30.0],
+                            egui::TextEdit::singleline(&mut self.client_id),
+                        )
+                        .changed();
                     ui.end_row();
 
                     // CF002: Client Secret入力 (パスワード形式)
                     ui.add(egui::Label::new(
                         egui::RichText::new("Client Secret").color(TEXT_SECONDARY),
                     ));
-                    ui.add_sized(
-                        [field_width, 30.0],
-                        egui::TextEdit::singleline(&mut self.client_secret).password(true),
-                    );
+                    let secret_changed = ui
+                        .add_sized(
+                            [field_width, 30.0],
+                            egui::TextEdit::singleline(&mut self.client_secret).password(true),
+                        )
+                        .changed();
                     ui.end_row();
+                    if id_changed || secret_changed {
+                        self.on_credentials_edited();
+                    }
 
                     // CF003: 出力ディレクトリ入力
                     ui.add(egui::Label::new(
@@ -758,8 +1250,15 @@ impl ZoomDownloaderApp {
                         egui::RichText::new("設定が有効です").color(SUCCESS_TEXT),
                     ));
                 });
-            self.config_loaded = true;
         }
+    }
+
+    /// 資格情報（Client ID / Secret）が編集されたときに設定済みフラグを更新する
+    ///
+    /// # 事後条件
+    /// - config_loaded == (client_id と client_secret がともに空でない)
+    pub fn on_credentials_edited(&mut self) {
+        self.config_loaded = !self.client_id.is_empty() && !self.client_secret.is_empty();
     }
 }
 
@@ -952,6 +1451,20 @@ impl ZoomDownloaderApp {
             });
         });
 
+        // 検索時の警告（AI要約の権限不足など）
+        if let Some(warning) = &self.search_warning {
+            egui::Frame::none()
+                .fill(WARNING_BG)
+                .rounding(egui::Rounding::same(8.0))
+                .stroke(egui::Stroke::new(1.0, WARNING_TEXT))
+                .inner_margin(egui::Margin::same(10.0))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(warning).color(WARNING_TEXT),
+                    ));
+                });
+        }
+
         // 録画リスト表示
         if let Some(recordings) = &self.recordings {
             let meeting_uuids: Vec<String> =
@@ -1108,11 +1621,17 @@ impl ZoomDownloaderApp {
         // 進捗カード
         card_frame().show(ui, |ui| {
             // PR001: 全体進捗バー
+            let overall = &self.download_view.overall;
             ui.add(egui::Label::new(
-                egui::RichText::new("Overall Progress").color(TEXT_SECONDARY),
+                egui::RichText::new(format!(
+                    "Overall Progress ({}/{} files)",
+                    overall.finished_files(),
+                    overall.total_files
+                ))
+                .color(TEXT_SECONDARY),
             ));
             ui.add(
-                egui::ProgressBar::new(self.progress_percentage)
+                egui::ProgressBar::new(overall.fraction())
                     .fill(PROGRESS_FILL)
                     .rounding(egui::Rounding::same(6.0))
                     .desired_height(12.0)
@@ -1122,19 +1641,26 @@ impl ZoomDownloaderApp {
             ui.add_space(10.0);
 
             // PR002: 現在ファイル名
-            if !self.current_file.is_empty() {
+            if let Some(current_file) = &self.download_view.current_file {
                 ui.add(egui::Label::new(
-                    egui::RichText::new(format!("Current: {}", self.current_file))
-                        .color(TEXT_PRIMARY),
+                    egui::RichText::new(format!("Current: {}", current_file)).color(TEXT_PRIMARY),
                 ));
 
-                // PR003: ファイル進捗バー
+                // PR003: ファイル進捗バー（総サイズ不明時は受信量のみ表示）
+                let bytes = self
+                    .download_view
+                    .current_entry()
+                    .map(|(bytes, _)| bytes)
+                    .unwrap_or(0);
+                let bar = match self.download_view.current_fraction() {
+                    Some(fraction) => egui::ProgressBar::new(fraction).show_percentage(),
+                    None => egui::ProgressBar::new(0.0)
+                        .text(format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)),
+                };
                 ui.add(
-                    egui::ProgressBar::new(self.progress_percentage)
-                        .fill(PROGRESS_FILL)
+                    bar.fill(PROGRESS_FILL)
                         .rounding(egui::Rounding::same(6.0))
-                        .desired_height(12.0)
-                        .show_percentage(),
+                        .desired_height(12.0),
                 );
             }
 
@@ -1142,12 +1668,19 @@ impl ZoomDownloaderApp {
 
             // PR004 & PR005: 制御ボタン
             ui.horizontal(|ui| {
+                let controls_enabled = self.is_downloading && !self.is_cancelling;
                 if self.is_download_paused {
                     let resume_button =
                         egui::Button::new(egui::RichText::new("再開").color(TEXT_ON_PRIMARY))
                             .fill(BTN_SAVE)
                             .rounding(egui::Rounding::same(8.0));
-                    if ui.add_sized([120.0, 40.0], resume_button).clicked() {
+                    if ui
+                        .add_enabled_ui(controls_enabled, |ui| {
+                            ui.add_sized([120.0, 40.0], resume_button)
+                        })
+                        .inner
+                        .clicked()
+                    {
                         self.resume_download();
                     }
                 } else {
@@ -1155,24 +1688,41 @@ impl ZoomDownloaderApp {
                         egui::Button::new(egui::RichText::new("一時停止").color(TEXT_ON_PRIMARY))
                             .fill(BTN_PAUSE)
                             .rounding(egui::Rounding::same(8.0));
-                    if ui.add_sized([120.0, 40.0], pause_button).clicked() {
+                    if ui
+                        .add_enabled_ui(controls_enabled, |ui| {
+                            ui.add_sized([120.0, 40.0], pause_button)
+                        })
+                        .inner
+                        .clicked()
+                    {
                         self.pause_download();
                     }
                 }
 
                 ui.add_space(8.0);
 
+                let cancel_label = if self.is_cancelling {
+                    "キャンセル中..."
+                } else {
+                    "キャンセル"
+                };
                 let cancel_button =
-                    egui::Button::new(egui::RichText::new("キャンセル").color(TEXT_ON_PRIMARY))
+                    egui::Button::new(egui::RichText::new(cancel_label).color(TEXT_ON_PRIMARY))
                         .fill(BTN_CANCEL)
                         .rounding(egui::Rounding::same(8.0));
-                if ui.add_sized([120.0, 40.0], cancel_button).clicked() {
+                if ui
+                    .add_enabled_ui(controls_enabled, |ui| {
+                        ui.add_sized([120.0, 40.0], cancel_button)
+                    })
+                    .inner
+                    .clicked()
+                {
                     self.cancel_download();
                 }
             });
         });
 
-        // ログカード
+        // ログカード（表示行のみ描画する）
         card_frame().show(ui, |ui| {
             ui.add(egui::Label::new(
                 egui::RichText::new("Download Log")
@@ -1180,13 +1730,22 @@ impl ZoomDownloaderApp {
                     .color(TEXT_PRIMARY),
             ));
             ui.add_space(4.0);
+            let font = egui::FontId::proportional(13.0);
+            let row_height = ui.fonts(|f| f.row_height(&font));
             egui::ScrollArea::vertical()
                 .max_height(200.0)
-                .show(ui, |ui| {
-                    for msg in &self.download_progress {
-                        ui.add(egui::Label::new(
-                            egui::RichText::new(msg).size(13.0).color(TEXT_SECONDARY),
-                        ));
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show_rows(ui, row_height, self.download_log.len(), |ui, row_range| {
+                    for msg in self.download_log.range(row_range) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(msg)
+                                    .font(font.clone())
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        );
                     }
                 });
         });
@@ -1194,6 +1753,15 @@ impl ZoomDownloaderApp {
         ui.add_space(6.0);
 
         // PR007: 統計情報
+        let overall = &self.download_view.overall;
+        ui.add(egui::Label::new(
+            egui::RichText::new(format!(
+                "Completed: {} / Skipped: {} / Failed: {}",
+                overall.completed_files, overall.skipped_files, overall.failed_files
+            ))
+            .size(14.0)
+            .color(TEXT_SECONDARY),
+        ));
         ui.add(egui::Label::new(
             egui::RichText::new(format!("Status: {}", self.status_message))
                 .size(14.0)
@@ -1212,20 +1780,9 @@ impl ZoomDownloaderApp {
         ui.add_space(8.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // エラー種別自動判定
-            let error_type = if self.error_message.contains("auth")
-                || self.error_message.contains("401")
-            {
-                "認証エラー"
-            } else if self.error_message.contains("network")
-                || self.error_message.contains("timeout")
-            {
-                "ネットワークエラー"
-            } else if self.error_message.contains("file") || self.error_message.contains("disk") {
-                "ファイルエラー"
-            } else {
-                "一般エラー"
-            };
+            // エラー種別（エラー発生元の型から判定済み）
+            let error_kind = self.error_kind;
+            let error_type = error_kind.label();
 
             // エラー詳細カード（赤枠）
             error_card_frame().show(ui, |ui| {
@@ -1278,20 +1835,20 @@ impl ZoomDownloaderApp {
                         .color(TEXT_PRIMARY),
                 ));
                 ui.add_space(4.0);
-                match error_type {
-                    "認証エラー" => {
+                match error_kind {
+                    ErrorKind::Authentication => {
                         ui.label("・設定画面でClient IDとClient Secretを確認してください");
                         ui.label("・Zoom Developer Appの設定を確認してください");
                     }
-                    "ネットワークエラー" => {
+                    ErrorKind::Network => {
                         ui.label("・インターネット接続を確認してください");
                         ui.label("・ファイアウォール設定を確認してください");
                     }
-                    "ファイルエラー" => {
+                    ErrorKind::FileSystem => {
                         ui.label("・ディスク容量を確認してください");
                         ui.label("・出力ディレクトリの権限を確認してください");
                     }
-                    _ => {
+                    ErrorKind::General => {
                         ui.label("・設定を確認してからリトライしてください");
                     }
                 }
@@ -1301,14 +1858,15 @@ impl ZoomDownloaderApp {
 
             // アクションボタン
             ui.horizontal(|ui| {
-                let retry_btn =
-                    egui::Button::new(egui::RichText::new("リトライ").color(TEXT_ON_PRIMARY))
-                        .fill(PRIMARY)
-                        .rounding(egui::Rounding::same(8.0));
-                if ui.add_sized([120.0, 40.0], retry_btn).clicked() {
-                    self.error_message.clear();
-                    self.error_details.clear();
-                    self.current_screen = AppScreen::Recordings;
+                // 失敗した操作を再実行できる場合のみ表示する
+                if self.error_retry.is_some() {
+                    let retry_btn =
+                        egui::Button::new(egui::RichText::new("リトライ").color(TEXT_ON_PRIMARY))
+                            .fill(PRIMARY)
+                            .rounding(egui::Rounding::same(8.0));
+                    if ui.add_sized([120.0, 40.0], retry_btn).clicked() {
+                        self.retry_last_operation();
+                    }
                 }
 
                 let back_btn = egui::Button::new("設定に戻る")
@@ -1325,20 +1883,57 @@ impl ZoomDownloaderApp {
                         .fill(BTN_LOAD)
                         .rounding(egui::Rounding::same(8.0));
                 if ui.add_sized([120.0, 40.0], log_button).clicked() {
+                    let sender = self.ui_sender();
                     match self.export_logs() {
                         Ok(filepath) => {
-                            let _ = self.sender.send(AppMessage::LogExported(filepath));
+                            sender.send(AppMessage::LogExported(filepath));
                         }
                         Err(error_msg) => {
-                            let _ = self.sender.send(AppMessage::Error(format!(
-                                "Failed to export log: {}",
-                                error_msg
-                            )));
+                            sender.send(AppMessage::Error(ErrorReport {
+                                message: format!("Failed to export log: {}", error_msg),
+                                kind: ErrorKind::FileSystem,
+                                retry: None,
+                            }));
                         }
                     }
                 }
             });
         });
+    }
+
+    /// エラー画面から、失敗した操作を再実行する
+    ///
+    /// # 事後条件
+    /// - error_retry が Some の場合: エラー表示を消し、対応する操作を再実行する
+    ///   （認可コード交換は入力済みのコードで再送信する）
+    /// - None の場合: 何もしない
+    pub fn retry_last_operation(&mut self) {
+        let Some(action) = self.error_retry.take() else {
+            return;
+        };
+        self.error_message.clear();
+        self.error_details.clear();
+        match action {
+            RetryAction::GenerateAuthUrl => {
+                self.current_screen = AppScreen::Auth;
+                self.start_authentication();
+            }
+            RetryAction::ExchangeToken => {
+                self.current_screen = AppScreen::Auth;
+                self.is_authenticating = self.auth_url.is_some();
+                if self.is_authenticating && !self.auth_code.is_empty() {
+                    self.complete_authentication();
+                }
+            }
+            RetryAction::FetchRecordings => {
+                self.current_screen = AppScreen::Recordings;
+                self.fetch_recordings();
+            }
+            RetryAction::Download => {
+                self.current_screen = AppScreen::Recordings;
+                self.start_download();
+            }
+        }
     }
 
     /// 録画データを取得する（サービス経由）
@@ -1365,12 +1960,13 @@ impl ZoomDownloaderApp {
 
         if let Some(session) = &self.auth_session {
             self.is_searching = true;
+            self.search_warning = None;
             self.status_message = "録画を検索中...".to_string();
 
             let session = Arc::clone(session);
             let from_date = self.from_date.clone();
             let to_date = self.to_date.clone();
-            let sender = self.sender.clone();
+            let sender = self.ui_sender();
             let recording_service = Arc::clone(&self.services.recording_service);
 
             thread::spawn(move || {
@@ -1385,9 +1981,10 @@ impl ZoomDownloaderApp {
                         let _ = sender.send(AppMessage::RecordingsLoaded(recordings));
                     }
                     Err(e) => {
-                        let _ = sender.send(AppMessage::Error(format!(
-                            "Failed to fetch recordings: {}",
-                            e
+                        sender.send(AppMessage::Error(ErrorReport::from_error(
+                            "Failed to fetch recordings",
+                            &*e,
+                            Some(RetryAction::FetchRecordings),
                         )));
                     }
                 }
@@ -1535,18 +2132,19 @@ impl ZoomDownloaderApp {
     fn start_authentication(&mut self) {
         let client_id = self.client_id.clone();
         let client_secret = self.client_secret.clone();
-        let sender = self.sender.clone();
+        let sender = self.ui_sender();
         let auth_service = Arc::clone(&self.services.auth_service);
 
         thread::spawn(
             move || match auth_service.generate_auth_url(&client_id, &client_secret) {
                 Ok(url) => {
-                    let _ = sender.send(AppMessage::AuthUrlGenerated(url));
+                    sender.send(AppMessage::AuthUrlGenerated(url));
                 }
                 Err(e) => {
-                    let _ = sender.send(AppMessage::Error(format!(
-                        "Auth URL generation error: {}",
-                        e
+                    sender.send(AppMessage::Error(ErrorReport::from_error(
+                        "Auth URL generation error",
+                        &*e,
+                        Some(RetryAction::GenerateAuthUrl),
                     )));
                 }
             },
@@ -1570,13 +2168,13 @@ impl ZoomDownloaderApp {
         }
         let client_id = self.client_id.clone();
         let client_secret = self.client_secret.clone();
-        let sender = self.sender.clone();
+        let sender = self.ui_sender();
         let auth_service = Arc::clone(&self.services.auth_service);
 
         thread::spawn(
             move || match auth_service.restore_session(&client_id, &client_secret) {
                 Ok(Some(session)) => {
-                    let _ = sender.send(AppMessage::SessionRestored(session));
+                    sender.send(AppMessage::SessionRestored(session));
                 }
                 Ok(None) => {}
                 Err(e) => log::warn!("Failed to restore saved session: {}", e),
@@ -1607,48 +2205,78 @@ impl ZoomDownloaderApp {
         let client_id = self.client_id.clone();
         let client_secret = self.client_secret.clone();
         let auth_code = self.auth_code.clone();
-        let sender = self.sender.clone();
+        let sender = self.ui_sender();
         let auth_service = Arc::clone(&self.services.auth_service);
 
         thread::spawn(move || {
             match auth_service.exchange_code_for_token(&client_id, &client_secret, &auth_code) {
                 Ok(session) => {
-                    let _ = sender.send(AppMessage::AuthComplete(session));
+                    sender.send(AppMessage::AuthComplete(session));
                 }
                 Err(e) => {
-                    let _ =
-                        sender.send(AppMessage::Error(format!("Token acquisition error: {}", e)));
+                    sender.send(AppMessage::Error(ErrorReport::from_error(
+                        "Token acquisition error",
+                        &*e,
+                        Some(RetryAction::ExchangeToken),
+                    )));
                 }
             }
         });
     }
 
     /// ダウンロード開始（サービス経由）
-    fn start_download(&mut self) {
+    ///
+    /// # 副作用
+    /// - バックグラウンドスレッドでダウンロードを開始する
+    ///
+    /// # 事前条件
+    /// - 認証済みかつ録画リスト取得済み、ダウンロード中でない
+    ///
+    /// # 事後条件
+    /// - 進捗表示・ログがリセットされ、進捗画面へ1回だけ切り替わる
+    /// - 終了時は DownloadComplete / DownloadCancelled / Error のいずれかが届く
+    pub fn start_download(&mut self) {
+        if self.is_downloading {
+            return;
+        }
         if let (Some(session), Some(recordings)) = (&self.auth_session, &self.recordings) {
-            self.is_downloading = true;
-            self.download_progress.clear();
-
             let session = Arc::clone(session);
             let recordings = recordings.clone();
             let output_dir = self.output_dir.clone();
             let selected: Vec<String> = self.selected_recordings.iter().cloned().collect();
-            let sender = self.sender.clone();
+            let sender = self.ui_sender();
             let download_service = Arc::clone(&self.services.download_service);
+            let control = DownloadControl::new();
+
+            self.is_downloading = true;
+            self.is_download_paused = false;
+            self.is_cancelling = false;
+            self.download_control = Some(control.clone());
+            self.download_log.clear();
+            self.download_view = DownloadView::default();
+            self.status_message = "Starting download...".to_string();
+            self.current_screen = AppScreen::Progress;
 
             thread::spawn(move || {
-                match download_service.download_files(
+                let message = match download_service.download_files(
                     session,
                     &recordings,
                     &selected,
                     &output_dir,
                     sender.clone(),
+                    control.clone(),
                 ) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        let _ = sender.send(AppMessage::Error(format!("Download error: {}", e)));
-                    }
-                }
+                    Ok(DownloadOutcome::Completed(files)) => AppMessage::DownloadComplete(files),
+                    Ok(DownloadOutcome::Cancelled(files)) => AppMessage::DownloadCancelled(files),
+                    // キャンセル後の失敗はキャンセルとして扱う
+                    Err(_) if control.is_cancelled() => AppMessage::DownloadCancelled(vec![]),
+                    Err(e) => AppMessage::Error(ErrorReport::from_error(
+                        "Download error",
+                        &*e,
+                        Some(RetryAction::Download),
+                    )),
+                };
+                sender.send(message);
             });
         }
     }
@@ -1658,36 +2286,7 @@ impl ZoomDownloaderApp {
 #[cfg(any(test, feature = "test-support"))]
 impl ZoomDownloaderApp {
     pub fn new_with_services(services: AppServices) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        Self {
-            current_screen: AppScreen::Config,
-            client_id: String::new(),
-            client_secret: String::new(),
-            from_date: String::new(),
-            to_date: String::new(),
-            output_dir: String::new(),
-            auth_code: String::new(),
-            config_loaded: false,
-            auth_url: None,
-            is_authenticating: false,
-            is_downloading: false,
-            is_searching: false,
-            is_download_paused: false,
-            download_can_resume: false,
-            auth_session: None,
-            recordings: None,
-            selected_recordings: std::collections::HashSet::new(),
-            status_message: "Ready".to_string(),
-            download_progress: Vec::new(),
-            current_file: String::new(),
-            progress_percentage: 0.0,
-            error_message: String::new(),
-            error_details: String::new(),
-            log_entries: Vec::new(),
-            receiver,
-            sender,
-            services,
-        }
+        Self::with_services(services)
     }
 
     pub fn current_screen(&self) -> &AppScreen {
@@ -1734,8 +2333,39 @@ impl ZoomDownloaderApp {
         &self.recordings
     }
 
-    pub fn download_progress_log(&self) -> &Vec<String> {
-        &self.download_progress
+    pub fn download_progress_log(&self) -> Vec<String> {
+        self.download_log.iter().cloned().collect()
+    }
+
+    /// 全体進捗率（0.0〜1.0）
+    pub fn overall_progress(&self) -> f32 {
+        self.download_view.overall.fraction()
+    }
+
+    /// 現在表示中のファイル名
+    pub fn current_file(&self) -> Option<&str> {
+        self.download_view.current_file.as_deref()
+    }
+
+    /// 現在ファイルの進捗率（総サイズ不明なら None）
+    pub fn current_file_progress(&self) -> Option<f32> {
+        self.download_view.current_fraction()
+    }
+
+    pub fn is_cancelling(&self) -> bool {
+        self.is_cancelling
+    }
+
+    pub fn search_warning(&self) -> Option<&str> {
+        self.search_warning.as_deref()
+    }
+
+    pub fn error_kind(&self) -> ErrorKind {
+        self.error_kind
+    }
+
+    pub fn error_retry(&self) -> Option<RetryAction> {
+        self.error_retry
     }
 
     pub fn process_messages_for_test(&mut self) {
@@ -1769,6 +2399,23 @@ impl ZoomDownloaderApp {
 
     pub fn set_error_message(&mut self, msg: String) {
         self.error_message = msg;
+    }
+
+    pub fn set_recordings(&mut self, recordings: Option<RecordingSearchResponse>) {
+        self.recordings = recordings;
+    }
+
+    pub fn select_recording(&mut self, id: &str) {
+        self.selected_recordings.insert(id.to_string());
+    }
+
+    pub fn set_output_dir(&mut self, dir: &str) {
+        self.output_dir = dir.to_string();
+    }
+
+    pub fn set_credentials(&mut self, client_id: &str, client_secret: &str) {
+        self.client_id = client_id.to_string();
+        self.client_secret = client_secret.to_string();
     }
 }
 

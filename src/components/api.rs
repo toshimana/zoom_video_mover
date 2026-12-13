@@ -324,6 +324,22 @@ pub struct ApiComponent {
     token_provider: Option<Arc<dyn TokenProvider>>,
     /// API呼び出し統計
     metrics: Arc<Mutex<ApiCallMetrics>>,
+    /// リトライ待機の基準値（ネットワークエラー: base*2^n、5xx: 2*base*2^n、Retry-Afterなし429: 2*base）
+    retry_base_delay: Duration,
+}
+
+/// リトライ待機の基準値の既定値
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
+
+/// Meeting Summary API の照会結果
+#[derive(Debug, Clone)]
+pub enum MeetingSummaryLookup {
+    /// 要約あり
+    Available(Box<MeetingSummaryResponse>),
+    /// この会議には要約がない（404）
+    NotAvailable,
+    /// 権限不足（403: meeting:read スコープ未付与など）
+    Forbidden,
 }
 
 /// API呼び出し統計
@@ -398,6 +414,147 @@ impl ApiComponent {
             current_token: Arc::new(RwLock::new(None)),
             token_provider: None,
             metrics: Arc::new(Mutex::new(ApiCallMetrics::new())),
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+        }
+    }
+
+    /// リトライ待機の基準値を設定する（主にテスト用）
+    ///
+    /// # 事後条件
+    /// - 以降の再試行待機は delay を基準に計算される（Retry-After ヘッダーがあればそちらを優先）
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
+    }
+
+    /// 一時的なエラー（ネットワークエラー・429・5xx）を再試行しつつGETリクエストを送信する
+    ///
+    /// # 副作用
+    /// - HTTPリクエストの送信、レート制限の消費、メトリクスの記録
+    /// - 401 の場合は token_provider でトークンを1回だけ更新して再要求する
+    ///
+    /// # 事前条件
+    /// - build はトークンを受け取り、送信可能なリクエストを組み立てる
+    ///
+    /// # 事後条件
+    /// - Ok(response): 再試行対象外のステータス（2xx、401（更新済み/更新不可）、その他4xx）の応答
+    /// - Err: 再試行を使い切ったネットワークエラー（Network）・429（RateLimit）・5xx（Api 5xx）、またはトークン取得失敗
+    /// - 試行回数は最大 1 + max_retries 回（401 によるトークン更新は回数に含めない）
+    async fn send_with_retry<F>(&self, context: &str, build: F) -> AppResult<reqwest::Response>
+    where
+        F: Fn(&str) -> reqwest::RequestBuilder,
+    {
+        self.wait_for_rate_limit().await?;
+
+        let max_retries = self.config.max_retries;
+        let mut attempt: u32 = 0;
+        let mut auth_refreshed = false;
+
+        loop {
+            // 認証トークン取得（試行ごとに有効なトークンを取得する）
+            let token = self.get_valid_token().await?;
+            let start_time = Instant::now();
+            let result = build(&token).send().await;
+            let duration = start_time.elapsed();
+
+            let response = match result {
+                Ok(response) => response,
+                Err(e) => {
+                    self.record_api_call(duration, false).await;
+                    if attempt < max_retries {
+                        let wait = self
+                            .retry_base_delay
+                            .saturating_mul(1u32 << attempt.min(16));
+                        log::warn!(
+                            "{}: request failed (attempt {}/{}), retrying in {:?}: {}",
+                            context,
+                            attempt + 1,
+                            max_retries + 1,
+                            wait,
+                            e
+                        );
+                        tokio::time::sleep(wait).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(AppError::network(
+                        format!("{}: failed to send request", context),
+                        Some(e),
+                    ));
+                }
+            };
+
+            let status = response.status();
+            self.record_api_call(duration, status.is_success()).await;
+
+            if status == StatusCode::UNAUTHORIZED && !auth_refreshed {
+                if let Some(provider) = &self.token_provider {
+                    auth_refreshed = true;
+                    provider.refresh_after_unauthorized(&token).await?;
+                    log::warn!("{}: API returned 401; token refreshed, retrying", context);
+                    continue;
+                }
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                self.record_rate_limit_error().await;
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                if attempt < max_retries {
+                    let wait = retry_after
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| self.retry_base_delay.saturating_mul(2));
+                    log::warn!(
+                        "{}: rate limited 429 (attempt {}/{}), retrying in {:?}",
+                        context,
+                        attempt + 1,
+                        max_retries + 1,
+                        wait
+                    );
+                    tokio::time::sleep(wait).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(AppError::rate_limit_with_retry(
+                    format!("{}: API rate limit exceeded", context),
+                    retry_after,
+                ));
+            }
+
+            if status.is_server_error() {
+                if attempt < max_retries {
+                    let wait = self
+                        .retry_base_delay
+                        .saturating_mul(2u32 << attempt.min(16));
+                    log::warn!(
+                        "{}: server error {} (attempt {}/{}), retrying in {:?}",
+                        context,
+                        status,
+                        attempt + 1,
+                        max_retries + 1,
+                        wait
+                    );
+                    tokio::time::sleep(wait).await;
+                    attempt += 1;
+                    continue;
+                }
+                let error_body = response.text().await.unwrap_or_default();
+                return Err(AppError::api(
+                    status.as_u16(),
+                    format!(
+                        "{}: API error: {} - {}",
+                        context,
+                        status,
+                        crate::truncate_at_char_boundary(&error_body, 500)
+                    ),
+                    None::<std::io::Error>,
+                ));
+            }
+
+            return Ok(response);
         }
     }
 
@@ -462,9 +619,6 @@ impl ApiComponent {
             ));
         }
 
-        // レート制限チェック
-        self.wait_for_rate_limit().await?;
-
         // API URL構築
         let user_id = request.user_id.as_deref().unwrap_or("me");
         let url = format!("{}/users/{}/recordings", self.config.base_url, user_id);
@@ -482,130 +636,43 @@ impl ApiComponent {
             query_params.push(("next_page_token", next_page_token.clone()));
         }
 
-        // HTTPリクエスト実行（サーバーエラー時のリトライ付き）
-        let max_retries = self.config.max_retries;
-        let mut last_error: Option<AppError> = None;
-        let mut auth_refreshed = false;
-
-        let response_text = 'retry: {
-            for attempt in 0..=max_retries {
-                // 認証トークン取得（試行ごとに有効なトークンを取得する）
-                let token = self.get_valid_token().await?;
-                let start_time = Instant::now();
-                let response = match self
-                    .http_client
+        // HTTPリクエスト実行（ネットワークエラー・429・5xx は再試行、401 はトークン更新）
+        let response = self
+            .send_with_retry("Recordings API", |token| {
+                self.http_client
                     .get(&url)
-                    .bearer_auth(&token)
+                    .bearer_auth(token)
                     .query(&query_params)
-                    .send()
-                    .await
-                {
-                    Ok(resp) => resp,
-                    Err(e) => {
-                        let duration = start_time.elapsed();
-                        self.record_api_call(duration, false).await;
-                        if attempt < max_retries {
-                            let wait = 5 * 2u64.pow(attempt);
-                            log::warn!(
-                                "API request failed (attempt {}/{}), retrying in {}s: {}",
-                                attempt + 1,
-                                max_retries + 1,
-                                wait,
-                                e
-                            );
-                            tokio::time::sleep(Duration::from_secs(wait)).await;
-                            continue;
-                        }
-                        return Err(AppError::network("Failed to send API request", Some(e)));
-                    }
-                };
+            })
+            .await?;
 
-                let duration = start_time.elapsed();
-
-                // ステータスコードチェック
-                let status = response.status();
-                if !status.is_success() {
-                    self.record_api_call(duration, false).await;
-
-                    match status {
-                        StatusCode::UNAUTHORIZED => {
-                            if let (false, Some(provider)) = (auth_refreshed, &self.token_provider)
-                            {
-                                auth_refreshed = true;
-                                provider.refresh_after_unauthorized(&token).await?;
-                                log::warn!("API returned 401; token refreshed, retrying");
-                                continue;
-                            }
-                            return Err(AppError::authentication(
-                                "Unauthorized API access",
-                                None::<std::io::Error>,
-                            ));
-                        }
-                        StatusCode::TOO_MANY_REQUESTS => {
-                            self.record_rate_limit_error().await;
-                            let retry_after_secs = response
-                                .headers()
-                                .get(reqwest::header::RETRY_AFTER)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.parse::<u64>().ok())
-                                .unwrap_or(10);
-                            if attempt < max_retries {
-                                log::warn!(
-                                    "Rate limited 429 (attempt {}/{}), retrying in {}s",
-                                    attempt + 1,
-                                    max_retries + 1,
-                                    retry_after_secs
-                                );
-                                tokio::time::sleep(Duration::from_secs(retry_after_secs)).await;
-                                continue;
-                            }
-                            return Err(AppError::rate_limit_with_retry(
-                                "API rate limit exceeded",
-                                Some(retry_after_secs),
-                            ));
-                        }
-                        StatusCode::NOT_FOUND => {
-                            return Err(AppError::not_found("User or resource not found"));
-                        }
-                        _ if status.as_u16() >= 500 && attempt < max_retries => {
-                            let wait = 10 * 2u64.pow(attempt);
-                            log::warn!(
-                                "Server error {} (attempt {}/{}), retrying in {}s",
-                                status,
-                                attempt + 1,
-                                max_retries + 1,
-                                wait
-                            );
-                            last_error =
-                                Some(AppError::external_service(format!("API error: {}", status)));
-                            tokio::time::sleep(Duration::from_secs(wait)).await;
-                            continue;
-                        }
-                        _ => {
-                            let error_body = response.text().await.unwrap_or_default();
-                            return Err(AppError::external_service(format!(
-                                "API error: {} - {}",
-                                status, error_body
-                            )));
-                        }
-                    }
-                }
-
-                self.record_api_call(duration, true).await;
-
-                // 成功: レスポンスボディ読み取り
-                let text = response
-                    .text()
-                    .await
-                    .map_err(|e| AppError::network("Failed to read API response body", Some(e)))?;
-                break 'retry text;
+        let status = response.status();
+        match status {
+            _ if status.is_success() => {}
+            StatusCode::UNAUTHORIZED => {
+                return Err(AppError::authentication(
+                    "Unauthorized API access",
+                    None::<std::io::Error>,
+                ));
             }
+            StatusCode::NOT_FOUND => {
+                return Err(AppError::not_found("User or resource not found"));
+            }
+            _ => {
+                let error_body = response.text().await.unwrap_or_default();
+                return Err(AppError::api(
+                    status.as_u16(),
+                    format!("API error: {} - {}", status, error_body),
+                    None::<std::io::Error>,
+                ));
+            }
+        }
 
-            // すべてのリトライが失敗した場合
-            return Err(last_error.unwrap_or_else(|| {
-                AppError::external_service("API request failed after all retries")
-            }));
-        };
+        // 成功: レスポンスボディ読み取り
+        let response_text = response
+            .text()
+            .await
+            .map_err(|e| AppError::network("Failed to read API response body", Some(e)))?;
 
         // レスポンス解析（raw JSONをログ出力してからパース）
 
@@ -716,16 +783,12 @@ impl ApiComponent {
     /// - 認証トークンが設定されている
     ///
     /// # 事後条件
-    /// - 成功時: MeetingSummaryResponse が返される
-    /// - API非対応(403/404)の場合: Ok(None) を返す（静かにスキップ）
+    /// - 成功時: Available(要約) を返す
+    /// - 404: NotAvailable（この会議には要約がない）
+    /// - 403: Forbidden（権限不足。呼び出し側で利用者に通知する）
+    /// - ネットワークエラー・429・5xx は search_recordings と同じ規則で再試行し、使い切ったら Err
     /// - その他のエラー: Err を返す
-    pub async fn get_meeting_summary(
-        &self,
-        meeting_uuid: &str,
-    ) -> AppResult<Option<MeetingSummaryResponse>> {
-        self.wait_for_rate_limit().await?;
-
-        let mut token = self.get_valid_token().await?;
+    pub async fn get_meeting_summary(&self, meeting_uuid: &str) -> AppResult<MeetingSummaryLookup> {
         // UUIDに '/' が含まれる場合はダブルURLエンコードが必要（Zoom API仕様）
         let encoded_uuid = Self::double_encode_uuid(meeting_uuid);
         let url = format!(
@@ -735,57 +798,34 @@ impl ApiComponent {
 
         log::info!("Fetching meeting summary for meeting_uuid={}", meeting_uuid);
 
-        let mut auth_refreshed = false;
-        let (response, duration) = loop {
-            let start_time = Instant::now();
-            let response = self
-                .http_client
-                .get(&url)
-                .bearer_auth(&token)
-                .send()
-                .await
-                .map_err(|e| AppError::network("Failed to fetch meeting summary", Some(e)))?;
-            let duration = start_time.elapsed();
-            if response.status() == StatusCode::UNAUTHORIZED && !auth_refreshed {
-                if let Some(provider) = &self.token_provider {
-                    auth_refreshed = true;
-                    token = provider.refresh_after_unauthorized(&token).await?;
-                    log::warn!("Meeting summary API returned 401; token refreshed, retrying");
-                    continue;
-                }
-            }
-            break (response, duration);
-        };
+        let response = self
+            .send_with_retry("Meeting summary API", |token| {
+                self.http_client.get(&url).bearer_auth(token)
+            })
+            .await?;
 
         let status = response.status();
 
-        // 403/404 は「この会議にはサマリーがない」として静かにNone返却
-        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
-            self.record_api_call(duration, true).await;
+        if status == StatusCode::NOT_FOUND {
             log::info!(
                 "Meeting summary not available for meeting_uuid={} (status={})",
                 meeting_uuid,
                 status
             );
-            return Ok(None);
+            return Ok(MeetingSummaryLookup::NotAvailable);
         }
 
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            self.record_api_call(duration, false).await;
-            self.record_rate_limit_error().await;
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok());
-            return Err(AppError::rate_limit_with_retry(
-                "Meeting summary API rate limit exceeded",
-                retry_after,
-            ));
+        if status == StatusCode::FORBIDDEN {
+            let error_body = response.text().await.unwrap_or_default();
+            log::warn!(
+                "Meeting summary API forbidden for meeting_uuid={}: {}",
+                meeting_uuid,
+                crate::truncate_at_char_boundary(&error_body, 200)
+            );
+            return Ok(MeetingSummaryLookup::Forbidden);
         }
 
         if !status.is_success() {
-            self.record_api_call(duration, false).await;
             let error_body = response.text().await.unwrap_or_default();
             log::warn!(
                 "Meeting summary API error for meeting_uuid={}: {} - {}",
@@ -793,10 +833,11 @@ impl ApiComponent {
                 status,
                 error_body
             );
-            return Err(AppError::external_service(format!(
-                "Meeting summary API error: {} - {}",
-                status, error_body
-            )));
+            return Err(AppError::api(
+                status.as_u16(),
+                format!("Meeting summary API error: {} - {}", status, error_body),
+                None::<std::io::Error>,
+            ));
         }
 
         let response_text = response
@@ -815,8 +856,7 @@ impl ApiComponent {
                 AppError::data_format("Failed to parse meeting summary response", Some(e))
             })?;
 
-        self.record_api_call(duration, true).await;
-        Ok(Some(summary))
+        Ok(MeetingSummaryLookup::Available(Box::new(summary)))
     }
 
     /// Zoom API用にUUIDをダブルURLエンコードする
@@ -1344,5 +1384,173 @@ mod tests {
         assert!(response.meetings.is_empty());
         assert_eq!(provider.refreshes.load(Ordering::SeqCst), 1);
         server.verify().await;
+    }
+
+    mod summary_http {
+        use super::*;
+        use crate::components::auth::StaticTokenProvider;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const SUMMARY_PATH: &str = "/meetings/abc/meeting_summary";
+
+        /// 再試行待機を短縮したAPIコンポーネント
+        fn api_for(server: &MockServer) -> ApiComponent {
+            ApiComponent::new(ApiConfig {
+                base_url: server.uri(),
+                ..ApiConfig::default()
+            })
+            .with_token_provider(Arc::new(StaticTokenProvider::new("tok")))
+            .with_retry_base_delay(Duration::from_millis(10))
+        }
+
+        fn summary_body() -> serde_json::Value {
+            serde_json::json!({
+                "meeting_uuid": "abc",
+                "summary_title": "t",
+                "summary_overview": "o"
+            })
+        }
+
+        /// 429（Retry-After あり）は待機して再試行し、成功すれば要約を返す
+        #[tokio::test]
+        async fn test_summary_retries_on_429_honouring_retry_after() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(SUMMARY_PATH))
+                .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(SUMMARY_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_json(summary_body()))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let result = api_for(&server).get_meeting_summary("abc").await.unwrap();
+            assert!(
+                matches!(result, MeetingSummaryLookup::Available(_)),
+                "{:?}",
+                result
+            );
+            server.verify().await;
+        }
+
+        /// 5xx は再試行し、成功すれば要約を返す
+        #[tokio::test]
+        async fn test_summary_retries_on_5xx() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(SUMMARY_PATH))
+                .respond_with(ResponseTemplate::new(502))
+                .up_to_n_times(2)
+                .expect(2)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(SUMMARY_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_json(summary_body()))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let result = api_for(&server).get_meeting_summary("abc").await.unwrap();
+            assert!(matches!(result, MeetingSummaryLookup::Available(_)));
+            server.verify().await;
+        }
+
+        /// 5xx が続く場合は max_retries 回まで再試行してエラーを返す
+        #[tokio::test]
+        async fn test_summary_gives_up_after_max_retries() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(SUMMARY_PATH))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1 + ApiConfig::default().max_retries as u64)
+                .mount(&server)
+                .await;
+
+            let err = api_for(&server)
+                .get_meeting_summary("abc")
+                .await
+                .expect_err("persistent 5xx must fail");
+            assert!(matches!(err, AppError::Api { code: 503, .. }), "{:?}", err);
+            server.verify().await;
+        }
+
+        /// 404 は「要約なし」、403 は「権限不足」として区別し、どちらも再試行しない
+        #[tokio::test]
+        async fn test_summary_distinguishes_404_from_403() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/meetings/none/meeting_summary"))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/meetings/denied/meeting_summary"))
+                .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                    "code": 4711,
+                    "message": "Invalid access token, does not contain scopes"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = api_for(&server);
+
+            assert!(matches!(
+                api.get_meeting_summary("none").await.unwrap(),
+                MeetingSummaryLookup::NotAvailable
+            ));
+            assert!(matches!(
+                api.get_meeting_summary("denied").await.unwrap(),
+                MeetingSummaryLookup::Forbidden
+            ));
+            server.verify().await;
+        }
+
+        /// 録画検索も同じ再試行ロジック（429 → 成功）を使う
+        #[tokio::test]
+        async fn test_search_recordings_retries_on_429() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/users/me/recordings"))
+                .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/users/me/recordings"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "from": "2025-01-01",
+                    "to": "2025-01-31",
+                    "page_count": 1,
+                    "page_size": 300,
+                    "total_records": 0,
+                    "next_page_token": "",
+                    "meetings": []
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let response = api_for(&server)
+                .search_recordings(RecordingSearchRequest {
+                    user_id: None,
+                    from: chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                    to: chrono::NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+                    page_size: None,
+                    next_page_token: None,
+                })
+                .await
+                .unwrap();
+            assert!(response.meetings.is_empty());
+            server.verify().await;
+        }
     }
 }

@@ -5,9 +5,10 @@
 
 use crate::components::api::RecordingSearchResponse;
 use crate::components::auth::TokenProvider;
-use crate::gui::AppMessage;
+use crate::components::download::DownloadControl;
+use crate::gui::UiSender;
 use crate::Config;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
 #[cfg(feature = "test-support")]
 use mockall::automock;
@@ -66,7 +67,7 @@ pub trait RecordingService: Send + Sync + 'static {
         user_id: &str,
         from_date: &str,
         to_date: &str,
-        progress_sender: mpsc::Sender<AppMessage>,
+        progress_sender: UiSender,
     ) -> Result<RecordingSearchResponse, Box<dyn std::error::Error + Send + Sync>>;
 }
 
@@ -76,15 +77,31 @@ pub trait BrowserLauncher: Send + Sync {
     fn open_url(&self, url: &str) -> Result<(), Box<dyn std::error::Error>>;
 }
 
+/// ダウンロードバッチの終わり方
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    /// 最後まで処理した（保存したファイルのパス。個別の失敗は進捗イベントで通知済み）
+    Completed(Vec<String>),
+    /// キャンセルで終了した（キャンセル前に保存したファイルのパス）
+    Cancelled(Vec<String>),
+}
+
 /// ファイルダウンロードを担当するサービス
 #[cfg_attr(feature = "test-support", automock)]
 pub trait DownloadService: Send + Sync + 'static {
+    /// 選択された録画をダウンロードする（呼び出し元スレッドをブロックする）
+    ///
+    /// # 事後条件
+    /// - 進捗は sender に `AppMessage::DownloadProgress` として送られる
+    /// - control.pause()/resume()/cancel() に従う。キャンセル時は Ok(Cancelled) を返す
+    /// - バッチ終了メッセージ（DownloadComplete 等）は送らない（呼び出し側が戻り値から送る）
     fn download_files(
         &self,
         token_provider: Arc<dyn TokenProvider>,
         recordings: &RecordingSearchResponse,
         selected_recordings: &[String],
         output_dir: &str,
-        sender: mpsc::Sender<AppMessage>,
-    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>>;
+        sender: UiSender,
+        control: DownloadControl,
+    ) -> Result<DownloadOutcome, Box<dyn std::error::Error + Send + Sync>>;
 }

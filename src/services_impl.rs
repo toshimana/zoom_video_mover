@@ -4,25 +4,27 @@
 //! 既存のgui.rsにハードコードされていた外部呼び出しをラップする。
 
 use crate::components::api::{
-    ApiComponent, ApiConfig, MeetingRecording, RecordingFile, RecordingFileType,
-    RecordingSearchRequest, RecordingSearchResponse,
+    ApiComponent, ApiConfig, MeetingRecording, MeetingSummaryLookup, RecordingFile,
+    RecordingFileType, RecordingSearchRequest, RecordingSearchResponse,
 };
 use crate::components::auth::{
     delete_persisted_token, parse_auth_callback_input, AuthComponent, AuthSession, TokenProvider,
 };
 use crate::components::config::OAuthConfig;
-use crate::components::download::{DownloadComponent, DownloadConfig, DownloadEvent};
+use crate::components::download::{
+    DownloadComponent, DownloadConfig, DownloadControl, DownloadEvent,
+};
 use crate::components::{ComponentLifecycle, Configurable};
-use crate::gui::AppMessage;
+use crate::gui::{AppMessage, DownloadProgressEvent, OverallProgressSnapshot, UiSender};
 use crate::services::{
-    AuthService, BrowserLauncher, ConfigService, DownloadService, RecordingService,
+    AuthService, BrowserLauncher, ConfigService, DownloadOutcome, DownloadService, RecordingService,
 };
 use crate::Config;
 use chrono::{Datelike, NaiveDate};
 use log;
-use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 /// サービス層のエラー型
@@ -260,7 +262,7 @@ impl RecordingService for RealRecordingService {
         user_id: &str,
         from_date: &str,
         to_date: &str,
-        progress_sender: mpsc::Sender<AppMessage>,
+        progress_sender: UiSender,
     ) -> Result<RecordingSearchResponse, Box<dyn std::error::Error + Send + Sync>> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
@@ -370,10 +372,11 @@ impl RecordingService for RealRecordingService {
                 }
             }
 
+            let mut summary_forbidden_count = 0usize;
             for (meeting_idx, handle) in summary_handles {
                 let meeting = &mut recordings.meetings[meeting_idx];
                 match handle.await {
-                    Ok(Ok(Some(_))) => {
+                    Ok(Ok(MeetingSummaryLookup::Available(_))) => {
                         log::info!("[DL-DIAG] Meeting summary available via API: meeting_uuid={}", meeting.uuid);
                         meeting.recording_files.push(RecordingFile {
                             id: String::new(),
@@ -389,8 +392,11 @@ impl RecordingService for RealRecordingService {
                             recording_type: String::new(),
                         });
                     }
-                    Ok(Ok(None)) => {
+                    Ok(Ok(MeetingSummaryLookup::NotAvailable)) => {
                         log::info!("[DL-DIAG] No meeting summary available for meeting_uuid={}", meeting.uuid);
+                    }
+                    Ok(Ok(MeetingSummaryLookup::Forbidden)) => {
+                        summary_forbidden_count += 1;
                     }
                     Ok(Err(e)) => {
                         log::warn!("[DL-DIAG] Failed to check meeting summary for meeting_uuid={}: {}", meeting.uuid, e);
@@ -401,9 +407,27 @@ impl RecordingService for RealRecordingService {
                 }
             }
 
+            // 権限不足（403）は会議ごとではなく検索ごとに1回だけ通知する（検索自体は失敗させない）
+            if summary_forbidden_count > 0 {
+                let _ = progress_sender.send(AppMessage::SearchWarning(
+                    summary_forbidden_warning(summary_forbidden_count),
+                ));
+            }
+
             Ok(recordings)
         })
     }
+}
+
+/// AI要約APIが403を返した場合の警告文
+///
+/// # 不変条件
+/// - 純粋関数
+fn summary_forbidden_warning(meeting_count: usize) -> String {
+    format!(
+        "AI要約を取得する権限がありません（HTTP 403、{}件の会議）。Zoomアプリに meeting:read スコープが付与されているか確認してください。AI要約以外の録画は表示されています。",
+        meeting_count
+    )
 }
 
 /// 本番用ブラウザ起動サービス
@@ -487,6 +511,133 @@ impl RealDownloadService {
     }
 }
 
+/// ダウンロードバッチ内の1ファイルの集計状態
+struct TrackedFile {
+    file_name: String,
+    expected_bytes: Option<u64>,
+    received_bytes: u64,
+    finished: bool,
+}
+
+/// ダウンロードバッチの進捗集計（全体進捗スナップショットの元）
+///
+/// # 不変条件
+/// - completed + skipped + failed + cancelled <= total_files
+struct BatchTracker {
+    files: HashMap<String, TrackedFile>,
+    total_files: usize,
+    completed: usize,
+    skipped: usize,
+    failed: usize,
+    cancelled: usize,
+    /// 全ファイルのサイズが既知か
+    sizes_known: bool,
+}
+
+impl BatchTracker {
+    fn new() -> Self {
+        Self {
+            files: HashMap::new(),
+            total_files: 0,
+            completed: 0,
+            skipped: 0,
+            failed: 0,
+            cancelled: 0,
+            sizes_known: true,
+        }
+    }
+
+    /// 集計対象のファイルを追加する
+    fn add(&mut self, key: &str, file_name: &str, expected_bytes: Option<u64>) {
+        self.total_files += 1;
+        if expected_bytes.is_none() {
+            self.sizes_known = false;
+        }
+        self.files.insert(
+            key.to_string(),
+            TrackedFile {
+                file_name: file_name.to_string(),
+                expected_bytes,
+                received_bytes: 0,
+                finished: false,
+            },
+        );
+    }
+
+    fn file_name(&self, key: &str) -> String {
+        self.files
+            .get(key)
+            .map(|f| f.file_name.clone())
+            .unwrap_or_else(|| key.to_string())
+    }
+
+    fn expected_bytes(&self, key: &str) -> Option<u64> {
+        self.files.get(key).and_then(|f| f.expected_bytes)
+    }
+
+    fn is_active(&self, key: &str) -> bool {
+        self.files.get(key).is_some_and(|f| !f.finished)
+    }
+
+    fn set_received(&mut self, key: &str, bytes: u64) {
+        if let Some(f) = self.files.get_mut(key) {
+            if !f.finished {
+                f.received_bytes = bytes;
+            }
+        }
+    }
+
+    /// ファイルを終了状態にする（進捗率の計算上は処理済みバイトとして扱う）
+    fn finish(&mut self, key: &str) {
+        if let Some(f) = self.files.get_mut(key) {
+            if !f.finished {
+                f.finished = true;
+                f.received_bytes = f.expected_bytes.unwrap_or(f.received_bytes);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> OverallProgressSnapshot {
+        let total_bytes = if self.sizes_known {
+            Some(self.files.values().filter_map(|f| f.expected_bytes).sum())
+        } else {
+            None
+        };
+        OverallProgressSnapshot {
+            total_files: self.total_files,
+            completed_files: self.completed,
+            skipped_files: self.skipped,
+            failed_files: self.failed,
+            bytes_received: self.files.values().map(|f| f.received_bytes).sum(),
+            total_bytes,
+        }
+    }
+}
+
+/// 一時ファイル(.part)に書き込んでから最終名へリネームする
+///
+/// # 副作用
+/// - `<path>.part` の作成・削除、path の作成（既存なら置き換え）
+///
+/// # 事後条件
+/// - Ok: path に bytes 全体が書かれている
+/// - Err: path は変更されず、.part は残らない
+async fn write_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let part_path = DownloadComponent::part_path(path);
+    let result = async {
+        tokio::fs::write(&part_path, bytes).await?;
+        tokio::fs::rename(&part_path, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+    result
+}
+
 impl DownloadService for RealDownloadService {
     fn download_files(
         &self,
@@ -494,54 +645,53 @@ impl DownloadService for RealDownloadService {
         recordings: &RecordingSearchResponse,
         selected_recordings: &[String],
         output_dir: &str,
-        sender: mpsc::Sender<AppMessage>,
-    ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-        let _ = sender.send(AppMessage::DownloadProgress(
-            "Resolving selected files...".to_string(),
-        ));
+        sender: UiSender,
+        control: DownloadControl,
+    ) -> Result<DownloadOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let notify = |event: DownloadProgressEvent| {
+            let _ = sender.send(AppMessage::DownloadProgress(event));
+        };
 
         // 選択されたファイルを解決
         let files_to_download = Self::resolve_selected_files(recordings, selected_recordings);
 
         if files_to_download.is_empty() {
-            let _ = sender.send(AppMessage::DownloadComplete(vec![]));
-            return Ok(vec![]);
+            return Ok(DownloadOutcome::Completed(vec![]));
         }
-
-        let total_files = files_to_download.len();
-        let _ = sender.send(AppMessage::DownloadProgress(format!(
-            "Preparing to download {} files...",
-            total_files
-        )));
 
         // DownloadComponent用のタスク情報を事前に収集
         let output_dir = output_dir.to_string();
         let mut tasks: Vec<(String, String, String, Option<u64>)> = Vec::new();
-        let mut skipped_files: Vec<String> = Vec::new();
         let mut summary_fallback_targets: Vec<(MeetingRecording, String)> = Vec::new();
+        let mut tracker = BatchTracker::new();
+        let mut skipped_no_url: Vec<String> = Vec::new();
 
         // バッチ内の全ファイル（SUMMARYフォールバック含む）で保存パスが衝突しないよう一括生成
         let file_paths = crate::generate_unique_file_paths(&files_to_download);
 
         for ((meeting, file), file_name) in files_to_download.iter().zip(file_paths) {
+            let task_id = format!("{}-{}", meeting.uuid, file.stable_id());
             if file.download_url.is_empty() {
                 if file.file_type == RecordingFileType::Summary {
-                    // SUMMARYファイルはMeeting Summary APIでフォールバック取得
+                    // SUMMARYファイルはMeeting Summary APIでフォールバック取得（サイズ不明）
                     log::info!("[DL-DIAG] SUMMARY file has empty download_url, will use Meeting Summary API: meeting_id={}", meeting.id);
-                    summary_fallback_targets.push(((*meeting).clone(), file_name));
+                    tracker.add(&task_id, &file_name, None);
+                    summary_fallback_targets.push(((*meeting).clone(), task_id));
                 } else {
-                    let msg = format!(
-                        "{}: meeting='{}' ({})",
-                        file.file_type, meeting.topic, meeting.start_time
+                    log::warn!(
+                        "[DL-DIAG] Skipping file with empty download_url: {}: meeting='{}' ({})",
+                        file.file_type,
+                        meeting.topic,
+                        meeting.start_time
                     );
-                    log::warn!("[DL-DIAG] Skipping file with empty download_url: {}", msg);
-                    skipped_files.push(msg);
+                    tracker.add(&task_id, &file_name, Some(0));
+                    tracker.finish(&task_id);
+                    tracker.skipped += 1;
+                    skipped_no_url.push(file_name);
                 }
                 continue;
             }
-            let task_id = format!("{}-{}", meeting.uuid, file.stable_id());
             // トークンはURLに付けず、各ファイルのダウンロード開始時に Authorization ヘッダーで送る
-            let download_url = file.download_url.clone();
             let file_size = if file.file_size > 0 {
                 Some(file.file_size)
             } else {
@@ -553,150 +703,165 @@ impl DownloadService for RealDownloadService {
                 file.file_type,
                 file.download_url.len()
             );
-            tasks.push((task_id, download_url, file_name, file_size));
+            tracker.add(&task_id, &file_name, file_size);
+            tasks.push((task_id, file.download_url.clone(), file_name, file_size));
         }
 
-        // GUIにスキップ通知
-        if !skipped_files.is_empty() {
-            let _ = sender.send(AppMessage::DownloadProgress(format!(
-                "Warning: {} file(s) skipped (no download URL)",
-                skipped_files.len()
-            )));
-            for msg in &skipped_files {
-                let _ = sender.send(AppMessage::DownloadProgress(format!("  Skipped: {}", msg)));
-            }
+        for file_name in &skipped_no_url {
+            notify(DownloadProgressEvent::FileSkipped {
+                file_name: file_name.clone(),
+                reason: "no download URL".to_string(),
+            });
         }
-
-        let sender_clone = sender.clone();
+        notify(DownloadProgressEvent::Overall(tracker.snapshot()));
 
         // tokio runtimeで非同期ダウンロードを実行
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
 
-        let downloaded_files = rt.block_on(async move {
-            // DownloadComponent を設定
-            let config = DownloadConfig {
-                output_directory: PathBuf::from(&output_dir),
-                ..DownloadConfig::default()
-            };
-            let mut component = DownloadComponent::new(config);
-            component.set_token_provider(Arc::clone(&token_provider));
-
-            // イベントリスナーを設定
-            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadEvent>();
-            component.set_event_listener(event_tx);
+        rt.block_on(async move {
+            let mut completed_files: Vec<String> = Vec::new();
 
             // 出力ディレクトリを作成
             tokio::fs::create_dir_all(&output_dir).await.map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        format!("Failed to create output directory: {}", e),
-                    ))
-                },
+                |e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) },
             )?;
 
-            // タスクを追加
-            for (task_id, download_url, file_name, file_size) in &tasks {
-                component
-                    .add_download_task(
-                        task_id.clone(),
-                        download_url.clone(),
-                        file_name.clone(),
-                        *file_size,
-                    )
-                    .await
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            format!("Failed to add task: {}", e),
-                        ))
-                    })?;
-            }
+            if !tasks.is_empty() {
+                // DownloadComponent を設定
+                let config = DownloadConfig {
+                    output_directory: PathBuf::from(&output_dir),
+                    ..DownloadConfig::default()
+                };
+                let mut component = DownloadComponent::new(config);
+                component.set_token_provider(Arc::clone(&token_provider));
+                component.set_control(control.clone());
 
-            // ダウンロード開始
-            component.start_downloads().await.map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        format!("Failed to start downloads: {}", e),
-                    ))
-                },
-            )?;
+                // イベントリスナーを設定（ワーカー側で進捗を100ms間隔に間引き、ここで受信済み分をまとめて処理する）
+                let (event_tx, mut event_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<DownloadEvent>();
+                component.set_event_listener(event_tx);
 
-            // イベントを受信して進捗を通知
-            let mut completed_files: Vec<String> = Vec::new();
-            let mut completed_count = 0u32;
-            let mut failed_count = 0u32;
-            let download_task_count = tasks.len() as u32;
-
-            while download_task_count > 0 && completed_count + failed_count < download_task_count {
-                match event_rx.recv().await {
-                    Some(event) => match event {
-                        DownloadEvent::TaskStarted { task_id } => {
-                            // task_idからファイル名を取得
-                            let file_name = tasks
-                                .iter()
-                                .find(|(id, _, _, _)| *id == task_id)
-                                .map(|(_, _, name, _)| name.as_str())
-                                .unwrap_or("unknown");
-                            let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
-                                "Downloading: {}",
-                                file_name
-                            )));
-                        }
-                        DownloadEvent::ProgressUpdate { task_id, progress } => {
-                            let file_name = tasks
-                                .iter()
-                                .find(|(id, _, _, _)| *id == task_id)
-                                .map(|(_, _, name, _)| name.as_str())
-                                .unwrap_or("unknown");
-                            let speed_mbps = progress.current_speed / 1024.0 / 1024.0;
-                            let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
-                                "{}: {:.1}% ({:.1} MB/s)",
-                                file_name,
-                                progress.percentage * 100.0,
-                                speed_mbps
-                            )));
-                        }
-                        DownloadEvent::TaskCompleted { output_path, .. } => {
-                            completed_count += 1;
-                            let path_str = output_path.to_string_lossy().to_string();
-                            completed_files.push(path_str.clone());
-                            let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
-                                "Completed ({}/{}): {}",
-                                completed_count, download_task_count, path_str
-                            )));
-                        }
-                        DownloadEvent::TaskFailed { task_id, error } => {
-                            failed_count += 1;
-                            let file_name = tasks
-                                .iter()
-                                .find(|(id, _, _, _)| *id == task_id)
-                                .map(|(_, _, name, _)| name.as_str())
-                                .unwrap_or("unknown");
-                            let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
-                                "Failed: {} - {}",
-                                file_name, error
-                            )));
-                        }
-                        DownloadEvent::OverallProgressUpdate(_) => {
-                            // 全体進捗更新（現時点では未実装部分のためスキップ）
-                        }
-                    },
-                    None => {
-                        // チャネルが閉じた
-                        break;
-                    }
+                for (task_id, download_url, file_name, file_size) in &tasks {
+                    component
+                        .add_download_task(
+                            task_id.clone(),
+                            download_url.clone(),
+                            file_name.clone(),
+                            *file_size,
+                        )
+                        .await
+                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
                 }
+
+                component
+                    .start_downloads()
+                    .await
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+
+                // 各タスクは終端イベントをちょうど1回送る（キャンセル時の未開始タスクも含む）
+                let mut finished_tasks = 0usize;
+                while finished_tasks < tasks.len() {
+                    let Some(first) = event_rx.recv().await else {
+                        break;
+                    };
+                    let mut events = vec![first];
+                    while let Ok(event) = event_rx.try_recv() {
+                        events.push(event);
+                    }
+
+                    // 進捗更新はタスクごとに最新の1件へまとめる
+                    let mut progressed: Vec<String> = Vec::new();
+                    for event in events {
+                        match event {
+                            DownloadEvent::TaskStarted { task_id } => {
+                                notify(DownloadProgressEvent::FileStarted {
+                                    file_name: tracker.file_name(&task_id),
+                                    total_bytes: tracker.expected_bytes(&task_id),
+                                });
+                            }
+                            DownloadEvent::ProgressUpdate { task_id, progress } => {
+                                tracker.set_received(&task_id, progress.downloaded_bytes);
+                                if !progressed.contains(&task_id) {
+                                    progressed.push(task_id);
+                                }
+                            }
+                            DownloadEvent::TaskRetrying {
+                                task_id,
+                                attempt,
+                                delay,
+                                error,
+                            } => {
+                                tracker.set_received(&task_id, 0);
+                                notify(DownloadProgressEvent::FileRetrying {
+                                    file_name: tracker.file_name(&task_id),
+                                    attempt,
+                                    delay,
+                                    error,
+                                });
+                            }
+                            DownloadEvent::TaskCompleted {
+                                task_id,
+                                output_path,
+                            } => {
+                                finished_tasks += 1;
+                                tracker.finish(&task_id);
+                                tracker.completed += 1;
+                                let path = output_path.to_string_lossy().to_string();
+                                completed_files.push(path.clone());
+                                notify(DownloadProgressEvent::FileCompleted {
+                                    file_name: tracker.file_name(&task_id),
+                                    path,
+                                });
+                            }
+                            DownloadEvent::TaskSkipped {
+                                task_id,
+                                output_path,
+                            } => {
+                                finished_tasks += 1;
+                                tracker.finish(&task_id);
+                                tracker.skipped += 1;
+                                completed_files.push(output_path.to_string_lossy().to_string());
+                                notify(DownloadProgressEvent::FileSkipped {
+                                    file_name: tracker.file_name(&task_id),
+                                    reason: "already downloaded".to_string(),
+                                });
+                            }
+                            DownloadEvent::TaskFailed { task_id, error } => {
+                                finished_tasks += 1;
+                                tracker.finish(&task_id);
+                                tracker.failed += 1;
+                                notify(DownloadProgressEvent::FileFailed {
+                                    file_name: tracker.file_name(&task_id),
+                                    error,
+                                });
+                            }
+                            DownloadEvent::TaskCancelled { task_id } => {
+                                finished_tasks += 1;
+                                tracker.finish(&task_id);
+                                tracker.cancelled += 1;
+                            }
+                        }
+                    }
+                    for task_id in progressed {
+                        if let Some(file) = tracker.files.get(&task_id).filter(|f| !f.finished) {
+                            notify(DownloadProgressEvent::FileProgress {
+                                file_name: file.file_name.clone(),
+                                bytes_received: file.received_bytes,
+                                total_bytes: file.expected_bytes,
+                            });
+                        }
+                    }
+                    notify(DownloadProgressEvent::Overall(tracker.snapshot()));
+                }
+
+                // シャットダウン
+                let _ = component.stop_downloads().await;
             }
 
-            // シャットダウン
-            let _ = component.stop_downloads().await;
-
-            // Meeting Summary APIフォールバック処理
-            if !summary_fallback_targets.is_empty() {
-                let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
+            // Meeting Summary APIフォールバック処理（一時停止・キャンセルに従う）
+            if !summary_fallback_targets.is_empty() && !control.is_cancelled() {
+                notify(DownloadProgressEvent::Notice(format!(
                     "Fetching {} AI summary(ies) via Meeting Summary API...",
                     summary_fallback_targets.len()
                 )));
@@ -704,79 +869,84 @@ impl DownloadService for RealDownloadService {
                 let api = ApiComponent::new(ApiConfig::default())
                     .with_token_provider(Arc::clone(&token_provider));
 
-                for (meeting, file_name) in &summary_fallback_targets {
-                    let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
-                        "Fetching AI summary: {}",
-                        meeting.topic
-                    )));
+                for (meeting, key) in &summary_fallback_targets {
+                    if control.wait_while_paused().await.is_err() {
+                        break;
+                    }
+                    let file_name = tracker.file_name(key);
+                    notify(DownloadProgressEvent::FileStarted {
+                        file_name: file_name.clone(),
+                        total_bytes: None,
+                    });
 
-                    match api.get_meeting_summary(&meeting.uuid).await {
-                        Ok(Some(summary)) => {
-                            let output_path = PathBuf::from(&output_dir).join(file_name);
-
-                            if let Some(parent) = output_path.parent() {
-                                let _ = tokio::fs::create_dir_all(parent).await;
-                            }
-
+                    let lookup = tokio::select! {
+                        biased;
+                        _ = control.cancelled() => break,
+                        lookup = api.get_meeting_summary(&meeting.uuid) => lookup,
+                    };
+                    let output_path = PathBuf::from(&output_dir).join(&file_name);
+                    let result: Result<String, String> = match lookup {
+                        Ok(MeetingSummaryLookup::Available(summary)) => {
                             match serde_json::to_string_pretty(&summary) {
-                                Ok(json_str) => {
-                                    match tokio::fs::write(&output_path, json_str.as_bytes()).await
-                                    {
-                                        Ok(_) => {
-                                            let path_str =
-                                                output_path.to_string_lossy().to_string();
-                                            completed_files.push(path_str.clone());
-                                            let _ =
-                                                sender_clone.send(AppMessage::DownloadProgress(
-                                                    format!("AI summary saved: {}", path_str),
-                                                ));
-                                        }
-                                        Err(e) => {
-                                            log::error!("Failed to write summary file: {}", e);
-                                            let _ =
-                                                sender_clone.send(AppMessage::DownloadProgress(
-                                                    format!("Failed to save AI summary: {}", e),
-                                                ));
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to serialize summary: {}", e);
-                                }
+                                Ok(json) => write_file_atomically(&output_path, json.as_bytes())
+                                    .await
+                                    .map(|_| output_path.to_string_lossy().to_string())
+                                    .map_err(|e| format!("Failed to save AI summary: {}", e)),
+                                Err(e) => Err(format!("Failed to serialize AI summary: {}", e)),
                             }
                         }
-                        Ok(None) => {
+                        Ok(MeetingSummaryLookup::NotAvailable) => {
                             log::info!("No AI summary available for meeting_id={}", meeting.id);
-                            let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
-                                "AI summary not available: {}",
-                                meeting.topic
-                            )));
+                            tracker.finish(key);
+                            tracker.skipped += 1;
+                            notify(DownloadProgressEvent::FileSkipped {
+                                file_name,
+                                reason: "AI summary not available".to_string(),
+                            });
+                            notify(DownloadProgressEvent::Overall(tracker.snapshot()));
+                            continue;
                         }
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to fetch AI summary for meeting_id={}: {}",
-                                meeting.id,
-                                e
-                            );
-                            let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
-                                "AI summary fetch failed: {} - {}",
-                                meeting.topic, e
-                            )));
+                        Ok(MeetingSummaryLookup::Forbidden) => Err(
+                            "AI summary access forbidden (HTTP 403). Check that the Zoom app has the meeting:read scope."
+                                .to_string(),
+                        ),
+                        Err(e) => Err(format!("AI summary fetch failed: {}", e)),
+                    };
+                    tracker.finish(key);
+                    match result {
+                        Ok(path) => {
+                            tracker.completed += 1;
+                            completed_files.push(path.clone());
+                            notify(DownloadProgressEvent::FileCompleted { file_name, path });
+                        }
+                        Err(error) => {
+                            log::warn!("AI summary for meeting_id={} failed: {}", meeting.id, error);
+                            tracker.failed += 1;
+                            notify(DownloadProgressEvent::FileFailed { file_name, error });
                         }
                     }
+                    notify(DownloadProgressEvent::Overall(tracker.snapshot()));
                 }
             }
 
-            let _ = sender_clone.send(AppMessage::DownloadComplete(completed_files.clone()));
+            // キャンセルで処理されなかったAI要約も「キャンセル」として数える
+            for (_, key) in &summary_fallback_targets {
+                if tracker.is_active(key) {
+                    tracker.finish(key);
+                    tracker.cancelled += 1;
+                }
+            }
 
-            Ok::<Vec<String>, Box<dyn std::error::Error + Send + Sync>>(completed_files)
-        })?;
-
-        Ok(downloaded_files)
+            if tracker.cancelled > 0 {
+                Ok(DownloadOutcome::Cancelled(completed_files))
+            } else {
+                Ok(DownloadOutcome::Completed(completed_files))
+            }
+        })
     }
 }
 
-/// サービスコンテナ - 全サービスをまとめて保持
+// サービスコンテナ - 全サービスをまとめて保持
 pub struct AppServices {
     pub config_service: Box<dyn ConfigService>,
     pub auth_service: Arc<dyn AuthService>,
@@ -1016,6 +1186,46 @@ mod tests {
         );
     }
 
+    /// AI要約の保存は .part 経由で行い、既存ファイルを置き換え、一時ファイルを残さない
+    #[test]
+    fn test_write_file_atomically_replaces_and_leaves_no_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("summary.json");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        rt.block_on(write_file_atomically(&path, b"{\"v\":1}"))
+            .unwrap();
+        rt.block_on(write_file_atomically(&path, b"{\"v\":2}"))
+            .unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"v\":2}");
+        assert!(!DownloadComponent::part_path(&path).exists());
+    }
+
+    /// 全体進捗はサイズが全て既知ならバイト数、未知を含むならファイル数で集計される
+    #[test]
+    fn test_batch_tracker_snapshot() {
+        let mut tracker = BatchTracker::new();
+        tracker.add("a", "a.mp4", Some(100));
+        tracker.add("b", "b.mp4", Some(300));
+        tracker.set_received("a", 40);
+        let snap = tracker.snapshot();
+        assert_eq!(snap.total_bytes, Some(400));
+        assert_eq!(snap.bytes_received, 40);
+        assert_eq!(snap.fraction(), 0.1);
+
+        tracker.finish("a");
+        tracker.completed += 1;
+        let snap = tracker.snapshot();
+        assert_eq!(snap.bytes_received, 100);
+        assert_eq!(snap.completed_files, 1);
+
+        tracker.add("s", "summary.json", None);
+        let snap = tracker.snapshot();
+        assert_eq!(snap.total_bytes, None);
+        assert!((snap.fraction() - 1.0 / 3.0).abs() < 1e-6);
+    }
+
     mod http {
         use super::*;
         use crate::components::auth::StaticTokenProvider;
@@ -1182,17 +1392,21 @@ mod tests {
                 meetings: vec![make_meeting("uuid-1", vec![file])],
             };
             let out = tempfile::tempdir().unwrap();
-            let (tx, _rx) = mpsc::channel();
+            let (tx, _rx) = std::sync::mpsc::channel();
 
-            let files = RealDownloadService
+            let outcome = RealDownloadService
                 .download_files(
                     Arc::new(StaticTokenProvider::new("secret-token")),
                     &recordings,
                     &["uuid-1".to_string()],
                     out.path().to_str().unwrap(),
-                    tx,
+                    UiSender::new(tx),
+                    DownloadControl::new(),
                 )
                 .unwrap();
+            let DownloadOutcome::Completed(files) = outcome else {
+                panic!("unexpected outcome: {:?}", outcome);
+            };
 
             assert_eq!(files.len(), 1, "{:?}", files);
             let requests = rt.block_on(server.received_requests()).unwrap();

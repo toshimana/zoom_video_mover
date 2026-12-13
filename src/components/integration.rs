@@ -6,7 +6,9 @@
 //! - イベントの仲介
 //! - エラーハンドリングの統合
 
-use crate::components::api::{ApiComponent, ApiConfig, RecordingFileType, RecordingSearchRequest};
+use crate::components::api::{
+    ApiComponent, ApiConfig, MeetingSummaryLookup, RecordingFileType, RecordingSearchRequest,
+};
 use crate::components::auth::{AuthComponent, AuthToken};
 use crate::components::config::{AppConfig, OAuthConfig};
 use crate::components::download::{DownloadComponent, DownloadConfig, DownloadEvent};
@@ -245,7 +247,7 @@ impl IntegrationComponent {
                         // SUMMARYファイルはMeeting Summary APIでフォールバック取得
                         log::info!("[DL-DIAG] SUMMARY has empty download_url, trying Meeting Summary API: meeting_uuid={}", meeting.uuid);
                         match self.api_component.get_meeting_summary(&meeting.uuid).await {
-                            Ok(Some(summary)) => {
+                            Ok(MeetingSummaryLookup::Available(summary)) => {
                                 let file_name = crate::generate_file_path(&meeting, recording_file);
                                 let output_path =
                                     self.integration_config.output_directory.join(&file_name);
@@ -260,7 +262,10 @@ impl IntegrationComponent {
                                     }
                                 }
                             }
-                            Ok(None) => {
+                            Ok(
+                                MeetingSummaryLookup::NotAvailable
+                                | MeetingSummaryLookup::Forbidden,
+                            ) => {
                                 log::info!("No AI summary available for meeting_id={}", meeting.id);
                             }
                             Err(e) => {
@@ -320,13 +325,7 @@ impl IntegrationComponent {
                         DownloadEvent::TaskFailed { task_id, error } => {
                             log::error!("Download failed: {} - {}", task_id, error);
                         }
-                        DownloadEvent::OverallProgressUpdate(overall) => {
-                            log::info!(
-                                "Overall progress: {}/{} completed",
-                                overall.completed_tasks,
-                                overall.total_tasks
-                            );
-                        }
+                        _ => {}
                     }
                 }
             });
