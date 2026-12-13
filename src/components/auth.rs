@@ -18,10 +18,19 @@ use oauth2::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use uuid::Uuid;
 
+/// Zoom OAuth 認可エンドポイント
+pub const ZOOM_AUTH_URL: &str = "https://zoom.us/oauth/authorize";
+/// Zoom OAuth トークンエンドポイント
+pub const ZOOM_TOKEN_URL: &str = "https://zoom.us/oauth/token";
+
+/// アクセストークンをこの秒数より前に期限切れとみなして更新する
+const REFRESH_MARGIN_SECONDS: i64 = 300;
+
 /// OAuth認証トークン
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthToken {
     /// アクセストークン
     pub access_token: String,
@@ -33,6 +42,22 @@ pub struct AuthToken {
     pub refresh_token: Option<String>,
     /// 許可されたスコープ
     pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for AuthToken {
+    /// トークン値をログに出さないよう伏せ字で表示する
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthToken")
+            .field("access_token", &"***REDACTED***")
+            .field("token_type", &self.token_type)
+            .field("expires_at", &self.expires_at)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "***REDACTED***"),
+            )
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 impl AuthToken {
@@ -163,10 +188,16 @@ pub struct AuthComponent {
     http_client: reqwest::Client,
     /// 暗号化コンポーネント
     crypto: CryptoComponent,
+    /// トークン・暗号化キーの保存ディレクトリ（None の場合は既定のユーザーデータディレクトリ）
+    storage_dir: Option<PathBuf>,
+    /// 認可エンドポイントURL
+    auth_endpoint: String,
+    /// トークンエンドポイントURL
+    token_endpoint: String,
 }
 
 impl AuthComponent {
-    /// 新しい認証コンポーネントを作成
+    /// 新しい認証コンポーネントを作成（保存先は既定のユーザーデータディレクトリ）
     ///
     /// # 事前条件
     /// - config は有効なOAuth設定である
@@ -182,7 +213,47 @@ impl AuthComponent {
             pending_flows: HashMap::new(),
             http_client: reqwest::Client::new(),
             crypto: CryptoComponent::new(),
+            storage_dir: None,
+            auth_endpoint: ZOOM_AUTH_URL.to_string(),
+            token_endpoint: ZOOM_TOKEN_URL.to_string(),
         }
+    }
+
+    /// 保存ディレクトリを指定して認証コンポーネントを作成
+    ///
+    /// 暗号化キー（encryption.key）と暗号化トークン（auth_token.encrypted）を
+    /// `storage_dir` 配下に保存する。テストではtempdirを渡す。
+    ///
+    /// # 事前条件
+    /// - config は有効なOAuth設定である
+    ///
+    /// # 事後条件
+    /// - 保存先が `storage_dir` に固定されたインスタンスが返される
+    pub fn with_storage_dir(config: OAuthConfig, storage_dir: impl Into<PathBuf>) -> Self {
+        let storage_dir = storage_dir.into();
+        Self {
+            crypto: CryptoComponent::with_storage_dir(storage_dir.clone()),
+            storage_dir: Some(storage_dir),
+            ..Self::new(config)
+        }
+    }
+
+    /// OAuthエンドポイントを差し替える（テスト用のモックサーバー等）
+    ///
+    /// # 事前条件
+    /// - auth_url / token_url は有効なURL文字列である
+    /// - initialize() より前に呼び出す
+    ///
+    /// # 事後条件
+    /// - 以降の認可URL生成・トークン交換・更新は指定エンドポイントを使う
+    pub fn with_endpoints(
+        mut self,
+        auth_url: impl Into<String>,
+        token_url: impl Into<String>,
+    ) -> Self {
+        self.auth_endpoint = auth_url.into();
+        self.token_endpoint = token_url.into();
+        self
     }
 
     /// OAuth クライアントを初期化
@@ -194,10 +265,10 @@ impl AuthComponent {
     /// - OAuth クライアントが初期化される
     /// - 失敗時は適切なエラーが返される
     fn initialize_oauth_client(&mut self) -> AppResult<()> {
-        let auth_url = AuthUrl::new("https://zoom.us/oauth/authorize".to_string())
+        let auth_url = AuthUrl::new(self.auth_endpoint.clone())
             .map_err(|e| AppError::configuration("Invalid auth URL", Some(e)))?;
 
-        let token_url = TokenUrl::new("https://zoom.us/oauth/token".to_string())
+        let token_url = TokenUrl::new(self.token_endpoint.clone())
             .map_err(|e| AppError::configuration("Invalid token URL", Some(e)))?;
 
         let redirect_url = RedirectUrl::new(self.config.redirect_uri.clone())
@@ -270,19 +341,21 @@ impl AuthComponent {
     ///
     /// # 副作用
     /// - HTTPリクエストの送信
-    /// - 認証状態の更新
+    /// - 認証状態の更新・トークンの暗号化保存
     ///
     /// # 事前条件
     /// - auth_code は有効な認証コードである
-    /// - state_id は有効な状態IDである
+    /// - state_id は generate_auth_url が返した状態IDである
     ///
     /// # 事後条件
-    /// - 成功時: 有効なトークンが設定される
+    /// - returned_state が Some でCSRFトークンと一致しない場合: 認証フローを保持したままエラー
+    /// - 成功時: generate_auth_url で生成したPKCE verifierで交換され、有効なトークンが設定される
     /// - 失敗時: 適切なエラーが返される
     pub async fn exchange_code_for_token(
         &mut self,
         auth_code: &str,
         state_id: &str,
+        returned_state: Option<&str>,
     ) -> AppResult<AuthToken> {
         assert!(!auth_code.is_empty(), "auth_code must not be empty");
         assert!(!state_id.is_empty(), "state_id must not be empty");
@@ -290,6 +363,21 @@ impl AuthComponent {
         let oauth_client = self.oauth_client.as_ref().ok_or_else(|| {
             AppError::authentication("OAuth client not initialized", None::<std::io::Error>)
         })?;
+
+        // CSRF検証（リダイレクトURLから state が得られた場合）
+        if let Some(returned_state) = returned_state {
+            let expected = self
+                .pending_flows
+                .get(state_id)
+                .map(|f| f.csrf_token.as_str());
+            if expected != Some(returned_state) {
+                log::warn!("OAuth state mismatch; rejecting authorization code");
+                return Err(AppError::authentication(
+                    "OAuth state mismatch (possible CSRF or stale authorization). Please start authentication again.",
+                    None::<std::io::Error>,
+                ));
+            }
+        }
 
         let flow_state = self.pending_flows.remove(state_id).ok_or_else(|| {
             AppError::authentication("Invalid or expired state", None::<std::io::Error>)
@@ -354,7 +442,8 @@ impl AuthComponent {
     /// - リフレッシュトークンが利用可能である
     ///
     /// # 事後条件
-    /// - 成功時: 新しいアクセストークンが設定される
+    /// - 成功時: 新しいアクセストークンが設定され、暗号化保存される
+    /// - レスポンスに新しいリフレッシュトークンがあれば古いものを置き換える
     /// - 失敗時: 適切なエラーが返される
     pub async fn refresh_token(&mut self) -> AppResult<AuthToken> {
         let oauth_client = self.oauth_client.as_ref().ok_or_else(|| {
@@ -395,6 +484,11 @@ impl AuthComponent {
         };
 
         self.current_token = Some(new_token.clone());
+
+        // Zoomはリフレッシュトークンをローテーションするため、更新後は必ず永続化する
+        if let Err(e) = self.save_token_securely().await {
+            log::warn!("Failed to save refreshed token: {:?}", e);
+        }
 
         log::info!("Token refreshed successfully");
         Ok(new_token)
@@ -509,7 +603,7 @@ impl AuthComponent {
         let encrypted_json = self.crypto.encrypt_to_json(&secret_data)?;
 
         // ファイルに保存
-        let token_file_path = Self::get_token_storage_path()?;
+        let token_file_path = self.get_token_storage_path()?;
 
         // ディレクトリ作成
         if let Some(parent) = token_file_path.parent() {
@@ -549,7 +643,7 @@ impl AuthComponent {
             ));
         }
 
-        let token_file_path = Self::get_token_storage_path()?;
+        let token_file_path = self.get_token_storage_path()?;
 
         if !token_file_path.exists() {
             log::debug!("No stored token file found");
@@ -570,10 +664,10 @@ impl AuthComponent {
         let token: AuthToken = serde_json::from_str(token_json)
             .map_err(|e| AppError::serialization("Failed to deserialize token", Some(e)))?;
 
-        // トークンの有効性確認
-        if token.is_valid() {
+        // トークンの有効性確認（アクセストークン期限切れでもリフレッシュトークンがあれば復元する）
+        if token.is_valid() || token.refresh_token.is_some() {
             self.current_token = Some(token.clone());
-            log::info!("Valid token loaded from secure storage");
+            log::info!("Token loaded from secure storage");
             Ok(Some(token))
         } else {
             log::warn!("Loaded token is expired, deleting");
@@ -596,7 +690,7 @@ impl AuthComponent {
     /// - トークンファイルが削除される
     /// - ファイルが存在しない場合はエラーなし
     pub fn delete_stored_token(&self) -> AppResult<()> {
-        let token_file_path = Self::get_token_storage_path()?;
+        let token_file_path = self.get_token_storage_path()?;
 
         if token_file_path.exists() {
             std::fs::remove_file(&token_file_path)
@@ -607,35 +701,18 @@ impl AuthComponent {
         Ok(())
     }
 
-    /// トークン保存パスを取得
-    fn get_token_storage_path() -> AppResult<std::path::PathBuf> {
-        // Windows: %APPDATA%\ZoomVideoMover\auth_token.encrypted
-        #[cfg(target_os = "windows")]
-        {
-            let mut path = dirs::config_dir().ok_or_else(|| {
+    /// トークン保存パスを取得（`<storage_dir>/auth_token.encrypted`）
+    fn get_token_storage_path(&self) -> AppResult<std::path::PathBuf> {
+        let dir = match &self.storage_dir {
+            Some(dir) => dir.clone(),
+            None => crate::default_app_data_dir().ok_or_else(|| {
                 AppError::file_system(
                     "Could not determine config directory",
                     None::<std::io::Error>,
                 )
-            })?;
-            path.push("ZoomVideoMover");
-            path.push("auth_token.encrypted");
-            Ok(path)
-        }
-
-        // Unix-like: ~/.config/zoom-video-mover/auth_token.encrypted
-        #[cfg(not(target_os = "windows"))]
-        {
-            let mut path = dirs::config_dir().ok_or_else(|| {
-                AppError::file_system(
-                    "Could not determine config directory",
-                    None::<std::io::Error>,
-                )
-            })?;
-            path.push("zoom-video-mover");
-            path.push("auth_token.encrypted");
-            Ok(path)
-        }
+            })?,
+        };
+        Ok(dir.join("auth_token.encrypted"))
     }
 
     /// 自動トークン更新とともに現在のトークンを取得
@@ -656,16 +733,12 @@ impl AuthComponent {
     /// - トークンが存在しない場合は None が返される
     pub async fn get_valid_token(&mut self) -> AppResult<Option<&AuthToken>> {
         if let Some(token) = &self.current_token {
-            // 5分以内に期限切れの場合、自動更新を試行
-            if token.remaining_seconds() < 300 && self.can_auto_refresh() {
+            // 5分以内に期限切れの場合、自動更新を試行（更新後の保存は refresh_token 内で行う）
+            if token.remaining_seconds() < REFRESH_MARGIN_SECONDS && self.can_auto_refresh() {
                 log::info!("Token expires soon, attempting auto-refresh");
                 match self.refresh_token().await {
                     Ok(_) => {
                         log::info!("Token auto-refresh successful");
-                        // 更新されたトークンを保存
-                        if let Err(e) = self.save_token_securely().await {
-                            log::warn!("Failed to save refreshed token: {:?}", e);
-                        }
                     }
                     Err(e) => {
                         log::warn!("Token auto-refresh failed: {:?}", e);
@@ -678,6 +751,223 @@ impl AuthComponent {
 
         Ok(self.current_token.as_ref())
     }
+}
+
+/// 現在有効なアクセストークンを提供する抽象
+///
+/// API呼び出し・ダウンロードはリクエスト直前にこのtraitからトークンを取得する
+/// （バッチ開始時にトークンを固定しない）。
+#[async_trait]
+pub trait TokenProvider: Send + Sync + std::fmt::Debug {
+    /// 有効なアクセストークンを返す（期限が近ければ更新してから返す）
+    ///
+    /// # 事後条件
+    /// - 成功時: 期限切れでないアクセストークンを返す
+    /// - 更新もできない場合: 認証エラー（再認証が必要）
+    async fn access_token(&self) -> AppResult<String>;
+
+    /// サーバーが 401 を返したトークンを受けて、トークンを更新して返す
+    ///
+    /// # 事後条件
+    /// - 他の呼び出し元が既に更新済みなら（現在のトークン != rejected_token）、更新せずにそれを返す
+    /// - そうでなければリフレッシュを1回行い、新しいトークンを返す
+    async fn refresh_after_unauthorized(&self, rejected_token: &str) -> AppResult<String>;
+}
+
+/// AuthComponent を共有し、TokenProvider として公開する認証セッション
+///
+/// 内部の Mutex により、同時に期限切れを検出した複数のタスクがあっても
+/// リフレッシュは直列化される（Zoomのリフレッシュトークンは使い捨てのため）。
+pub struct AuthSession {
+    auth: tokio::sync::Mutex<AuthComponent>,
+}
+
+impl AuthSession {
+    /// 認証済み（またはトークン復元済み）の AuthComponent からセッションを作成
+    ///
+    /// # 事前条件
+    /// - auth は initialize 済みである
+    ///
+    /// # 事後条件
+    /// - auth を所有するセッションが返される
+    pub fn new(auth: AuthComponent) -> Self {
+        Self {
+            auth: tokio::sync::Mutex::new(auth),
+        }
+    }
+
+    /// 現在保持しているトークンのコピーを返す（テスト・診断用）
+    ///
+    /// # 不変条件
+    /// - トークンは更新しない
+    pub async fn current_token(&self) -> Option<AuthToken> {
+        self.auth.lock().await.get_current_token().cloned()
+    }
+}
+
+impl std::fmt::Debug for AuthSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthSession { .. }")
+    }
+}
+
+#[async_trait]
+impl TokenProvider for AuthSession {
+    async fn access_token(&self) -> AppResult<String> {
+        let mut auth = self.auth.lock().await;
+        match auth.get_valid_token().await? {
+            Some(token) if token.is_valid() => Ok(token.access_token.clone()),
+            _ => Err(AppError::authentication(
+                "Access token expired and could not be refreshed. Please authenticate again.",
+                None::<std::io::Error>,
+            )),
+        }
+    }
+
+    async fn refresh_after_unauthorized(&self, rejected_token: &str) -> AppResult<String> {
+        let mut auth = self.auth.lock().await;
+        if let Some(current) = auth.get_current_token() {
+            if current.access_token != rejected_token && current.is_valid() {
+                return Ok(current.access_token.clone());
+            }
+        }
+        log::info!("Access token was rejected (401); refreshing");
+        Ok(auth.refresh_token().await?.access_token)
+    }
+}
+
+/// 固定トークンを返す TokenProvider（テスト用）
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct StaticTokenProvider {
+    token: String,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl StaticTokenProvider {
+    /// 固定トークンのプロバイダを作成
+    pub fn new(token: impl Into<String>) -> Self {
+        Self {
+            token: token.into(),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[async_trait]
+impl TokenProvider for StaticTokenProvider {
+    async fn access_token(&self) -> AppResult<String> {
+        Ok(self.token.clone())
+    }
+
+    async fn refresh_after_unauthorized(&self, _rejected_token: &str) -> AppResult<String> {
+        Err(AppError::authentication(
+            "Static token cannot be refreshed",
+            None::<std::io::Error>,
+        ))
+    }
+}
+
+/// テスト用: 呼び出しごとのトークン払い出しと更新回数を記録する TokenProvider
+///
+/// - `rotate_each_call == true`: access_token() のたびに `tok-1`, `tok-2`, ... を返す
+/// - `rotate_each_call == false`: 更新回数 n に対し `tok-n` を返す（更新で `tok-(n+1)`）
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct RecordingTokenProvider {
+    pub rotate_each_call: bool,
+    pub access_calls: std::sync::atomic::AtomicU32,
+    pub refreshes: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(test)]
+#[async_trait]
+impl TokenProvider for RecordingTokenProvider {
+    async fn access_token(&self) -> AppResult<String> {
+        use std::sync::atomic::Ordering;
+        let n = self.access_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.rotate_each_call {
+            Ok(format!("tok-{}", n))
+        } else {
+            Ok(format!("tok-{}", self.refreshes.load(Ordering::SeqCst)))
+        }
+    }
+
+    async fn refresh_after_unauthorized(&self, _rejected_token: &str) -> AppResult<String> {
+        use std::sync::atomic::Ordering;
+        let n = self.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(format!("tok-{}", n))
+    }
+}
+
+/// ユーザーが貼り付けた認可コード入力を解析する
+///
+/// 認可コードそのもの、またはリダイレクト先URL全体
+/// （`http://localhost:8080/callback?code=...&state=...`）、クエリ文字列のいずれも受け付ける。
+///
+/// # 副作用
+/// - なし（純粋関数）
+///
+/// # 事後条件
+/// - 成功時: (認可コード, state) を返す。state はURL/クエリに含まれる場合のみ Some
+/// - 空入力・コードを含まないURL・`error=` を含むURLはエラー
+pub fn parse_auth_callback_input(input: &str) -> AppResult<(String, Option<String>)> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(AppError::validation("Authorization code is empty", None));
+    }
+
+    let query = match url::Url::parse(input) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => {
+            Some(url.query().unwrap_or_default().to_string())
+        }
+        _ if input.contains("code=") => Some(input.trim_start_matches('?').to_string()),
+        _ => None,
+    };
+
+    let Some(query) = query else {
+        return Ok((input.to_string(), None));
+    };
+
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "code" => code = Some(value.into_owned()),
+            "state" => state = Some(value.into_owned()),
+            "error" => error = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    if let Some(error) = error {
+        return Err(AppError::authentication(
+            format!("Authorization was not granted: {}", error),
+            None::<std::io::Error>,
+        ));
+    }
+    match code {
+        Some(code) if !code.is_empty() => Ok((code, state)),
+        _ => Err(AppError::validation(
+            "No authorization code found in the pasted URL",
+            None,
+        )),
+    }
+}
+
+/// サインアウト: 指定ディレクトリ（None なら既定）の永続化トークンを削除する
+///
+/// # 副作用
+/// - `<storage_dir>/auth_token.encrypted` の削除
+///
+/// # 事後条件
+/// - ファイルが存在しない場合もOK
+pub fn delete_persisted_token(storage_dir: Option<&std::path::Path>) -> AppResult<()> {
+    let component = match storage_dir {
+        Some(dir) => AuthComponent::with_storage_dir(OAuthConfig::default(), dir),
+        None => AuthComponent::new(OAuthConfig::default()),
+    };
+    component.delete_stored_token()
 }
 
 #[async_trait]
@@ -708,7 +998,10 @@ impl ComponentLifecycle for AuthComponent {
 
     async fn shutdown(&mut self) -> AppResult<()> {
         log::info!("Shutting down AuthComponent");
-        self.clear_auth_state();
+        // メモリ上の状態のみ破棄する。永続化トークンは再起動後のサインイン維持のため残す
+        // （明示的なサインアウトは clear_auth_state を使う）
+        self.current_token = None;
+        self.pending_flows.clear();
         log::info!("AuthComponent shut down successfully");
         Ok(())
     }
@@ -767,7 +1060,8 @@ mod tests {
             scopes: vec!["recording:read".to_string()],
         };
 
-        let mut auth_component = AuthComponent::new(config);
+        let dir = tempfile::tempdir().unwrap();
+        let mut auth_component = AuthComponent::with_storage_dir(config, dir.path());
 
         // 初期化テスト
         assert!(auth_component.initialize().await.is_ok());
@@ -784,5 +1078,183 @@ mod tests {
 
         // 終了処理テスト
         assert!(auth_component.shutdown().await.is_ok());
+    }
+
+    #[test]
+    fn test_parse_auth_callback_input_variants() {
+        assert_eq!(
+            parse_auth_callback_input("  abc123 ").unwrap(),
+            ("abc123".to_string(), None)
+        );
+        assert_eq!(
+            parse_auth_callback_input("http://localhost:8080/callback?code=xyz&state=s%2B1")
+                .unwrap(),
+            ("xyz".to_string(), Some("s+1".to_string()))
+        );
+        assert_eq!(
+            parse_auth_callback_input("?code=q1&state=st").unwrap(),
+            ("q1".to_string(), Some("st".to_string()))
+        );
+        assert!(parse_auth_callback_input("").is_err());
+        assert!(parse_auth_callback_input("http://localhost:8080/callback?state=x").is_err());
+        assert!(
+            parse_auth_callback_input("http://localhost:8080/callback?error=access_denied")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_auth_token_debug_redacts_secrets() {
+        let token = AuthToken {
+            access_token: "AT_SECRET".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: Utc::now(),
+            refresh_token: Some("RT_SECRET".to_string()),
+            scopes: vec![],
+        };
+        let debug = format!("{:?}", token);
+        assert!(!debug.contains("AT_SECRET") && !debug.contains("RT_SECRET"));
+    }
+
+    mod http {
+        use super::*;
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn test_config() -> OAuthConfig {
+            OAuthConfig {
+                client_id: "cid".to_string(),
+                client_secret: "csecret".to_string(),
+                redirect_uri: "http://localhost:8080/callback".to_string(),
+                scopes: OAuthConfig::default().scopes,
+            }
+        }
+
+        async fn initialized_component(
+            server: &MockServer,
+            dir: &std::path::Path,
+        ) -> AuthComponent {
+            let mut auth = AuthComponent::with_storage_dir(test_config(), dir).with_endpoints(
+                format!("{}/oauth/authorize", server.uri()),
+                format!("{}/oauth/token", server.uri()),
+            );
+            auth.initialize().await.unwrap();
+            auth
+        }
+
+        fn token_response(access: &str, refresh: &str) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": access,
+                "token_type": "bearer",
+                "refresh_token": refresh,
+                "expires_in": 3599,
+                "scope": "recording:read user:read meeting:read"
+            }))
+        }
+
+        /// 期限切れトークンは同時アクセスでもリフレッシュ1回のみ。新しいリフレッシュトークンが古いものを置き換え、永続化される
+        #[tokio::test]
+        async fn test_expired_token_triggers_exactly_one_refresh_and_rotates_refresh_token() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/oauth/token"))
+                .and(body_string_contains("grant_type=refresh_token"))
+                .and(body_string_contains("refresh_token=old_rt"))
+                .respond_with(token_response("new_at", "new_rt"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut auth = initialized_component(&server, dir.path()).await;
+            auth.current_token = Some(AuthToken {
+                access_token: "old_at".to_string(),
+                token_type: "Bearer".to_string(),
+                expires_at: Utc::now() - Duration::minutes(5),
+                refresh_token: Some("old_rt".to_string()),
+                scopes: vec![],
+            });
+            let session = AuthSession::new(auth);
+
+            let (a, b) = tokio::join!(session.access_token(), session.access_token());
+            assert_eq!(a.unwrap(), "new_at");
+            assert_eq!(b.unwrap(), "new_at");
+            // 有効なトークンがあれば再リフレッシュしない
+            assert_eq!(session.access_token().await.unwrap(), "new_at");
+
+            let current = session.current_token().await.unwrap();
+            assert_eq!(current.refresh_token.as_deref(), Some("new_rt"));
+            assert!(current.remaining_seconds() > 3000);
+            server.verify().await;
+
+            // 永続化された新しいリフレッシュトークンが再起動後に復元される（キー永続化はWindowsのみ）
+            #[cfg(target_os = "windows")]
+            {
+                let restored = initialized_component(&server, dir.path()).await;
+                let token = restored.get_current_token().unwrap();
+                assert_eq!(token.refresh_token.as_deref(), Some("new_rt"));
+                assert_eq!(token.access_token, "new_at");
+            }
+        }
+
+        /// 401 を受けたトークンに対しては1回だけ更新し、更新済みなら再更新しない
+        #[tokio::test]
+        async fn test_refresh_after_unauthorized_refreshes_once() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/oauth/token"))
+                .respond_with(token_response("fresh_at", "fresh_rt"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut auth = initialized_component(&server, dir.path()).await;
+            auth.current_token = Some(AuthToken {
+                access_token: "revoked_at".to_string(),
+                token_type: "Bearer".to_string(),
+                expires_at: Utc::now() + Duration::hours(1),
+                refresh_token: Some("rt".to_string()),
+                scopes: vec![],
+            });
+            let session = AuthSession::new(auth);
+
+            assert_eq!(
+                session
+                    .refresh_after_unauthorized("revoked_at")
+                    .await
+                    .unwrap(),
+                "fresh_at"
+            );
+            // 同じ古いトークンで401を受けた別タスク: 既に更新済みなので再更新しない
+            assert_eq!(
+                session
+                    .refresh_after_unauthorized("revoked_at")
+                    .await
+                    .unwrap(),
+                "fresh_at"
+            );
+            server.verify().await;
+        }
+
+        /// state不一致は拒否され、トークンエンドポイントは呼ばれず、フローは保持される
+        #[tokio::test]
+        async fn test_exchange_rejects_state_mismatch() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(token_response("at", "rt"))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut auth = initialized_component(&server, dir.path()).await;
+            let (_url, state_id) = auth.generate_auth_url().unwrap();
+
+            let result = auth
+                .exchange_code_for_token("code", &state_id, Some("forged-state"))
+                .await;
+            assert!(result.is_err());
+            assert!(auth.pending_flows.contains_key(&state_id));
+            assert!(auth.get_current_token().is_none());
+            server.verify().await;
+        }
     }
 }

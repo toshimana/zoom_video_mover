@@ -6,6 +6,7 @@
 //! - 進捗監視
 //! - エラー回復処理
 
+use crate::components::auth::TokenProvider;
 use crate::components::{ComponentLifecycle, Configurable};
 use crate::errors::{AppError, AppResult};
 use async_trait::async_trait;
@@ -185,6 +186,8 @@ pub struct DownloadComponent {
     event_sender: Option<mpsc::UnboundedSender<DownloadEvent>>,
     /// シャットダウンシグナル
     shutdown_signal: Arc<RwLock<bool>>,
+    /// 認証トークンプロバイダ（設定時は各ファイルのダウンロード開始時にBearerトークンを取得）
+    token_provider: Option<Arc<dyn TokenProvider>>,
 }
 
 impl DownloadComponent {
@@ -209,7 +212,24 @@ impl DownloadComponent {
             active_tasks: Arc::new(RwLock::new(HashMap::new())),
             event_sender: None,
             shutdown_signal: Arc::new(RwLock::new(false)),
+            token_provider: None,
         }
+    }
+
+    /// 認証トークンプロバイダを設定
+    ///
+    /// # 副作用
+    /// - 内部の token_provider が更新される
+    ///
+    /// # 事前条件
+    /// - start_downloads() より前に呼び出す
+    ///
+    /// # 事後条件
+    /// - 各ファイルのダウンロード要求に `Authorization: Bearer <token>` が付与される
+    ///   （トークンは要求ごとに provider から取得し、URLには含めない）
+    /// - 401 を受けた場合は provider で1回だけ更新して再要求する
+    pub fn set_token_provider(&mut self, provider: Arc<dyn TokenProvider>) {
+        self.token_provider = Some(provider);
     }
 
     /// イベントリスナーを設定
@@ -303,6 +323,7 @@ impl DownloadComponent {
             let event_sender = self.event_sender.clone();
             let shutdown_signal = self.shutdown_signal.clone();
             let config = self.config.clone();
+            let token_provider = self.token_provider.clone();
 
             tokio::spawn(async move {
                 Self::download_worker(
@@ -313,6 +334,7 @@ impl DownloadComponent {
                     event_sender,
                     shutdown_signal,
                     config,
+                    token_provider,
                 )
                 .await;
             });
@@ -323,6 +345,7 @@ impl DownloadComponent {
     }
 
     /// ダウンロードワーカー
+    #[allow(clippy::too_many_arguments)]
     async fn download_worker(
         worker_id: usize,
         task_queue: Arc<Mutex<VecDeque<DownloadTask>>>,
@@ -331,6 +354,7 @@ impl DownloadComponent {
         event_sender: Option<mpsc::UnboundedSender<DownloadEvent>>,
         shutdown_signal: Arc<RwLock<bool>>,
         config: DownloadConfig,
+        token_provider: Option<Arc<dyn TokenProvider>>,
     ) {
         log::info!("Download worker {} started", worker_id);
 
@@ -367,8 +391,14 @@ impl DownloadComponent {
 
                     // ダウンロード実行（失敗時は指数バックオフでリトライ）
                     let result = loop {
-                        match Self::download_file(&http_client, &mut task, &event_sender, &config)
-                            .await
+                        match Self::download_file(
+                            &http_client,
+                            &mut task,
+                            &event_sender,
+                            &config,
+                            token_provider.as_ref(),
+                        )
+                        .await
                         {
                             Ok(()) => break Ok(()),
                             Err(e) => {
@@ -454,6 +484,7 @@ impl DownloadComponent {
         task: &mut DownloadTask,
         event_sender: &Option<mpsc::UnboundedSender<DownloadEvent>>,
         config: &DownloadConfig,
+        token_provider: Option<&Arc<dyn TokenProvider>>,
     ) -> AppResult<()> {
         // 出力ディレクトリの作成
         if let Some(parent) = task.output_path.parent() {
@@ -474,12 +505,9 @@ impl DownloadComponent {
             return Ok(());
         }
 
-        // HTTPリクエスト
-        let response = http_client
-            .get(&task.download_url)
-            .send()
-            .await
-            .map_err(|e| AppError::network("Failed to send download request", Some(e)))?;
+        // HTTPリクエスト（トークンはこの時点で取得する）
+        let response =
+            Self::send_download_request(http_client, &task.download_url, token_provider).await?;
 
         // ステータスチェック
         if !response.status().is_success() {
@@ -593,6 +621,48 @@ impl DownloadComponent {
         Ok(())
     }
 
+    /// ダウンロード要求を送信する
+    ///
+    /// # 副作用
+    /// - HTTPリクエストの送信、必要に応じてトークン更新
+    ///
+    /// # 事後条件
+    /// - token_provider がある場合: `Authorization: Bearer` ヘッダーで認証する（URLにトークンを付けない）。
+    ///   reqwest は別ホストへのリダイレクト時に Authorization を除去するため、
+    ///   署名付きURLへのリダイレクト先にトークンは送られない
+    /// - 401 の場合はトークンを1回だけ更新して再要求する
+    /// - token_provider がない場合: 認証なしで要求する
+    async fn send_download_request(
+        http_client: &Client,
+        url: &str,
+        token_provider: Option<&Arc<dyn TokenProvider>>,
+    ) -> AppResult<reqwest::Response> {
+        let send = |token: Option<&str>| {
+            let mut request = http_client.get(url);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            async move {
+                request
+                    .send()
+                    .await
+                    .map_err(|e| AppError::network("Failed to send download request", Some(e)))
+            }
+        };
+
+        let Some(provider) = token_provider else {
+            return send(None).await;
+        };
+        let token = provider.access_token().await?;
+        let response = send(Some(&token)).await?;
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        log::warn!("Download request returned 401; refreshing token and retrying once");
+        let refreshed = provider.refresh_after_unauthorized(&token).await?;
+        send(Some(&refreshed)).await
+    }
+
     /// 出力パスに対応する一時ファイル(.part)のパスを返す
     ///
     /// # 事後条件
@@ -626,7 +696,7 @@ impl DownloadComponent {
     /// エラーがリトライで回復しうるか判定する
     ///
     /// # 事後条件
-    /// - HTTP 401/403/404 は再試行しても成功しないため false
+    /// - HTTP 401/403/404・認証エラー（再認証が必要）は再試行しても成功しないため false
     /// - それ以外は true（従来どおり再試行する）
     ///
     /// # 不変条件
@@ -637,7 +707,7 @@ impl DownloadComponent {
             AppError::Api {
                 code: 401 | 403 | 404,
                 ..
-            }
+            } | AppError::Authentication { .. }
         )
     }
 
@@ -868,8 +938,186 @@ mod tests {
 
     mod http {
         use super::*;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use crate::components::auth::RecordingTokenProvider;
+        use std::sync::atomic::Ordering;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        /// Authorization ヘッダーを持たないリクエストにマッチする
+        struct NoAuthorizationHeader;
+        impl wiremock::Match for NoAuthorizationHeader {
+            fn matches(&self, request: &Request) -> bool {
+                !request
+                    .headers
+                    .keys()
+                    .any(|k| k.as_str().eq_ignore_ascii_case("authorization"))
+            }
+        }
+
+        /// 複数タスクを実行し、全タスクの完了/失敗イベントを返す
+        async fn run_tasks(
+            output_dir: &Path,
+            tasks: Vec<(String, String)>,
+            provider: Arc<dyn TokenProvider>,
+        ) -> Vec<DownloadEvent> {
+            let config = DownloadConfig {
+                concurrent_downloads: 1,
+                max_retries: 1,
+                output_directory: output_dir.to_path_buf(),
+                ..DownloadConfig::default()
+            };
+            let mut component = DownloadComponent::new(config);
+            component.set_token_provider(provider);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            component.set_event_listener(tx);
+            let total = tasks.len();
+            for (i, (url, name)) in tasks.into_iter().enumerate() {
+                component
+                    .add_download_task(format!("task-{}", i), url, name, None)
+                    .await
+                    .unwrap();
+            }
+            component.start_downloads().await.unwrap();
+            let mut results = Vec::new();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while results.len() < total {
+                    match rx.recv().await.expect("event channel closed") {
+                        ev @ DownloadEvent::TaskCompleted { .. } => results.push(ev),
+                        ev @ DownloadEvent::TaskFailed { .. } => results.push(ev),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("downloads did not finish in time");
+            component.stop_downloads().await.unwrap();
+            results
+        }
+
+        /// トークンはバッチ開始時ではなく各ファイルのダウンロード開始時に取得され、ヘッダーで送られる
+        #[tokio::test]
+        async fn test_token_resolved_per_file_and_sent_as_bearer_header() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/a"))
+                .and(header("authorization", "Bearer tok-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"aaa".to_vec()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/b"))
+                .and(header("authorization", "Bearer tok-2"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"bbb".to_vec()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let provider = Arc::new(RecordingTokenProvider {
+                rotate_each_call: true,
+                ..Default::default()
+            });
+
+            let events = run_tasks(
+                dir.path(),
+                vec![
+                    (format!("{}/a", server.uri()), "a.bin".to_string()),
+                    (format!("{}/b", server.uri()), "b.bin".to_string()),
+                ],
+                provider.clone(),
+            )
+            .await;
+
+            assert!(
+                events
+                    .iter()
+                    .all(|e| matches!(e, DownloadEvent::TaskCompleted { .. })),
+                "{:?}",
+                events
+            );
+            assert_eq!(provider.access_calls.load(Ordering::SeqCst), 2);
+            server.verify().await;
+        }
+
+        /// 401 を受けたらトークンを1回更新して再要求する
+        #[tokio::test]
+        async fn test_download_refreshes_token_once_on_401() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(header("authorization", "Bearer tok-0"))
+                .respond_with(ResponseTemplate::new(401))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(header("authorization", "Bearer tok-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"data".to_vec()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let provider = Arc::new(RecordingTokenProvider::default());
+
+            let events = run_tasks(
+                dir.path(),
+                vec![(format!("{}/file", server.uri()), "f.bin".to_string())],
+                provider.clone(),
+            )
+            .await;
+
+            assert!(
+                matches!(events[0], DownloadEvent::TaskCompleted { .. }),
+                "{:?}",
+                events
+            );
+            assert_eq!(provider.refreshes.load(Ordering::SeqCst), 1);
+            assert_eq!(std::fs::read(dir.path().join("f.bin")).unwrap(), b"data");
+            server.verify().await;
+        }
+
+        /// 別ホスト（ポート違い）へのリダイレクト先には Authorization ヘッダーを送らない
+        #[tokio::test]
+        async fn test_redirect_to_other_host_drops_authorization_header() {
+            let api_server = MockServer::start().await;
+            let file_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rec/download/x"))
+                .and(header("authorization", "Bearer tok-0"))
+                .respond_with(ResponseTemplate::new(302).insert_header(
+                    "Location",
+                    format!("{}/signed/file?sig=abc", file_server.uri()).as_str(),
+                ))
+                .expect(1)
+                .mount(&api_server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/signed/file"))
+                .and(NoAuthorizationHeader)
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"video".to_vec()))
+                .expect(1)
+                .mount(&file_server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+
+            let events = run_tasks(
+                dir.path(),
+                vec![(
+                    format!("{}/rec/download/x", api_server.uri()),
+                    "v.mp4".to_string(),
+                )],
+                Arc::new(RecordingTokenProvider::default()),
+            )
+            .await;
+
+            assert!(
+                matches!(events[0], DownloadEvent::TaskCompleted { .. }),
+                "{:?}",
+                events
+            );
+            assert_eq!(std::fs::read(dir.path().join("v.mp4")).unwrap(), b"video");
+            api_server.verify().await;
+            file_server.verify().await;
+        }
 
         /// 1タスクを実行し、完了/失敗イベントを返す
         async fn run_single_task(

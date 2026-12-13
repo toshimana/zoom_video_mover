@@ -434,7 +434,9 @@ proptest! {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let result = rt.block_on(async {
             // Property 1: 認証コンポーネントの初期化成功
-            let mut auth_component = AuthComponent::new(oauth_config.clone());
+            let storage_dir = TempDir::new().unwrap();
+            let mut auth_component =
+                AuthComponent::with_storage_dir(oauth_config.clone(), storage_dir.path());
             let init_result = auth_component.initialize().await;
             prop_assert!(init_result.is_ok());
 
@@ -569,7 +571,9 @@ mod stress_tests {
                     scopes: vec!["recording:read".to_string()],
                 };
 
-                let mut auth_component = AuthComponent::new(oauth_config);
+                let storage_dir = TempDir::new().unwrap();
+                let mut auth_component =
+                    AuthComponent::with_storage_dir(oauth_config, storage_dir.path());
 
                 // 初期化・ヘルスチェック・シャットダウンのサイクル
                 auth_component

@@ -7,8 +7,12 @@ use crate::components::api::{
     ApiComponent, ApiConfig, MeetingRecording, RecordingFile, RecordingFileType,
     RecordingSearchRequest, RecordingSearchResponse,
 };
-use crate::components::auth::AuthToken;
+use crate::components::auth::{
+    delete_persisted_token, parse_auth_callback_input, AuthComponent, AuthSession, TokenProvider,
+};
+use crate::components::config::OAuthConfig;
 use crate::components::download::{DownloadComponent, DownloadConfig, DownloadEvent};
+use crate::components::{ComponentLifecycle, Configurable};
 use crate::gui::AppMessage;
 use crate::services::{
     AuthService, BrowserLauncher, ConfigService, DownloadService, RecordingService,
@@ -18,8 +22,14 @@ use chrono::{Datelike, NaiveDate};
 use log;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use tokio::sync::Semaphore;
+
+/// サービス層のエラー型
+type ServiceError = Box<dyn std::error::Error + Send + Sync>;
+
+/// OAuthリダイレクトURI（手動コピー方式。ローカルでの待受は行わない）
+const OAUTH_REDIRECT_URI: &str = "http://localhost:8080/callback";
 
 /// 本番用設定サービス
 pub struct RealConfigService;
@@ -36,38 +46,177 @@ impl ConfigService for RealConfigService {
     fn create_sample_config(&self, path: &str) -> Result<(), Box<dyn std::error::Error>> {
         Config::create_sample_file(path)
     }
+
+    fn migrate_legacy_config(
+        &self,
+        legacy_path: &str,
+        target_path: &str,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(crate::migrate_legacy_config(
+            std::path::Path::new(legacy_path),
+            std::path::Path::new(target_path),
+        )?)
+    }
+}
+
+/// 進行中の認証フロー（認可URL生成時の AuthComponent を交換まで保持する）
+struct PendingAuth {
+    component: AuthComponent,
+    state_id: String,
 }
 
 /// 本番用認証サービス
-pub struct RealAuthService;
+///
+/// `AuthComponent` を使い、認可URL生成時に作った PKCE verifier・CSRF state を
+/// 同じインスタンスで交換時に使用する。交換後は `AuthSession`（自動更新・暗号化保存付き）を返す。
+pub struct RealAuthService {
+    /// トークン・暗号化キーの保存先（None は既定のユーザーデータディレクトリ）
+    storage_dir: Option<PathBuf>,
+    /// OAuthエンドポイント差し替え（テスト用）: (認可URL, トークンURL)
+    endpoints: Option<(String, String)>,
+    /// 認可URL生成から交換までの状態
+    pending: Mutex<Option<PendingAuth>>,
+}
+
+impl Default for RealAuthService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RealAuthService {
+    /// 既定の保存先・Zoomエンドポイントを使う認証サービスを作成
+    ///
+    /// # 事後条件
+    /// - 進行中の認証フローなしのインスタンスが返される
+    pub fn new() -> Self {
+        Self {
+            storage_dir: None,
+            endpoints: None,
+            pending: Mutex::new(None),
+        }
+    }
+
+    /// 保存先とOAuthエンドポイントを指定して作成（テスト用）
+    ///
+    /// # 事後条件
+    /// - トークン・キーは storage_dir に保存され、OAuth通信は指定エンドポイントに行われる
+    pub fn with_storage_dir_and_endpoints(
+        storage_dir: impl Into<PathBuf>,
+        auth_url: impl Into<String>,
+        token_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            storage_dir: Some(storage_dir.into()),
+            endpoints: Some((auth_url.into(), token_url.into())),
+            pending: Mutex::new(None),
+        }
+    }
+
+    /// 資格情報から AuthComponent を構築する（未初期化）
+    ///
+    /// # 事後条件
+    /// - スコープは OAuthConfig の既定値（recording:read, user:read, meeting:read）
+    fn build_component(&self, client_id: &str, client_secret: &str) -> AuthComponent {
+        let config = OAuthConfig {
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+            redirect_uri: OAUTH_REDIRECT_URI.to_string(),
+            ..OAuthConfig::default()
+        };
+        let component = match &self.storage_dir {
+            Some(dir) => AuthComponent::with_storage_dir(config, dir.clone()),
+            None => AuthComponent::new(config),
+        };
+        match &self.endpoints {
+            Some((auth_url, token_url)) => component.with_endpoints(auth_url, token_url),
+            None => component,
+        }
+    }
+
+    fn runtime() -> Result<tokio::runtime::Runtime, ServiceError> {
+        tokio::runtime::Runtime::new().map_err(|e| -> ServiceError { Box::new(e) })
+    }
+
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, Option<PendingAuth>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 impl AuthService for RealAuthService {
     fn generate_auth_url(
         &self,
         client_id: &str,
         client_secret: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-        let client_id = client_id.to_string();
-        let client_secret = client_secret.to_string();
-        rt.block_on(async { crate::gui::generate_auth_url_async(&client_id, &client_secret).await })
+    ) -> Result<String, ServiceError> {
+        let mut component = self.build_component(client_id, client_secret);
+        Self::runtime()?.block_on(component.initialize())?;
+        let (auth_url, state_id) = component.generate_auth_url()?;
+        *self.lock_pending() = Some(PendingAuth {
+            component,
+            state_id,
+        });
+        Ok(auth_url)
     }
 
     fn exchange_code_for_token(
         &self,
         client_id: &str,
         client_secret: &str,
-        auth_code: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-        let client_id = client_id.to_string();
-        let client_secret = client_secret.to_string();
-        let auth_code = auth_code.to_string();
-        rt.block_on(async {
-            crate::gui::exchange_code_for_token_async(&client_id, &client_secret, &auth_code).await
-        })
+        auth_input: &str,
+    ) -> Result<Arc<dyn TokenProvider>, ServiceError> {
+        let (code, returned_state) = parse_auth_callback_input(auth_input)?;
+
+        let PendingAuth {
+            mut component,
+            state_id,
+        } = self.lock_pending().take().ok_or_else(|| -> ServiceError {
+            "No authentication in progress. Please start authentication first.".into()
+        })?;
+
+        let config = component.get_config();
+        if config.client_id != client_id || config.client_secret != client_secret {
+            return Err(
+                "Client credentials changed after the auth URL was generated. Please start authentication again."
+                    .into(),
+            );
+        }
+
+        let result = Self::runtime()?.block_on(component.exchange_code_for_token(
+            &code,
+            &state_id,
+            returned_state.as_deref(),
+        ));
+        match result {
+            Ok(_) => Ok(Arc::new(AuthSession::new(component))),
+            Err(e) => {
+                // 入力ミス（別URLの貼り付け等）の再試行に備えてフローを戻す
+                *self.lock_pending() = Some(PendingAuth {
+                    component,
+                    state_id,
+                });
+                Err(Box::new(e))
+            }
+        }
+    }
+
+    fn restore_session(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<Option<Arc<dyn TokenProvider>>, ServiceError> {
+        let mut component = self.build_component(client_id, client_secret);
+        Self::runtime()?.block_on(component.initialize())?;
+        if component.get_current_token().is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(AuthSession::new(component))))
+    }
+
+    fn sign_out(&self) -> Result<(), ServiceError> {
+        *self.lock_pending() = None;
+        delete_persisted_token(self.storage_dir.as_deref())?;
+        Ok(())
     }
 }
 
@@ -107,7 +256,7 @@ fn split_into_monthly_chunks(from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, 
 impl RecordingService for RealRecordingService {
     fn get_recordings(
         &self,
-        access_token: &str,
+        token_provider: Arc<dyn TokenProvider>,
         user_id: &str,
         from_date: &str,
         to_date: &str,
@@ -115,21 +264,12 @@ impl RecordingService for RealRecordingService {
     ) -> Result<RecordingSearchResponse, Box<dyn std::error::Error + Send + Sync>> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-        let access_token = access_token.to_string();
         let user_id = user_id.to_string();
         let from_date = from_date.to_string();
         let to_date = to_date.to_string();
         rt.block_on(async {
-            // ApiComponent を生成し、認証トークンを設定
-            let api = ApiComponent::new(ApiConfig::default());
-            let token = AuthToken {
-                access_token,
-                token_type: "Bearer".to_string(),
-                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-                refresh_token: None,
-                scopes: vec!["recording:read".to_string()],
-            };
-            api.set_auth_token(token).await;
+            // ApiComponent を生成し、リクエストごとに有効なトークンを取得させる
+            let api = ApiComponent::new(ApiConfig::default()).with_token_provider(token_provider);
 
             // 日付パース
             let from = NaiveDate::parse_from_str(&from_date, "%Y-%m-%d")
@@ -350,7 +490,7 @@ impl RealDownloadService {
 impl DownloadService for RealDownloadService {
     fn download_files(
         &self,
-        access_token: &str,
+        token_provider: Arc<dyn TokenProvider>,
         recordings: &RecordingSearchResponse,
         selected_recordings: &[String],
         output_dir: &str,
@@ -375,7 +515,6 @@ impl DownloadService for RealDownloadService {
         )));
 
         // DownloadComponent用のタスク情報を事前に収集
-        let access_token = access_token.to_string();
         let output_dir = output_dir.to_string();
         let mut tasks: Vec<(String, String, String, Option<u64>)> = Vec::new();
         let mut skipped_files: Vec<String> = Vec::new();
@@ -401,12 +540,8 @@ impl DownloadService for RealDownloadService {
                 continue;
             }
             let task_id = format!("{}-{}", meeting.uuid, file.stable_id());
-            // Zoom APIではdownload_urlにaccess_tokenをクエリパラメータで付与する必要がある
-            let download_url = if file.download_url.contains('?') {
-                format!("{}&access_token={}", file.download_url, access_token)
-            } else {
-                format!("{}?access_token={}", file.download_url, access_token)
-            };
+            // トークンはURLに付けず、各ファイルのダウンロード開始時に Authorization ヘッダーで送る
+            let download_url = file.download_url.clone();
             let file_size = if file.file_size > 0 {
                 Some(file.file_size)
             } else {
@@ -445,6 +580,7 @@ impl DownloadService for RealDownloadService {
                 ..DownloadConfig::default()
             };
             let mut component = DownloadComponent::new(config);
+            component.set_token_provider(Arc::clone(&token_provider));
 
             // イベントリスナーを設定
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<DownloadEvent>();
@@ -565,15 +701,8 @@ impl DownloadService for RealDownloadService {
                     summary_fallback_targets.len()
                 )));
 
-                let api = ApiComponent::new(ApiConfig::default());
-                let token = AuthToken {
-                    access_token: access_token.clone(),
-                    token_type: "Bearer".to_string(),
-                    expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-                    refresh_token: None,
-                    scopes: vec!["recording:read".to_string()],
-                };
-                api.set_auth_token(token).await;
+                let api = ApiComponent::new(ApiConfig::default())
+                    .with_token_provider(Arc::clone(&token_provider));
 
                 for (meeting, file_name) in &summary_fallback_targets {
                     let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
@@ -660,7 +789,7 @@ impl Default for AppServices {
     fn default() -> Self {
         Self {
             config_service: Box::new(RealConfigService),
-            auth_service: Arc::new(RealAuthService),
+            auth_service: Arc::new(RealAuthService::new()),
             recording_service: Arc::new(RealRecordingService),
             browser_launcher: Box::new(RealBrowserLauncher),
             download_service: Arc::new(RealDownloadService),
@@ -885,5 +1014,195 @@ mod tests {
                 ("uuid-a".to_string(), "auto_summary".to_string()),
             ]
         );
+    }
+
+    mod http {
+        use super::*;
+        use crate::components::auth::StaticTokenProvider;
+        use oauth2::{PkceCodeChallenge, PkceCodeVerifier};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        /// サービスは内部でランタイムを作るため、モックサーバー用のランタイムを別に用意する
+        fn start_server(rt: &tokio::runtime::Runtime) -> MockServer {
+            rt.block_on(MockServer::start())
+        }
+
+        fn query_param(url: &str, key: &str) -> Option<String> {
+            url::Url::parse(url)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        }
+
+        fn auth_service_for(server: &MockServer, dir: &std::path::Path) -> RealAuthService {
+            RealAuthService::with_storage_dir_and_endpoints(
+                dir,
+                format!("{}/oauth/authorize", server.uri()),
+                format!("{}/oauth/token", server.uri()),
+            )
+        }
+
+        /// RFC 7636 Appendix B のテストベクタで challenge 計算を検証する
+        #[test]
+        fn test_pkce_s256_reference_vector() {
+            let verifier =
+                PkceCodeVerifier::new("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_string());
+            assert_eq!(
+                PkceCodeChallenge::from_code_verifier_sha256(&verifier).as_str(),
+                "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            );
+        }
+
+        /// 交換時に送る code_verifier が認可URLの code_challenge と対応し、
+        /// リダイレクトURL全体の貼り付け（state検証あり）を受け付けること
+        #[test]
+        fn test_exchange_uses_verifier_matching_auth_url_challenge() {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let server = start_server(&rt);
+            rt.block_on(
+                Mock::given(method("POST"))
+                    .and(path("/oauth/token"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "at_1",
+                        "token_type": "bearer",
+                        "refresh_token": "rt_1",
+                        "expires_in": 3599
+                    })))
+                    .expect(1)
+                    .mount(&server),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let service = auth_service_for(&server, dir.path());
+
+            let auth_url = service.generate_auth_url("cid", "csecret").unwrap();
+            let challenge = query_param(&auth_url, "code_challenge").unwrap();
+            let state = query_param(&auth_url, "state").unwrap();
+            assert_eq!(
+                query_param(&auth_url, "code_challenge_method").as_deref(),
+                Some("S256")
+            );
+            let scopes = query_param(&auth_url, "scope").unwrap();
+            for scope in ["recording:read", "user:read", "meeting:read"] {
+                assert!(scopes.split(' ').any(|s| s == scope), "{}", scopes);
+            }
+
+            let mut redirect = url::Url::parse("http://localhost:8080/callback").unwrap();
+            redirect
+                .query_pairs_mut()
+                .append_pair("code", "the_code")
+                .append_pair("state", &state);
+            let session = service
+                .exchange_code_for_token("cid", "csecret", redirect.as_str())
+                .unwrap();
+
+            let requests = rt.block_on(server.received_requests()).unwrap();
+            assert_eq!(requests.len(), 1);
+            let form: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(&requests[0].body)
+                    .into_owned()
+                    .collect();
+            assert_eq!(form.get("code").map(String::as_str), Some("the_code"));
+            assert_eq!(
+                form.get("grant_type").map(String::as_str),
+                Some("authorization_code")
+            );
+            let verifier = PkceCodeVerifier::new(form.get("code_verifier").unwrap().clone());
+            assert_eq!(
+                PkceCodeChallenge::from_code_verifier_sha256(&verifier).as_str(),
+                challenge
+            );
+
+            assert_eq!(rt.block_on(session.access_token()).unwrap(), "at_1");
+            assert!(dir.path().join("auth_token.encrypted").exists());
+            rt.block_on(server.verify());
+        }
+
+        /// state が一致しないリダイレクトURLは拒否され、トークン交換は行われない
+        #[test]
+        fn test_exchange_rejects_state_mismatch() {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let server = start_server(&rt);
+            rt.block_on(
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(500))
+                    .expect(0)
+                    .mount(&server),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let service = auth_service_for(&server, dir.path());
+
+            service.generate_auth_url("cid", "csecret").unwrap();
+            let result = service.exchange_code_for_token(
+                "cid",
+                "csecret",
+                "http://localhost:8080/callback?code=c&state=forged",
+            );
+            let err = result.expect_err("state mismatch must be rejected");
+            assert!(err.to_string().contains("state mismatch"), "{}", err);
+            rt.block_on(server.verify());
+        }
+
+        /// アクセストークンクエリパラメータを含まないリクエストにマッチする
+        struct NoAccessTokenQuery;
+        impl wiremock::Match for NoAccessTokenQuery {
+            fn matches(&self, request: &Request) -> bool {
+                !request.url.query_pairs().any(|(k, _)| k == "access_token")
+            }
+        }
+
+        /// ダウンロードは Authorization ヘッダーで認証し、URLに access_token を付けないこと
+        #[test]
+        fn test_download_sends_bearer_header_without_access_token_query() {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let server = start_server(&rt);
+            rt.block_on(
+                Mock::given(method("GET"))
+                    .and(path("/rec/download/abc"))
+                    .and(header("authorization", "Bearer secret-token"))
+                    .and(NoAccessTokenQuery)
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(b"0123456789".to_vec()))
+                    .expect(1)
+                    .mount(&server),
+            );
+            let mut file = make_file(
+                "file1",
+                RecordingFileType::MP4,
+                &format!("{}/rec/download/abc?type=mp4", server.uri()),
+            );
+            file.file_size = 10;
+            let recordings = RecordingSearchResponse {
+                from: "2025-01-01".to_string(),
+                to: "2025-01-31".to_string(),
+                page_count: 1,
+                page_size: 30,
+                total_records: 1,
+                next_page_token: None,
+                meetings: vec![make_meeting("uuid-1", vec![file])],
+            };
+            let out = tempfile::tempdir().unwrap();
+            let (tx, _rx) = mpsc::channel();
+
+            let files = RealDownloadService
+                .download_files(
+                    Arc::new(StaticTokenProvider::new("secret-token")),
+                    &recordings,
+                    &["uuid-1".to_string()],
+                    out.path().to_str().unwrap(),
+                    tx,
+                )
+                .unwrap();
+
+            assert_eq!(files.len(), 1, "{:?}", files);
+            let requests = rt.block_on(server.received_requests()).unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(!requests[0].url.as_str().contains("secret-token"));
+            assert_eq!(
+                query_param(requests[0].url.as_str(), "type").as_deref(),
+                Some("mp4")
+            );
+            rt.block_on(server.verify());
+        }
     }
 }

@@ -4,13 +4,13 @@
 
 実装は Fable 以外のモデル（Opus / Sonnet のサブエージェント）が担当し、Fable は指示・差分確認・コミットのみ行う。
 
-- [ ] Phase 1: データ消失とクラッシュの修正
-  - [ ] 保存先パスの衝突解消（`generate_file_path`）
-  - [ ] 選択・月次チャンクの重複排除
-  - [ ] マルチバイト文字列のバイト位置切り詰めによるパニック除去
-  - [ ] 壊れた設定ファイルを上書きしない
-  - [ ] 安全なダウンロード（`.part`、完了済みスキップ、バックオフ、401/403/404 は再試行しない）
-- [ ] Phase 2: 認証とトークン（PKCE/state、リフレッシュ、Bearer ヘッダー、シークレット保存）
+- [x] Phase 1: データ消失とクラッシュの修正
+  - [x] 保存先パスの衝突解消（`generate_file_path`）
+  - [x] 選択・月次チャンクの重複排除
+  - [x] マルチバイト文字列のバイト位置切り詰めによるパニック除去
+  - [x] 壊れた設定ファイルを上書きしない
+  - [x] 安全なダウンロード（`.part`、完了済みスキップ、バックオフ、401/403/404 は再試行しない）
+- [x] Phase 2: 認証とトークン（PKCE/state、リフレッシュ、Bearer ヘッダー、シークレット保存）
 - [ ] Phase 3: 動いていない UI（進捗、一時停止/キャンセル、メモリ・CPU、要約 API 再試行）
 - [ ] Phase 4: デッドコード削除、依存の整理と更新、`gui.rs` 分割
 - [ ] Phase 5: リポジトリ整理、CI、テスト、ドキュメント
@@ -22,4 +22,24 @@
 
 ## レビュー
 
-（各フェーズ完了時に追記）
+### Phase 1（2026-12-13 完了、コミット 908253a）
+
+- 検証: `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --all-features`（115 件）がすべて成功。
+- 新しいファイル名形式: `YYYY-MM-DD/YYYY-MM-DD_HH-MM_<topic>_<filetype>[_<recording_type>][_<id8>].<ext>`。README の更新は Phase 5 で行う。
+- 既存ダウンロードへの影響: `recording_type` を持つファイルは名前が変わるため、旧名で保存済みのものは既存と認識されず再ダウンロードされる。
+- 残課題: AI 要約フォールバックの JSON は `.part` を経由せず直接書き込む。5xx での再試行そのもののテストは未追加（待機時間が長いため）。
+
+### Phase 2（2026-12-13 完了）
+
+- 検証: fmt / clippy / `cargo test --all-features`（133 件）がすべて成功。テストは実環境の `%APPDATA%\ZoomVideoMover` と `./config.toml` に触れない。
+- 設定・鍵・トークンの保存先: `dirs::config_dir()/ZoomVideoMover`（`config.toml`、`encryption.key`、`auth_token.encrypted`）。旧 `./config.toml` は初回にコピーされ、削除はされない。
+- client secret は `client_secret_encrypted` として暗号化保存。旧形式の平文も読み込め、読み込み時に暗号化形式で書き直す。
+- 実機での確認が必要（Zoom アカウントが必要なため未検証）:
+  1. Bearer ヘッダーでのダウンロードが成功する（401/403 にならない）
+  2. リダイレクト URL 全体の貼り付け、コードのみの貼り付けの両方でサインインできる
+  3. スコープ `recording:read user:read meeting:read` が受理され、AI 要約が取得できる
+  4. 1 時間を超える利用で自動更新される
+  5. 再起動後に再認証なしでサインイン状態が復元される
+  6. 初回読み込みで設定が移行され、移行先に平文のシークレットが残らない
+  7. 「認証リセット」で `auth_token.encrypted` が削除される
+- 残課題: Windows 以外は未ビルド。Windows 以外では鍵が永続化されず、再起動のたびにシークレット再入力と再サインインが必要。保存済みセッションは client ID と紐付いていない。

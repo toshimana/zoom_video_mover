@@ -308,39 +308,230 @@ pub fn parse_datetime(datetime_str: &str) -> DateTime<Utc> {
         .with_timezone(&chrono::Utc)
 }
 
-// Config構造体（設定ファイル読み書き用）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 旧バージョンが使用していた設定ファイルパス（カレントディレクトリ相対）
+pub const LEGACY_CONFIG_PATH: &str = "config.toml";
+
+/// アプリケーションのユーザーデータディレクトリ（`<config_dir>/ZoomVideoMover`）を返す
+///
+/// 設定ファイル・暗号化キー・暗号化トークンを保存する。
+///
+/// # 事後条件
+/// - OSのユーザー設定ディレクトリが取得できれば `Some(<config_dir>/ZoomVideoMover)`
+/// - 取得できなければ None
+///
+/// # 不変条件
+/// - ファイルシステムは変更しない
+pub fn default_app_data_dir() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("ZoomVideoMover"))
+}
+
+/// 既定の設定ファイルパス（`<config_dir>/ZoomVideoMover/config.toml`）を返す
+///
+/// # 事後条件
+/// - [`default_app_data_dir`] が取得できれば `Some(<dir>/config.toml)`、できなければ None
+pub fn default_config_path() -> Option<std::path::PathBuf> {
+    default_app_data_dir().map(|dir| dir.join("config.toml"))
+}
+
+/// 旧設定ファイル（カレントディレクトリの config.toml）を新しい場所へ移行する
+///
+/// # 副作用
+/// - 移行が必要な場合、`target` の親ディレクトリを作成し `legacy` を `target` にコピーする
+/// - `legacy` は削除・変更しない（ユーザーファイルを消さない）
+///
+/// # 事前条件
+/// - なし
+///
+/// # 事後条件
+/// - `target` が存在せず `legacy` が通常ファイルの場合: コピーして `Ok(true)`
+/// - それ以外: 何もせず `Ok(false)`
+pub fn migrate_legacy_config(
+    legacy: &std::path::Path,
+    target: &std::path::Path,
+) -> std::io::Result<bool> {
+    if target.exists() || !legacy.is_file() {
+        return Ok(false);
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::copy(legacy, target)?;
+    debug_assert!(legacy.exists(), "legacy config must be left in place");
+    Ok(true)
+}
+
+/// 設定（メモリ上は復号済み）
+///
+/// ディスク上では client_secret を暗号化して保存する（[`Config::save_to_file`]）。
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub client_id: String,
     pub client_secret: String,
     pub redirect_uri: Option<String>,
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"***REDACTED***")
+            .field("redirect_uri", &self.redirect_uri)
+            .finish()
+    }
+}
+
+/// 設定ファイルのディスク上の表現
+///
+/// - 新形式: `client_secret_encrypted` = base64(JSON(EncryptedData))（AES-256-GCM、キーはDPAPI保護）
+/// - 旧形式: `client_secret` = 平文（読み込みのみ対応。読み込み時に新形式へ書き換える）
+#[derive(Serialize, Deserialize)]
+struct StoredConfig {
+    client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret_encrypted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redirect_uri: Option<String>,
+}
+
 impl Config {
+    /// 設定ファイルと同じディレクトリのキーを使う暗号化コンポーネントを初期化する
+    fn crypto_for(path: &str) -> AppResult<components::crypto::CryptoComponent> {
+        let dir = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut crypto = components::crypto::CryptoComponent::with_storage_dir(dir);
+        crypto.initialize_master_key_blocking()?;
+        Ok(crypto)
+    }
+
+    /// 設定ファイルを読み込む
+    ///
+    /// # 副作用
+    /// - ファイル読み込み、暗号化キーの読み込み（存在しなければ作成）
+    /// - 平文の client_secret を含む旧形式ファイルの場合、暗号化形式で上書き保存する
+    ///   （失敗しても読み込み自体は成功させる）
+    ///
+    /// # 事後条件
+    /// - 成功時: client_secret は復号済みの平文
+    /// - 平文 `client_secret` がある場合はそれを優先する（手編集を尊重）
+    /// - 暗号化された secret を復号できない場合は client_secret を空にして警告ログを出す
+    /// - 読み込み・TOMLパースに失敗した場合はファイルを変更せずエラーを返す
     pub fn load_from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        use std::fs;
-        let content = fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&content)?;
+        let content = std::fs::read_to_string(path)?;
+        let stored: StoredConfig = toml::from_str(&content)?;
+
+        let (client_secret, plaintext_on_disk) = match (
+            stored.client_secret,
+            stored.client_secret_encrypted,
+        ) {
+            (Some(plain), _) => (plain, true),
+            (None, Some(encrypted)) => match Self::decrypt_secret(path, &encrypted) {
+                Ok(secret) => (secret, false),
+                Err(e) => {
+                    log::warn!(
+                            "Stored client secret could not be decrypted ({}); please re-enter it and save",
+                            e
+                        );
+                    (String::new(), false)
+                }
+            },
+            (None, None) => (String::new(), false),
+        };
+
+        let config = Config {
+            client_id: stored.client_id,
+            client_secret,
+            redirect_uri: stored.redirect_uri,
+        };
+
+        if plaintext_on_disk {
+            match config.save_to_file(path) {
+                Ok(()) => log::info!("Plain-text client secret re-saved in encrypted form"),
+                Err(e) => log::warn!("Failed to re-save config with encrypted secret: {}", e),
+            }
+        }
+
         Ok(config)
     }
 
+    /// base64(JSON(EncryptedData)) を復号する
+    fn decrypt_secret(path: &str, encoded: &str) -> AppResult<String> {
+        use base64::Engine as _;
+        let json = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|e| AppError::serialization("Invalid encrypted secret encoding", Some(e)))?;
+        let json = String::from_utf8(json)
+            .map_err(|e| AppError::serialization("Invalid encrypted secret encoding", Some(e)))?;
+        let secret = Self::crypto_for(path)?.decrypt_from_json(&json)?;
+        let secret = secret
+            .expose_secret_string()
+            .map_err(|e| AppError::serialization("Decrypted secret is not valid UTF-8", Some(e)))?
+            .to_string();
+        Ok(secret)
+    }
+
+    /// サンプル設定ファイルを作成する
+    ///
+    /// # 副作用
+    /// - 親ディレクトリを作成し、プレースホルダ値の設定ファイルを書き込む
+    ///   （プレースホルダは秘密ではないため平文。ユーザーが手編集した値は次回読み込み時に暗号化される）
     pub fn create_sample_file(path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        use std::fs;
-        let sample_config = Config {
+        let sample_config = StoredConfig {
             client_id: "your_zoom_client_id".to_string(),
-            client_secret: "your_zoom_client_secret".to_string(),
+            client_secret: Some("your_zoom_client_secret".to_string()),
+            client_secret_encrypted: None,
             redirect_uri: Some("http://localhost:8080/callback".to_string()),
         };
         let content = toml::to_string_pretty(&sample_config)?;
-        fs::write(path, content)?;
+        Self::write_file(path, &content)?;
         Ok(())
     }
 
+    /// 設定ファイルを保存する（client_secret は暗号化）
+    ///
+    /// # 副作用
+    /// - 親ディレクトリの作成、暗号化キーの読み込み/作成、一時ファイル経由の置き換え書き込み
+    ///
+    /// # 事後条件
+    /// - 成功時: ファイルに平文の client_secret は含まれない
+    /// - 暗号化に失敗した場合は平文で保存せずエラーを返す
     pub fn save_to_file(&self, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        use std::fs;
-        let content = toml::to_string_pretty(self)?;
-        fs::write(path, content)?;
+        let client_secret_encrypted = if self.client_secret.is_empty() {
+            None
+        } else {
+            use base64::Engine as _;
+            let crypto = Self::crypto_for(path)?;
+            let json = crypto.encrypt_to_json(&components::crypto::SecretData::from_string(
+                self.client_secret.clone(),
+            ))?;
+            Some(base64::engine::general_purpose::STANDARD.encode(json))
+        };
+        let stored = StoredConfig {
+            client_id: self.client_id.clone(),
+            client_secret: None,
+            client_secret_encrypted,
+            redirect_uri: self.redirect_uri.clone(),
+        };
+        let content = toml::to_string_pretty(&stored)?;
+        Self::write_file(path, &content)?;
         Ok(())
+    }
+
+    /// 親ディレクトリを作成し、一時ファイルに書いてから置き換える
+    fn write_file(path: &str, content: &str) -> std::io::Result<()> {
+        let path = std::path::Path::new(path);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        std::fs::write(&tmp, content)?;
+        std::fs::rename(&tmp, path)
     }
 }
 
@@ -546,5 +737,97 @@ mod tests {
         assert_eq!(truncate_at_char_boundary(s, 4), "日");
         assert_eq!(truncate_at_char_boundary(s, 2), "");
         assert_eq!(truncate_at_char_boundary("abc", 10), "abc");
+    }
+
+    /// 新バージョンで保存した設定ファイルに平文の client_secret が残らず、読み戻せること
+    /// （非Windowsではキーが永続化されないためWindowsのみ）
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_config_roundtrip_does_not_store_plain_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let path_str = path.to_str().unwrap();
+        let config = Config {
+            client_id: "my-client".to_string(),
+            client_secret: "SUPER_SECRET_VALUE_123".to_string(),
+            redirect_uri: Some("http://localhost:8080/callback".to_string()),
+        };
+        config.save_to_file(path_str).unwrap();
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("SUPER_SECRET_VALUE_123"), "{}", on_disk);
+        assert!(on_disk.contains("client_secret_encrypted"));
+        assert!(!on_disk.contains("\nclient_secret ="));
+        assert!(dir.path().join("encryption.key").exists());
+
+        let loaded = Config::load_from_file(path_str).unwrap();
+        assert_eq!(loaded.client_id, "my-client");
+        assert_eq!(loaded.client_secret, "SUPER_SECRET_VALUE_123");
+        assert!(!format!("{:?}", loaded).contains("SUPER_SECRET_VALUE_123"));
+    }
+
+    /// 旧形式（平文 client_secret）の設定ファイルを読み込めて、読み込み後は暗号化形式になること
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_old_plaintext_config_loads_and_is_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "client_id = \"old-id\"\nclient_secret = \"OLD_PLAIN_SECRET\"\nredirect_uri = \"http://localhost:8080/callback\"\n",
+        )
+        .unwrap();
+
+        let loaded = Config::load_from_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.client_id, "old-id");
+        assert_eq!(loaded.client_secret, "OLD_PLAIN_SECRET");
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("OLD_PLAIN_SECRET"), "{}", on_disk);
+        let reloaded = Config::load_from_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(reloaded.client_secret, "OLD_PLAIN_SECRET");
+    }
+
+    /// 旧形式ファイルは（暗号化できない環境でも）読み込みは成功すること
+    #[test]
+    fn test_old_plaintext_config_without_redirect_uri_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "client_id = \"id\"\nclient_secret = \"plain\"\n").unwrap();
+        let loaded = Config::load_from_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.client_id, "id");
+        assert_eq!(loaded.client_secret, "plain");
+        assert_eq!(loaded.redirect_uri, None);
+    }
+
+    /// ./config.toml からの移行はコピーのみで、旧ファイルを削除・変更しないこと
+    #[test]
+    fn test_migrate_legacy_config_copies_without_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("config.toml");
+        let target = dir
+            .path()
+            .join("appdata")
+            .join("ZoomVideoMover")
+            .join("config.toml");
+        let original = b"client_id = \"a\"\nclient_secret = \"b\"\n";
+        std::fs::write(&legacy, original).unwrap();
+
+        assert!(migrate_legacy_config(&legacy, &target).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), original.to_vec());
+        assert_eq!(std::fs::read(&legacy).unwrap(), original.to_vec());
+
+        // 既に新しい場所にある場合は何もしない
+        std::fs::write(&target, b"client_id = \"new\"\n").unwrap();
+        assert!(!migrate_legacy_config(&legacy, &target).unwrap());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"client_id = \"new\"\n".to_vec()
+        );
+
+        // 旧ファイルがなければ何もしない
+        let other_target = dir.path().join("other").join("config.toml");
+        assert!(!migrate_legacy_config(&dir.path().join("missing.toml"), &other_target).unwrap());
+        assert!(!other_target.exists());
     }
 }

@@ -167,7 +167,7 @@ impl IntegrationComponent {
         // トークン交換
         let token = self
             .auth_component
-            .exchange_code_for_token(auth_code, &state_id)
+            .exchange_code_for_token(auth_code, &state_id, None)
             .await?;
 
         // APIコンポーネントにトークンを設定

@@ -86,12 +86,37 @@ impl fmt::Debug for SecretData {
 pub struct CryptoComponent {
     /// マスターキー（Windows DPAPI保護下）
     master_key: Option<Key<Aes256Gcm>>,
+    /// キーファイルを保存するディレクトリ（None の場合は既定のユーザーデータディレクトリ）
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    storage_dir: Option<PathBuf>,
 }
 
 impl CryptoComponent {
-    /// 新しい暗号化コンポーネントを作成
+    /// 新しい暗号化コンポーネントを作成（キーは既定のユーザーデータディレクトリに保存）
+    ///
+    /// # 事後条件
+    /// - マスターキー未初期化のインスタンスが返される
     pub fn new() -> Self {
-        Self { master_key: None }
+        Self {
+            master_key: None,
+            storage_dir: None,
+        }
+    }
+
+    /// キー保存ディレクトリを指定して暗号化コンポーネントを作成
+    ///
+    /// テストではtempdirを渡し、実ユーザーの %APPDATA% に触れないようにする。
+    ///
+    /// # 事前条件
+    /// - storage_dir は書き込み可能なディレクトリ（存在しない場合は初期化時に作成される）
+    ///
+    /// # 事後条件
+    /// - キーファイルは `<storage_dir>/encryption.key` に保存される
+    pub fn with_storage_dir(storage_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            master_key: None,
+            storage_dir: Some(storage_dir.into()),
+        }
     }
 
     /// マスターキーを初期化
@@ -108,30 +133,47 @@ impl CryptoComponent {
     /// - マスターキーが初期化される
     /// - DPAPIでキーが保護される（Windows）
     pub async fn initialize_master_key(&mut self) -> AppResult<()> {
+        self.initialize_master_key_blocking()
+    }
+
+    /// マスターキーを初期化する（同期版）
+    ///
+    /// 非同期ランタイム外（GUIスレッドでの設定ファイル読み書き等）から使用する。
+    ///
+    /// # 副作用
+    /// - Windows: `<storage_dir>/encryption.key` の読み込み、または新規作成
+    ///
+    /// # 事前条件
+    /// - Windows環境またはフォールバック環境
+    ///
+    /// # 事後条件
+    /// - 成功時: マスターキーが初期化される
+    /// - 既存キーファイルが存在する場合は必ずそれを使用する（並行初期化でも上書きしない）
+    pub fn initialize_master_key_blocking(&mut self) -> AppResult<()> {
         log::info!("Initializing master encryption key");
 
         // Windows DPAPI使用時の実装
         #[cfg(target_os = "windows")]
         {
-            self.initialize_master_key_windows().await
+            self.initialize_master_key_windows()
         }
 
         // 非Windows環境のフォールバック実装
         #[cfg(not(target_os = "windows"))]
         {
-            self.initialize_master_key_generic().await
+            self.initialize_master_key_generic()
         }
     }
 
     /// Windows DPAPI使用のマスターキー初期化
     #[cfg(target_os = "windows")]
-    async fn initialize_master_key_windows(&mut self) -> AppResult<()> {
+    fn initialize_master_key_windows(&mut self) -> AppResult<()> {
         // キー保存パス
-        let key_path = Self::get_key_storage_path()?;
+        let key_path = self.get_key_storage_path()?;
 
         // 既存キーの読み込み試行
         if key_path.exists() {
-            match self.load_master_key_from_dpapi(&key_path).await {
+            match self.load_master_key_from_dpapi(&key_path) {
                 Ok(key) => {
                     self.master_key = Some(key);
                     log::info!("Master key loaded from DPAPI storage");
@@ -139,25 +181,37 @@ impl CryptoComponent {
                 }
                 Err(e) => {
                     log::warn!("Failed to load existing key from DPAPI: {:?}", e);
-                    // 失敗時は新規キー生成にフォールスルー
+                    // 破損等で読めない既存キーは新規キーで置き換える（従来動作）
+                    let new_key = Aes256Gcm::generate_key(OsRng);
+                    self.save_master_key_with_dpapi(&key_path, &new_key, true)?;
+                    self.master_key = Some(new_key);
+                    log::info!("Unreadable master key replaced with a new DPAPI-protected key");
+                    return Ok(());
                 }
             }
         }
 
-        // 新規キー生成
+        // 新規キー生成（既存ファイルは上書きしない）
         let new_key = Aes256Gcm::generate_key(OsRng);
-
-        // DPAPIで暗号化して保存
-        self.save_master_key_with_dpapi(&key_path, &new_key).await?;
-
-        self.master_key = Some(new_key);
-        log::info!("New master key generated and saved with DPAPI protection");
-        Ok(())
+        match self.save_master_key_with_dpapi(&key_path, &new_key, false) {
+            Ok(()) => {
+                self.master_key = Some(new_key);
+                log::info!("New master key generated and saved with DPAPI protection");
+                Ok(())
+            }
+            Err(e) if key_path.exists() => {
+                // 並行して別のインスタンスがキーを作成した場合はそちらを使う
+                log::info!("Master key was created concurrently, loading it: {:?}", e);
+                self.master_key = Some(self.load_master_key_from_dpapi(&key_path)?);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// 汎用実装のマスターキー初期化
     #[cfg(not(target_os = "windows"))]
-    async fn initialize_master_key_generic(&mut self) -> AppResult<()> {
+    fn initialize_master_key_generic(&mut self) -> AppResult<()> {
         log::warn!("Running on non-Windows platform - using generic key storage");
 
         // WARNING: この実装はWindows DPAPI相当の保護を提供しない
@@ -172,10 +226,7 @@ impl CryptoComponent {
 
     /// Windows DPAPI使用のキー読み込み
     #[cfg(target_os = "windows")]
-    async fn load_master_key_from_dpapi(
-        &self,
-        key_path: &std::path::Path,
-    ) -> AppResult<Key<Aes256Gcm>> {
+    fn load_master_key_from_dpapi(&self, key_path: &std::path::Path) -> AppResult<Key<Aes256Gcm>> {
         use std::fs;
 
         // DPAPI暗号化されたキーデータを読み込み
@@ -198,13 +249,17 @@ impl CryptoComponent {
     }
 
     /// Windows DPAPI使用のキー保存
+    ///
+    /// `overwrite` が false の場合、既存ファイルがあれば上書きせずエラーを返す。
     #[cfg(target_os = "windows")]
-    async fn save_master_key_with_dpapi(
+    fn save_master_key_with_dpapi(
         &self,
         key_path: &std::path::Path,
         key: &Key<Aes256Gcm>,
+        overwrite: bool,
     ) -> AppResult<()> {
         use std::fs;
+        use std::io::Write;
 
         // DPAPIで暗号化
         let encrypted_key_data = Self::dpapi_encrypt(key.as_slice())?;
@@ -216,42 +271,38 @@ impl CryptoComponent {
         }
 
         // 暗号化されたキーを保存
-        fs::write(key_path, encrypted_key_data)
-            .map_err(|e| AppError::file_system("Failed to save encrypted key", Some(e)))?;
+        if overwrite {
+            fs::write(key_path, encrypted_key_data)
+                .map_err(|e| AppError::file_system("Failed to save encrypted key", Some(e)))?;
+        } else {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(key_path)
+                .map_err(|e| {
+                    AppError::file_system("Failed to create encrypted key file", Some(e))
+                })?;
+            file.write_all(&encrypted_key_data)
+                .map_err(|e| AppError::file_system("Failed to save encrypted key", Some(e)))?;
+        }
 
         log::info!("Master key saved with DPAPI protection: {:?}", key_path);
         Ok(())
     }
 
-    /// キー保存パスを取得
-    fn get_key_storage_path() -> AppResult<PathBuf> {
-        // Windows: %APPDATA%\ZoomVideoMover\encryption.key
-        #[cfg(target_os = "windows")]
-        {
-            let mut path = dirs::config_dir().ok_or_else(|| {
+    /// キー保存パスを取得（`<storage_dir>/encryption.key`）
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn get_key_storage_path(&self) -> AppResult<PathBuf> {
+        let dir = match &self.storage_dir {
+            Some(dir) => dir.clone(),
+            None => crate::default_app_data_dir().ok_or_else(|| {
                 AppError::file_system(
                     "Could not determine config directory",
                     None::<std::io::Error>,
                 )
-            })?;
-            path.push("ZoomVideoMover");
-            path.push("encryption.key");
-            Ok(path)
-        }
-
-        // Unix-like: ~/.config/zoom-video-mover/encryption.key
-        #[cfg(not(target_os = "windows"))]
-        {
-            let mut path = dirs::config_dir().ok_or_else(|| {
-                AppError::file_system(
-                    "Could not determine config directory",
-                    None::<std::io::Error>,
-                )
-            })?;
-            path.push("zoom-video-mover");
-            path.push("encryption.key");
-            Ok(path)
-        }
+            })?,
+        };
+        Ok(dir.join("encryption.key"))
     }
 
     /// Windows DPAPI暗号化
@@ -502,7 +553,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_encryption_roundtrip() {
-        let mut crypto = CryptoComponent::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut crypto = CryptoComponent::with_storage_dir(dir.path());
         assert!(crypto.initialize_master_key().await.is_ok());
 
         let test_data = SecretData::from_string("sensitive test data".to_string());
@@ -522,7 +574,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_json_roundtrip() {
-        let mut crypto = CryptoComponent::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut crypto = CryptoComponent::with_storage_dir(dir.path());
         assert!(crypto.initialize_master_key().await.is_ok());
 
         let test_data = SecretData::from_string("JSON serialization test".to_string());
@@ -541,7 +594,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_tampered_data_detection() {
-        let mut crypto = CryptoComponent::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut crypto = CryptoComponent::with_storage_dir(dir.path());
         assert!(crypto.initialize_master_key().await.is_ok());
 
         let test_data = SecretData::from_string("tamper detection test".to_string());
@@ -555,5 +609,23 @@ mod tests {
         // 復号化失敗を確認（認証タグ検証失敗）
         let result = crypto.decrypt(&encrypted);
         assert!(result.is_err());
+    }
+
+    /// 同じディレクトリのキーは再利用され、別インスタンスでも復号できること（Windowsのみ永続化）
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_master_key_persisted_in_storage_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = CryptoComponent::with_storage_dir(dir.path());
+        first.initialize_master_key_blocking().unwrap();
+        assert!(dir.path().join("encryption.key").exists());
+        let json = first
+            .encrypt_to_json(&SecretData::from_string("persisted".to_string()))
+            .unwrap();
+
+        let mut second = CryptoComponent::with_storage_dir(dir.path());
+        second.initialize_master_key_blocking().unwrap();
+        let decrypted = second.decrypt_from_json(&json).unwrap();
+        assert_eq!(decrypted.expose_secret_string().unwrap(), "persisted");
     }
 }

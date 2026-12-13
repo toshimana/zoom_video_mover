@@ -1,4 +1,5 @@
 use crate::components::api::RecordingSearchResponse;
+use crate::components::auth::TokenProvider;
 use crate::services_impl::AppServices;
 use crate::Config;
 use chrono::{Datelike, Local};
@@ -155,7 +156,10 @@ fn error_card_frame() -> egui::Frame {
 #[derive(Debug)]
 pub enum AppMessage {
     AuthUrlGenerated(String),
-    AuthComplete(String),
+    /// 認証完了（トークンは自動更新される認証セッション経由で取得する）
+    AuthComplete(Arc<dyn TokenProvider>),
+    /// 保存済みトークンからの認証セッション復元
+    SessionRestored(Arc<dyn TokenProvider>),
     RecordingsLoaded(RecordingSearchResponse),
     DownloadProgress(String),
     DownloadComplete(Vec<String>),
@@ -194,7 +198,8 @@ pub struct ZoomDownloaderApp {
     is_searching: bool,
     is_download_paused: bool,
     download_can_resume: bool,
-    access_token: Option<String>,
+    /// 認証セッション（API呼び出し・ダウンロードは都度ここから有効なトークンを取得する）
+    auth_session: Option<Arc<dyn TokenProvider>>,
 
     // Recordings Data
     recordings: Option<RecordingSearchResponse>,
@@ -265,7 +270,7 @@ impl Default for ZoomDownloaderApp {
             is_searching: false,
             is_download_paused: false,
             download_can_resume: false,
-            access_token: None,
+            auth_session: None,
             recordings: None,
             selected_recordings: std::collections::HashSet::new(),
             status_message: "Ready".to_string(),
@@ -364,7 +369,7 @@ impl ZoomDownloaderApp {
         ));
         log_content.push_str(&format!(
             "Access Token Present: {}\n",
-            self.access_token.is_some()
+            self.auth_session.is_some()
         ));
         log_content.push_str(&format!(
             "Selected Recordings: {}\n",
@@ -439,11 +444,23 @@ impl ZoomDownloaderApp {
                         "Auth URL generated. Please complete authentication in browser."
                             .to_string();
                 }
-                AppMessage::AuthComplete(token) => {
-                    self.access_token = Some(token);
+                AppMessage::AuthComplete(session) => {
+                    self.auth_session = Some(session);
                     self.is_authenticating = false;
+                    self.auth_code.clear();
                     self.current_screen = AppScreen::Recordings;
                     self.status_message = "Authentication completed.".to_string();
+                }
+                AppMessage::SessionRestored(session) => {
+                    if self.auth_session.is_none() && !self.is_authenticating {
+                        self.auth_session = Some(session);
+                        self.status_message = "Signed in using the saved session.".to_string();
+                        self.add_log_entry(
+                            LogLevel::Info,
+                            "Saved authentication session restored".to_string(),
+                            None,
+                        );
+                    }
                 }
                 AppMessage::RecordingsLoaded(recordings) => {
                     self.recordings = Some(recordings);
@@ -552,7 +569,7 @@ impl ZoomDownloaderApp {
                         (
                             "録画リスト",
                             AppScreen::Recordings,
-                            self.access_token.is_some(),
+                            self.auth_session.is_some(),
                         ),
                         ("ダウンロード", AppScreen::Progress, self.is_downloading),
                     ];
@@ -771,7 +788,7 @@ impl ZoomDownloaderApp {
 
         // 認証状態バッジ
         card_frame().show(ui, |ui| {
-            let (badge_text, badge_bg, badge_fg) = if self.access_token.is_some() {
+            let (badge_text, badge_bg, badge_fg) = if self.auth_session.is_some() {
                 ("Authenticated", SUCCESS_BG, SUCCESS_TEXT)
             } else if self.is_authenticating {
                 ("Waiting for Code", WARNING_BG, WARNING_TEXT)
@@ -793,7 +810,7 @@ impl ZoomDownloaderApp {
 
             ui.add_space(12.0);
 
-            if self.access_token.is_none() {
+            if self.auth_session.is_none() {
                 if !self.is_authenticating {
                     // AU001: 認証開始ボタン
                     let btn =
@@ -813,10 +830,7 @@ impl ZoomDownloaderApp {
                 let btn =
                     egui::Button::new("Reset Authentication").rounding(egui::Rounding::same(8.0));
                 if ui.add(btn).clicked() {
-                    self.access_token = None;
-                    self.auth_url = None;
-                    self.auth_code.clear();
-                    self.is_authenticating = false;
+                    self.sign_out();
                 }
             }
         });
@@ -855,9 +869,10 @@ impl ZoomDownloaderApp {
 
             ui.add_space(12.0);
 
-            // AU005: 認証コード入力
+            // AU005: 認証コード入力（リダイレクト先URL全体の貼り付けも可）
             ui.add(egui::Label::new(
-                egui::RichText::new("Authorization Code").color(TEXT_SECONDARY),
+                egui::RichText::new("Authorization Code (or the full redirect URL)")
+                    .color(TEXT_SECONDARY),
             ));
             ui.add_sized(
                 [ui.available_width(), 30.0],
@@ -1348,11 +1363,11 @@ impl ZoomDownloaderApp {
             _ => {} // OK
         }
 
-        if let Some(access_token) = &self.access_token {
+        if let Some(session) = &self.auth_session {
             self.is_searching = true;
             self.status_message = "録画を検索中...".to_string();
 
-            let access_token = access_token.clone();
+            let session = Arc::clone(session);
             let from_date = self.from_date.clone();
             let to_date = self.to_date.clone();
             let sender = self.sender.clone();
@@ -1360,7 +1375,7 @@ impl ZoomDownloaderApp {
 
             thread::spawn(move || {
                 match recording_service.get_recordings(
-                    &access_token,
+                    session,
                     "me",
                     &from_date,
                     &to_date,
@@ -1380,9 +1395,52 @@ impl ZoomDownloaderApp {
         }
     }
 
+    /// 設定ファイルのパス（`<config_dir>/ZoomVideoMover/config.toml`、取得できなければ ./config.toml）
+    fn config_path() -> String {
+        crate::default_config_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| crate::LEGACY_CONFIG_PATH.to_string())
+    }
+
     /// 設定ファイルを読み込み、GUI状態を更新する（サービス経由）
+    ///
+    /// # 副作用
+    /// - 新しい場所に設定がなく ./config.toml がある場合はコピーして移行する（旧ファイルは残す）
+    ///
+    /// # 事後条件
+    /// - 移行した場合は旧ファイル削除を促すメッセージがステータス・ログに表示される
     fn load_config(&mut self) {
-        self.load_config_from("config.toml");
+        let path = Self::config_path();
+        let migrated = if path != crate::LEGACY_CONFIG_PATH {
+            match self
+                .services
+                .config_service
+                .migrate_legacy_config(crate::LEGACY_CONFIG_PATH, &path)
+            {
+                Ok(migrated) => migrated,
+                Err(e) => {
+                    self.add_log_entry(
+                        LogLevel::Warning,
+                        format!("Failed to migrate ./config.toml to {}: {}", path, e),
+                        None,
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        self.load_config_from(&path);
+
+        if migrated {
+            let message = format!(
+                "Settings were migrated from ./config.toml to {}. The old file ./config.toml still contains the client secret in plain text and can be deleted.",
+                path
+            );
+            self.status_message = format!("{} {}", self.status_message, message);
+            self.add_log_entry(LogLevel::Warning, message, None);
+        }
     }
 
     /// 指定パスの設定ファイルを読み込み、GUI状態を更新する（サービス経由）
@@ -1402,6 +1460,7 @@ impl ZoomDownloaderApp {
                 self.client_secret = config.client_secret;
                 self.config_loaded = true;
                 self.status_message = "Configuration loaded".to_string();
+                self.restore_session();
             }
             Err(e) => {
                 let not_found = e
@@ -1450,7 +1509,7 @@ impl ZoomDownloaderApp {
         match self
             .services
             .config_service
-            .save_config(&config, "config.toml")
+            .save_config(&config, &Self::config_path())
         {
             Ok(_) => {
                 self.status_message = "Configuration saved".to_string();
@@ -1494,6 +1553,55 @@ impl ZoomDownloaderApp {
         );
     }
 
+    /// 保存済みトークンから認証セッションを復元する（サービス経由・バックグラウンド）
+    ///
+    /// # 副作用
+    /// - 別スレッドで保存済みトークンを読み込み、あれば SessionRestored を送信する
+    ///
+    /// # 事後条件
+    /// - 未認証かつ資格情報が入力済みの場合のみ復元を試みる。失敗はログのみ（画面遷移しない）
+    fn restore_session(&mut self) {
+        if self.auth_session.is_some()
+            || self.is_authenticating
+            || self.client_id.is_empty()
+            || self.client_secret.is_empty()
+        {
+            return;
+        }
+        let client_id = self.client_id.clone();
+        let client_secret = self.client_secret.clone();
+        let sender = self.sender.clone();
+        let auth_service = Arc::clone(&self.services.auth_service);
+
+        thread::spawn(
+            move || match auth_service.restore_session(&client_id, &client_secret) {
+                Ok(Some(session)) => {
+                    let _ = sender.send(AppMessage::SessionRestored(session));
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!("Failed to restore saved session: {}", e),
+            },
+        );
+    }
+
+    /// サインアウト（保存済みトークンを削除し、認証状態をリセット）
+    ///
+    /// # 事後条件
+    /// - auth_session / auth_url / auth_code がクリアされる
+    fn sign_out(&mut self) {
+        if let Err(e) = self.services.auth_service.sign_out() {
+            self.add_log_entry(
+                LogLevel::Warning,
+                format!("Failed to delete saved session: {}", e),
+                None,
+            );
+        }
+        self.auth_session = None;
+        self.auth_url = None;
+        self.auth_code.clear();
+        self.is_authenticating = false;
+    }
+
     /// 認証完了（サービス経由）
     fn complete_authentication(&mut self) {
         let client_id = self.client_id.clone();
@@ -1504,8 +1612,8 @@ impl ZoomDownloaderApp {
 
         thread::spawn(move || {
             match auth_service.exchange_code_for_token(&client_id, &client_secret, &auth_code) {
-                Ok(token) => {
-                    let _ = sender.send(AppMessage::AuthComplete(token));
+                Ok(session) => {
+                    let _ = sender.send(AppMessage::AuthComplete(session));
                 }
                 Err(e) => {
                     let _ =
@@ -1517,11 +1625,11 @@ impl ZoomDownloaderApp {
 
     /// ダウンロード開始（サービス経由）
     fn start_download(&mut self) {
-        if let (Some(access_token), Some(recordings)) = (&self.access_token, &self.recordings) {
+        if let (Some(session), Some(recordings)) = (&self.auth_session, &self.recordings) {
             self.is_downloading = true;
             self.download_progress.clear();
 
-            let access_token = access_token.clone();
+            let session = Arc::clone(session);
             let recordings = recordings.clone();
             let output_dir = self.output_dir.clone();
             let selected: Vec<String> = self.selected_recordings.iter().cloned().collect();
@@ -1530,7 +1638,7 @@ impl ZoomDownloaderApp {
 
             thread::spawn(move || {
                 match download_service.download_files(
-                    &access_token,
+                    session,
                     &recordings,
                     &selected,
                     &output_dir,
@@ -1544,70 +1652,6 @@ impl ZoomDownloaderApp {
             });
         }
     }
-}
-
-/// 認証URL生成の非同期実装（services_implから呼ばれる）
-pub(crate) async fn generate_auth_url_async(
-    client_id: &str,
-    client_secret: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    use oauth2::{
-        basic::BasicClient, AuthUrl, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge,
-        RedirectUrl, Scope, TokenUrl,
-    };
-
-    let oauth_client = BasicClient::new(
-        ClientId::new(client_id.to_string()),
-        Some(ClientSecret::new(client_secret.to_string())),
-        AuthUrl::new("https://zoom.us/oauth/authorize".to_string())?,
-        Some(TokenUrl::new("https://zoom.us/oauth/token".to_string())?),
-    )
-    .set_redirect_uri(RedirectUrl::new(
-        "http://localhost:8080/callback".to_string(),
-    )?);
-
-    let (pkce_challenge, _pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-
-    let (auth_url, _csrf_token) = oauth_client
-        .authorize_url(CsrfToken::new_random)
-        .add_scope(Scope::new("recording:read".to_string()))
-        .add_scope(Scope::new("user:read".to_string()))
-        .set_pkce_challenge(pkce_challenge)
-        .url();
-
-    Ok(auth_url.to_string())
-}
-
-/// トークン交換の非同期実装（services_implから呼ばれる）
-pub(crate) async fn exchange_code_for_token_async(
-    client_id: &str,
-    client_secret: &str,
-    auth_code: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    use oauth2::{
-        basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, RedirectUrl,
-        TokenResponse, TokenUrl,
-    };
-
-    let oauth_client = BasicClient::new(
-        ClientId::new(client_id.to_string()),
-        Some(ClientSecret::new(client_secret.to_string())),
-        AuthUrl::new("https://zoom.us/oauth/authorize".to_string())?,
-        Some(TokenUrl::new("https://zoom.us/oauth/token".to_string())?),
-    )
-    .set_redirect_uri(RedirectUrl::new(
-        "http://localhost:8080/callback".to_string(),
-    )?);
-
-    let (_, pkce_verifier) = oauth2::PkceCodeChallenge::new_random_sha256();
-
-    let token_result = oauth_client
-        .exchange_code(AuthorizationCode::new(auth_code.to_string()))
-        .set_pkce_verifier(pkce_verifier)
-        .request_async(oauth2::reqwest::async_http_client)
-        .await?;
-
-    Ok(token_result.access_token().secret().to_string())
 }
 
 // テスト用アクセサ・ファクトリ
@@ -1630,7 +1674,7 @@ impl ZoomDownloaderApp {
             is_searching: false,
             is_download_paused: false,
             download_can_resume: false,
-            access_token: None,
+            auth_session: None,
             recordings: None,
             selected_recordings: std::collections::HashSet::new(),
             status_message: "Ready".to_string(),
@@ -1670,8 +1714,8 @@ impl ZoomDownloaderApp {
         self.is_download_paused
     }
 
-    pub fn access_token(&self) -> &Option<String> {
-        &self.access_token
+    pub fn is_authenticated(&self) -> bool {
+        self.auth_session.is_some()
     }
 
     pub fn config_loaded(&self) -> bool {
@@ -1703,8 +1747,8 @@ impl ZoomDownloaderApp {
         self.config_loaded = v;
     }
 
-    pub fn set_access_token(&mut self, v: Option<String>) {
-        self.access_token = v;
+    pub fn set_auth_session(&mut self, v: Option<Arc<dyn TokenProvider>>) {
+        self.auth_session = v;
     }
 
     pub fn set_is_downloading(&mut self, v: bool) {

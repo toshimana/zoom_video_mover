@@ -1,4 +1,4 @@
-use super::helpers::create_test_app;
+use super::helpers::{create_test_app, test_session};
 /// 状態遷移テスト
 ///
 /// mpscチャネル経由でAppMessageを送信し、
@@ -25,14 +25,16 @@ fn st001_auth_url_generated_sets_state() {
 #[test]
 fn st002_auth_complete_sets_token_and_screen() {
     let mut app = create_test_app();
-    let token = "test_access_token_12345".to_string();
+    assert!(!app.is_authenticated());
 
     app.sender()
-        .send(AppMessage::AuthComplete(token.clone()))
+        .send(AppMessage::AuthComplete(test_session(
+            "test_access_token_12345",
+        )))
         .unwrap();
     app.process_messages_for_test();
 
-    assert_eq!(app.access_token(), &Some(token));
+    assert!(app.is_authenticated());
     assert_eq!(app.current_screen(), &AppScreen::Recordings);
     assert!(!app.is_authenticating());
 }
@@ -246,7 +248,7 @@ fn st015_sequential_messages_maintain_consistency() {
 
     // 認証完了 → 録画ロード → ダウンロード開始 → ダウンロード完了
     app.sender()
-        .send(AppMessage::AuthComplete("token".to_string()))
+        .send(AppMessage::AuthComplete(test_session("token")))
         .unwrap();
     app.sender()
         .send(AppMessage::RecordingsLoaded(RecordingSearchResponse {
@@ -270,7 +272,7 @@ fn st015_sequential_messages_maintain_consistency() {
 
     // 最終的にRecordings画面に戻り、ダウンロード完了状態
     assert_eq!(app.current_screen(), &AppScreen::Recordings);
-    assert!(app.access_token().is_some());
+    assert!(app.is_authenticated());
     assert!(app.recordings().is_some());
     assert!(!app.is_downloading());
     assert!(app.status_message().contains("1 files"));

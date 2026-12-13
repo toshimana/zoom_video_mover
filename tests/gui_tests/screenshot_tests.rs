@@ -1,4 +1,4 @@
-use super::helpers::create_test_app;
+use super::helpers::{create_test_app, test_session};
 use super::screenshot::render_app_to_png;
 /// 各画面のスクリーンショット生成テスト
 ///
@@ -33,7 +33,7 @@ fn screenshot_auth_screen() {
 fn screenshot_recordings_screen() {
     let mut app = create_test_app();
     app.set_config_loaded(true);
-    app.set_access_token(Some("test_token".to_string()));
+    app.set_auth_session(Some(test_session("test_token")));
     app.set_current_screen(AppScreen::Recordings);
     render_app_to_png(&mut app, &snapshots_dir().join("recordings_screen.png"));
 }

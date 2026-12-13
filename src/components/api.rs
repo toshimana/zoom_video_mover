@@ -7,7 +7,7 @@
 //! - ページネーション処理
 //! - エラーハンドリング
 
-use crate::components::auth::AuthToken;
+use crate::components::auth::{AuthToken, TokenProvider};
 use crate::components::{ComponentLifecycle, Configurable};
 use crate::errors::{AppError, AppResult};
 use async_trait::async_trait;
@@ -318,8 +318,10 @@ pub struct ApiComponent {
     http_client: Client,
     /// レート制限管理
     rate_limiter: Arc<Mutex<TokenBucket>>,
-    /// 現在のトークン
+    /// 現在のトークン（固定トークン。token_provider 未設定時に使用）
     current_token: Arc<RwLock<Option<AuthToken>>>,
+    /// リクエストごとに有効なトークンを返すプロバイダ（設定時は current_token より優先）
+    token_provider: Option<Arc<dyn TokenProvider>>,
     /// API呼び出し統計
     metrics: Arc<Mutex<ApiCallMetrics>>,
 }
@@ -394,8 +396,22 @@ impl ApiComponent {
             http_client,
             rate_limiter,
             current_token: Arc::new(RwLock::new(None)),
+            token_provider: None,
             metrics: Arc::new(Mutex::new(ApiCallMetrics::new())),
         }
+    }
+
+    /// トークンプロバイダを設定する
+    ///
+    /// # 事前条件
+    /// - provider は有効なトークンを返せる（必要に応じて更新する）
+    ///
+    /// # 事後条件
+    /// - 以降のAPI呼び出しは各リクエスト直前に provider からトークンを取得する
+    /// - 401 を受けた場合は provider で1回だけ更新して再試行する
+    pub fn with_token_provider(mut self, provider: Arc<dyn TokenProvider>) -> Self {
+        self.token_provider = Some(provider);
+        self
     }
 
     /// 認証トークンを設定
@@ -449,9 +465,6 @@ impl ApiComponent {
         // レート制限チェック
         self.wait_for_rate_limit().await?;
 
-        // 認証トークン取得
-        let token = self.get_valid_token().await?;
-
         // API URL構築
         let user_id = request.user_id.as_deref().unwrap_or("me");
         let url = format!("{}/users/{}/recordings", self.config.base_url, user_id);
@@ -472,14 +485,17 @@ impl ApiComponent {
         // HTTPリクエスト実行（サーバーエラー時のリトライ付き）
         let max_retries = self.config.max_retries;
         let mut last_error: Option<AppError> = None;
+        let mut auth_refreshed = false;
 
         let response_text = 'retry: {
             for attempt in 0..=max_retries {
+                // 認証トークン取得（試行ごとに有効なトークンを取得する）
+                let token = self.get_valid_token().await?;
                 let start_time = Instant::now();
                 let response = match self
                     .http_client
                     .get(&url)
-                    .bearer_auth(&token.access_token)
+                    .bearer_auth(&token)
                     .query(&query_params)
                     .send()
                     .await
@@ -513,6 +529,13 @@ impl ApiComponent {
 
                     match status {
                         StatusCode::UNAUTHORIZED => {
+                            if let (false, Some(provider)) = (auth_refreshed, &self.token_provider)
+                            {
+                                auth_refreshed = true;
+                                provider.refresh_after_unauthorized(&token).await?;
+                                log::warn!("API returned 401; token refreshed, retrying");
+                                continue;
+                            }
                             return Err(AppError::authentication(
                                 "Unauthorized API access",
                                 None::<std::io::Error>,
@@ -702,7 +725,7 @@ impl ApiComponent {
     ) -> AppResult<Option<MeetingSummaryResponse>> {
         self.wait_for_rate_limit().await?;
 
-        let token = self.get_valid_token().await?;
+        let mut token = self.get_valid_token().await?;
         // UUIDに '/' が含まれる場合はダブルURLエンコードが必要（Zoom API仕様）
         let encoded_uuid = Self::double_encode_uuid(meeting_uuid);
         let url = format!(
@@ -712,16 +735,28 @@ impl ApiComponent {
 
         log::info!("Fetching meeting summary for meeting_uuid={}", meeting_uuid);
 
-        let start_time = Instant::now();
-        let response = self
-            .http_client
-            .get(&url)
-            .bearer_auth(&token.access_token)
-            .send()
-            .await
-            .map_err(|e| AppError::network("Failed to fetch meeting summary", Some(e)))?;
+        let mut auth_refreshed = false;
+        let (response, duration) = loop {
+            let start_time = Instant::now();
+            let response = self
+                .http_client
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|e| AppError::network("Failed to fetch meeting summary", Some(e)))?;
+            let duration = start_time.elapsed();
+            if response.status() == StatusCode::UNAUTHORIZED && !auth_refreshed {
+                if let Some(provider) = &self.token_provider {
+                    auth_refreshed = true;
+                    token = provider.refresh_after_unauthorized(&token).await?;
+                    log::warn!("Meeting summary API returned 401; token refreshed, retrying");
+                    continue;
+                }
+            }
+            break (response, duration);
+        };
 
-        let duration = start_time.elapsed();
         let status = response.status();
 
         // 403/404 は「この会議にはサマリーがない」として静かにNone返却
@@ -813,12 +848,19 @@ impl ApiComponent {
         }
     }
 
-    /// 有効な認証トークンを取得
-    async fn get_valid_token(&self) -> AppResult<AuthToken> {
+    /// 有効なアクセストークン文字列を取得
+    ///
+    /// # 事後条件
+    /// - token_provider 設定時: provider から取得（必要なら更新済み）
+    /// - 未設定時: set_auth_token で設定された有効なトークン
+    async fn get_valid_token(&self) -> AppResult<String> {
+        if let Some(provider) = &self.token_provider {
+            return provider.access_token().await;
+        }
         let token_guard = self.current_token.read().await;
 
         match token_guard.as_ref() {
-            Some(token) if token.is_valid() => Ok(token.clone()),
+            Some(token) if token.is_valid() => Ok(token.access_token.clone()),
             _ => Err(AppError::authentication(
                 "No valid auth token available",
                 None::<std::io::Error>,
@@ -1247,5 +1289,60 @@ mod tests {
         let uuid = "abc//def==";
         let encoded = ApiComponent::double_encode_uuid(uuid);
         assert!(!encoded.contains('/'));
+    }
+
+    /// API呼び出しは provider のトークンを使い、401 では1回だけ更新して再試行する
+    #[tokio::test]
+    async fn test_search_recordings_refreshes_token_once_on_401() {
+        use crate::components::auth::RecordingTokenProvider;
+        use std::sync::atomic::Ordering;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/me/recordings"))
+            .and(header("authorization", "Bearer tok-0"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/me/recordings"))
+            .and(header("authorization", "Bearer tok-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "from": "2025-01-01",
+                "to": "2025-01-31",
+                "page_count": 1,
+                "page_size": 300,
+                "total_records": 0,
+                "next_page_token": "",
+                "meetings": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(RecordingTokenProvider::default());
+        let api = ApiComponent::new(ApiConfig {
+            base_url: server.uri(),
+            ..ApiConfig::default()
+        })
+        .with_token_provider(provider.clone());
+
+        let response = api
+            .search_recordings(RecordingSearchRequest {
+                user_id: None,
+                from: chrono::NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                to: chrono::NaiveDate::from_ymd_opt(2025, 1, 31).unwrap(),
+                page_size: None,
+                next_page_token: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(response.meetings.is_empty());
+        assert_eq!(provider.refreshes.load(Ordering::SeqCst), 1);
+        server.verify().await;
     }
 }

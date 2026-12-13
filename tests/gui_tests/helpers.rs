@@ -1,5 +1,6 @@
 /// テスト用ヘルパー・Mock設定
 use std::sync::Arc;
+use zoom_video_mover_lib::components::auth::{StaticTokenProvider, TokenProvider};
 use zoom_video_mover_lib::gui::ZoomDownloaderApp;
 use zoom_video_mover_lib::services::{
     MockAuthService, MockBrowserLauncher, MockConfigService, MockDownloadService,
@@ -17,6 +18,11 @@ pub fn mock_services() -> AppServices {
         browser_launcher: Box::new(MockBrowserLauncher::new()),
         download_service: Arc::new(MockDownloadService::new()),
     }
+}
+
+/// 固定トークンを返すテスト用認証セッションを作成する
+pub fn test_session(token: &str) -> Arc<dyn TokenProvider> {
+    Arc::new(StaticTokenProvider::new(token))
 }
 
 /// テスト用アプリインスタンスを作成する

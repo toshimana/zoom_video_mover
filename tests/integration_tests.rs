@@ -64,7 +64,9 @@ async fn test_component_lifecycle() -> AppResult<()> {
         scopes: vec!["recording:read".to_string()],
     };
 
-    let mut auth_component = AuthComponent::new(oauth_config);
+    // 暗号化キー・トークンは実ユーザーの %APPDATA% ではなく一時ディレクトリに保存する
+    let storage_dir = TempDir::new().unwrap();
+    let mut auth_component = AuthComponent::with_storage_dir(oauth_config, storage_dir.path());
 
     // 初期化テスト
     auth_component.initialize().await?;

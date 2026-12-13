@@ -1,4 +1,4 @@
-use super::helpers::{create_test_app, mock_services};
+use super::helpers::{create_test_app, mock_services, test_session};
 /// egui headless UIテスト
 ///
 /// egui::Context::default() + ctx.run() + app.update_ui(ctx) パターンで
@@ -47,7 +47,7 @@ fn ui003_auth_screen_renders() {
 fn ui004_recordings_screen_renders() {
     let mut app = create_test_app();
     app.set_config_loaded(true);
-    app.set_access_token(Some("test_token".to_string()));
+    app.set_auth_session(Some(test_session("test_token")));
     app.set_current_screen(AppScreen::Recordings);
     run_update_ui(&mut app);
 }
@@ -75,7 +75,7 @@ fn ui006_error_screen_renders() {
 fn ui007_all_screens_render_sequentially() {
     let mut app = create_test_app();
     app.set_config_loaded(true);
-    app.set_access_token(Some("token".to_string()));
+    app.set_auth_session(Some(test_session("token")));
 
     // Config画面
     app.set_current_screen(AppScreen::Config);
@@ -107,7 +107,9 @@ fn ui008_load_config_uses_mock_service() {
     let mut mock_config = MockConfigService::new();
     mock_config
         .expect_load_config()
-        .withf(|path| path == "config.toml")
+        .withf(|path| {
+            zoom_video_mover_lib::default_config_path().is_some_and(|p| p.to_string_lossy() == path)
+        })
         .returning(|_| {
             Ok(Config {
                 client_id: "mock_client_id".to_string(),
