@@ -13,7 +13,7 @@
 - [x] Phase 2: 認証とトークン（PKCE/state、リフレッシュ、Bearer ヘッダー、シークレット保存）
 - [x] Phase 3: 動いていない UI（進捗、一時停止/キャンセル、メモリ・CPU、要約 API 再試行）
 - [x] Phase 4: デッドコード削除、依存の整理と更新、`gui.rs` 分割
-- [ ] Phase 5: リポジトリ整理、CI、テスト、ドキュメント
+- [x] Phase 5: リポジトリ整理、CI、テスト、ドキュメント
 
 ## 未検証の前提
 
@@ -69,3 +69,21 @@
 - `cargo audit`: 残る脆弱性は quick-xml 0.38.4 の 2 件（RUSTSEC-2026-0194 / 0195）。Linux のアクセシビリティ層経由で、Windows ビルドには含まれない。上流の更新待ち。
 - 手動確認が必要: 実 GUI の表示（フォント、テーマ、URL コピー、ファイル単位のプログレスバー）、ダウンロード中にウィンドウを閉じて即終了すること、新しい TLS 構成（OS 証明書ストア）での Zoom へのログイン、旧ビルドが作成した `encryption.key` の読み込み。
 - 残課題: 新規ビルドで `aws-lc-sys` の C コンパイルが一時的に失敗することがある（再実行で成功）。
+
+### Phase 5（2026-12-13 完了）
+
+- 検証: fmt / clippy / `cargo test --locked --all-features`（156 件）/ `cargo build --locked` / `cargo audit`（quick-xml 2 件を除外）がすべて成功。actionlint でワークフローの構文エラーなし。
+- CI は push していないため、ワークフロー自体は未実行。Linux / macOS ジョブとタグ契機のリリースジョブは未検証。
+- ツールチェーンは 1.87.0 に固定（`rust-toolchain.toml` と `ci.yml` の `dtolnay/rust-toolchain@` を同時に上げること）。
+- `cargo deny check` は bans / licenses / sources が成功、advisories が失敗。CI では成功する 3 項目のみ実行。
+
+## 未解決（判断が必要）
+
+- `chrono` が「保守されていない」勧告（RUSTSEC-2026-0543）。除外するか `jiff` / `time` へ移行するか。
+- `tokio` 1.50.0 の勧告（RUSTSEC-2026-0386、Unix の `AsyncFd` のみ）。修正版 1.51.6 以降は rustc 1.87 では選ばれない。ツールチェーンを上げれば解消でき、egui 0.33 以降にも追随できる。
+- yanked の `owned_ttf_parser` 0.25.1 は `ab_glyph` と同時更新が必要（未実施）。`core2` は全版 yanked。
+- LICENSE 未追加（種類が未定）。`.devcontainer` は Rust が入っておらず未修正。dependabot 未設定。
+- 履歴に残る約 170 MB（node_modules、plantuml.jar）は未削除。削除には履歴の書き換えが必要。
+- `.pre-commit-config.yaml` の `security-check` フックを削除した（"token" 等の単語で毎回止まるため）。代わりに gitleaks 等の導入を検討。
+- `docs/requirements/phase4_system_internal.md`、`rdra_sheets.md`、`rdra_analysis_models.md` に存在しない設定名・型名（`max_concurrent_downloads`、`ZoomVideoMoverError`）が残る。
+- 各フェーズの「手動確認が必要」の項目（実 GUI と実 Zoom アカウントでの確認）。

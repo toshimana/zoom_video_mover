@@ -5,16 +5,15 @@
 # cargo-deny はビルド済みバイナリ（0.22.3）を使う。0.19 以降は rustc 1.88 以上を要するため
 # rustc 1.87 では `cargo install` できず、ビルドできる 0.18.3 は現在のアドバイザリDB（CVSS 4.0）を読めない。
 #
-# 現状（2026-12 時点）: bans / sources は通過、licenses / advisories は以下の理由で失敗する。
-# CI では `cargo deny check bans sources` のみ実行し、解消後に `cargo deny check` へ切り替える。
-#   licenses:   このアプリ自身に license がない。Cargo.toml に `publish = false` を追加すれば
-#               [licenses.private] により対象外となり通過する（ローカルのコピーで確認済み）。
+# 現状（2026-12 時点）: bans / licenses / sources は通過、advisories は以下の理由で失敗する。
+# CI では `cargo deny check bans licenses sources` のみ実行し、解消後に `cargo deny check` へ切り替える。
+#   licenses:   Cargo.toml の `publish = false` により [licenses.private] で自身は対象外（通過）。
 #   advisories: いずれも推移的・既知の警告で、cargo audit では警告扱い（CI は失敗しない）。
 #     - RUSTSEC-2026-0543 chrono は保守終了（直接依存。安全な更新先なし。jiff / time への移行判断が必要）
 #     - RUSTSEC-2026-0386 tokio 1.49 の AsyncFd（Unix のみ）が unsound。修正版 1.51.6+ は
 #       rust-version 1.87 では解決されない（`cargo update -p tokio` は 1.50 止まり）
-#     - yanked: async-executor / clipboard-win / owned_ttf_parser / pin-project-lite は
-#       `cargo update -p <crate>` で解消可能。core2 は全バージョンが yank 済み（上流の置き換え待ち）
+#     - yanked: owned_ttf_parser 0.25.1 は 0.25.2 以降へ上げると ab_glyph 0.2.32 がビルドできないため
+#       ab_glyph の更新とセットで解消する。core2 は全バージョンが yank 済み（上流の置き換え待ち）
 
 [graph]
 # 判定対象のプラットフォーム。リリース対象（Windows x86_64）に加え、

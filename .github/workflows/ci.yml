@@ -4,11 +4,11 @@
 #   windows        … 必須。fmt / build / clippy / test（全フィーチャー）。リリース対象と同じ Windows x86_64
 #   other-os       … 参考。Linux / macOS でのビルドとテスト（未検証のため失敗してもワークフローは失敗にしない）
 #   security-audit … cargo audit（脆弱性があれば失敗。下記の既知2件のみ除外）
-#   cargo-deny     … cargo deny check bans sources（重複バージョンは警告のみ）
+#   cargo-deny     … cargo deny check bans licenses sources（重複バージョンは警告のみ）
 #   release        … v* タグの push 時のみ。Windows x86_64 バイナリを GitHub Release に添付する
 #
 # ツールチェーン: rust-toolchain.toml（channel = "stable", rustfmt, clippy）に従う。
-#   dtolnay/rust-toolchain@stable は同じチャンネルを導入し、以降の cargo は rustup がファイルを読んで同じものを使う。
+#   dtolnay/rust-toolchain@1.87.0 は同じチャンネルを導入し、以降の cargo は rustup がファイルを読んで同じものを使う。
 # MSRV について: Cargo.toml の rust-version（現在 1.87）は開発環境の stable と一致しているため、
 #   独立した MSRV ジョブは置いていない。CI の stable は 1.87 より新しくなりうるので、
 #   rust-version を上げ下げする際はローカル（1.87）での `cargo build` と合わせて見直すこと。
@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust (channel from rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.87.0
         with:
           components: rustfmt, clippy
 
@@ -89,7 +89,7 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
 
       - name: Install Rust (channel from rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.87.0
 
       - uses: Swatinem/rust-cache@v2
 
@@ -130,7 +130,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust (channel from rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.87.0
 
       # ビルド済みバイナリ（ローカル検証と同じ 0.22.3）。現在のアドバイザリDB（CVSS 4.0）を読めるのは 0.19 以降。
       - name: Install cargo-deny
@@ -138,10 +138,10 @@ jobs:
         with:
           tool: cargo-deny@0.22.3
 
-      # licenses / advisories は現時点でローカルでも通らないため対象外（理由と解消条件は deny.toml 冒頭を参照）。
-      # 両方が通るようになったら `cargo deny check` に置き換えること。
-      - name: cargo deny check bans sources
-        run: cargo deny check bans sources
+      # advisories は現時点でローカルでも通らないため対象外（理由と解消条件は deny.toml 冒頭を参照）。
+      # 通るようになったら `cargo deny check` に置き換えること。
+      - name: cargo deny check bans licenses sources
+        run: cargo deny check bans licenses sources
 
   release:
     name: Release (Windows x86_64)
@@ -154,7 +154,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust (channel from rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.87.0
 
       - name: Build release binary
         shell: bash
