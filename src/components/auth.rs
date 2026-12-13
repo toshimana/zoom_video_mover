@@ -6,7 +6,6 @@
 //! - トークンの更新・無効化
 //! - 認証状態の管理
 
-use crate::components::config::OAuthConfig;
 use crate::components::crypto::{CryptoComponent, SecretData};
 use crate::components::{ComponentLifecycle, Configurable};
 use crate::errors::{AppError, AppResult};
@@ -28,6 +27,42 @@ pub const ZOOM_TOKEN_URL: &str = "https://zoom.us/oauth/token";
 
 /// アクセストークンをこの秒数より前に期限切れとみなして更新する
 const REFRESH_MARGIN_SECONDS: i64 = 300;
+
+/// Zoom OAuth設定
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthConfig {
+    /// Client ID (必須)
+    pub client_id: String,
+
+    /// Client Secret (必須)
+    pub client_secret: String,
+
+    /// リダイレクトURI
+    pub redirect_uri: String,
+
+    /// 認証スコープ
+    /// 現在のgenericスコープ(recording:read等)は引き続き有効
+    /// Zoom APIは粒度の細かいスコープも提供:
+    ///   cloud_recording:read:list_user_recordings
+    ///   cloud_recording:read:list_recording_files
+    /// 将来のAPI変更時に移行を検討
+    pub scopes: Vec<String>,
+}
+
+impl Default for OAuthConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            client_secret: String::new(),
+            redirect_uri: "http://localhost:8080/callback".to_string(),
+            scopes: vec![
+                "recording:read".to_string(),
+                "user:read".to_string(),
+                "meeting:read".to_string(),
+            ],
+        }
+    }
+}
 
 /// OAuth認証トークン
 #[derive(Clone, Serialize, Deserialize)]
@@ -183,9 +218,6 @@ pub struct AuthComponent {
     current_token: Option<AuthToken>,
     /// 進行中の認証フロー
     pending_flows: HashMap<String, AuthFlowState>,
-    /// HTTPクライアント
-    #[allow(dead_code)]
-    http_client: reqwest::Client,
     /// 暗号化コンポーネント
     crypto: CryptoComponent,
     /// トークン・暗号化キーの保存ディレクトリ（None の場合は既定のユーザーデータディレクトリ）
@@ -211,7 +243,6 @@ impl AuthComponent {
             oauth_client: None,
             current_token: None,
             pending_flows: HashMap::new(),
-            http_client: reqwest::Client::new(),
             crypto: CryptoComponent::new(),
             storage_dir: None,
             auth_endpoint: ZOOM_AUTH_URL.to_string(),

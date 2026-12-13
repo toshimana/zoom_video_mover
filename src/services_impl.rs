@@ -8,9 +8,9 @@ use crate::components::api::{
     RecordingFileType, RecordingSearchRequest, RecordingSearchResponse,
 };
 use crate::components::auth::{
-    delete_persisted_token, parse_auth_callback_input, AuthComponent, AuthSession, TokenProvider,
+    delete_persisted_token, parse_auth_callback_input, AuthComponent, AuthSession, OAuthConfig,
+    TokenProvider,
 };
-use crate::components::config::OAuthConfig;
 use crate::components::download::{
     DownloadComponent, DownloadConfig, DownloadControl, DownloadEvent,
 };

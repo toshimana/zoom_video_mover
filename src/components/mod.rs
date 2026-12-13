@@ -7,12 +7,8 @@
 
 pub mod api;
 pub mod auth;
-pub mod config;
 pub mod crypto;
 pub mod download;
-pub mod integration;
-pub mod recording;
-pub mod ui;
 
 // 共通トレイトとタイプ定義
 use crate::errors::AppResult;
@@ -72,34 +68,4 @@ pub trait Configurable<T> {
     /// # 事後条件
     /// - 現在の設定オブジェクトが返される
     fn get_config(&self) -> &T;
-}
-
-/// イベント発行可能なコンポーネント
-#[async_trait]
-pub trait EventEmitter<T> {
-    /// イベントを発行する
-    ///
-    /// # 副作用
-    /// - 登録されたリスナーにイベントが送信される
-    ///
-    /// # 事前条件
-    /// - event は有効なイベントオブジェクトである
-    ///
-    /// # 事後条件
-    /// - イベントが正常に発行される
-    /// - 発行に失敗した場合はエラーが返される
-    async fn emit_event(&self, event: T) -> AppResult<()>;
-}
-
-/// 共通のコンポーネント設定
-#[derive(Debug, Clone)]
-pub struct ComponentConfig {
-    /// コンポーネント名
-    pub name: String,
-    /// 有効/無効フラグ
-    pub enabled: bool,
-    /// タイムアウト設定（秒）
-    pub timeout_seconds: u64,
-    /// リトライ回数
-    pub max_retries: u32,
 }

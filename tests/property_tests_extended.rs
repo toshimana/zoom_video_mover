@@ -12,8 +12,7 @@ use zoom_video_mover_lib::components::{
         ApiComponent, ApiConfig, MeetingRecording, RecordingFile, RecordingFileType,
         RecordingSearchRequest,
     },
-    auth::{AuthComponent, AuthToken},
-    config::{ApiSettings, AppConfig, OAuthConfig},
+    auth::{AuthComponent, AuthToken, OAuthConfig},
     download::{DownloadComponent, DownloadConfig},
     ComponentLifecycle,
 };
@@ -350,41 +349,6 @@ proptest! {
         // Property 4: レート制限エラーの回復可能性
         let rate_limit_error = AppError::rate_limit(&message);
         prop_assert!(rate_limit_error.is_recoverable());
-    }
-
-    /// 設定ファイルのシリアライゼーション冪等性Property検証
-    #[test]
-    fn config_serialization_idempotency_properties(
-        oauth_config in arb_oauth_config(),
-        output_dir in "[a-zA-Z0-9_/\\\\]{1,50}",
-        concurrent_downloads in 1u32..10u32,
-        timeout_seconds in 5u64..300u64
-    ) {
-        let app_config = AppConfig {
-            oauth: oauth_config,
-            output_directory: output_dir,
-            max_concurrent_downloads: concurrent_downloads,
-            request_timeout_seconds: timeout_seconds,
-            rate_limit_per_second: 10,
-            debug_mode: false,
-            log_level: "info".to_string(),
-            api: ApiSettings::default(),
-        };
-
-        // Property 1: シリアライゼーション・デシリアライゼーションの冪等性
-        let serialized = toml::to_string(&app_config);
-        prop_assert!(serialized.is_ok());
-
-        let deserialized: Result<AppConfig, _> = toml::from_str(&serialized.unwrap());
-        prop_assert!(deserialized.is_ok());
-
-        let config2 = deserialized.unwrap();
-
-        // Property 2: 元データとの一致
-        prop_assert_eq!(app_config.oauth.client_id, config2.oauth.client_id);
-        prop_assert_eq!(app_config.oauth.client_secret, config2.oauth.client_secret);
-        prop_assert_eq!(app_config.output_directory, config2.output_directory);
-        prop_assert_eq!(app_config.max_concurrent_downloads, config2.max_concurrent_downloads);
     }
 
     /// generate_file_pathが二重拡張子を生成しないことのProperty検証

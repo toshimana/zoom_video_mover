@@ -2,7 +2,7 @@
 name = "zoom_video_mover"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.85"
 build = "build.rs"
 
 [features]
@@ -28,11 +28,9 @@ dirs = "5.0"
 # GUI dependencies (eGUI immediate-mode)
 eframe = "0.28"
 egui = "0.28"
-egui_extras = { version = "0.28", features = ["all_loaders"] }
 
 # Error handling (thiserror policy compliance)
 thiserror = "1.0"
-anyhow = "1.0"
 
 # Date/time handling
 chrono = { version = "0.4", features = ["serde"] }
@@ -43,15 +41,11 @@ log = "0.4"
 
 # Utilities
 open = "5.0"
-urlencoding = "2.1"
 uuid = { version = "1.0", features = ["v4"] }
 
 # Async utilities
 futures = { version = "0.3", features = ["std"] }
 async-trait = "0.1"
-
-# Configuration validation
-validator = { version = "0.16", features = ["derive"] }
 
 # Cryptographic dependencies for AES-256-GCM
 aes-gcm = { version = "0.10", features = ["aes", "alloc"] }
@@ -63,21 +57,10 @@ mockall = { version = "0.11", optional = true }
 [dev-dependencies]
 # Property-based testing framework
 proptest = "1.4"
-# QuickCheck-style testing
-quickcheck = "1.0"
-quickcheck_macros = "1.0"
-# Arbitrary value generation for proptest
-proptest-derive = "0.4"
 # Temporary file/directory for testing
 tempfile = "3.8"
-# Date and time manipulation for testing
-chrono = { version = "0.4", features = ["serde"] }
-# Parameterized testing framework
-rstest = "0.18"
 # Mock HTTP server for testing
 wiremock = "0.5"
-# Serial test execution
-serial_test = "3.0"
 # Screenshot testing (headless wgpu rendering)
 egui-wgpu = "0.28"
 wgpu = "0.20"
@@ -94,5 +77,4 @@ path = "tests/gui_tests.rs"
 required-features = ["test-support"]
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_System_Console", "Win32_Foundation"] }
-winapi = { version = "0.3", features = ["dpapi", "wincrypt", "winbase"] }
+windows = { version = "0.58", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography"] }

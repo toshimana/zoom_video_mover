@@ -305,102 +305,98 @@ impl CryptoComponent {
         Ok(dir.join("encryption.key"))
     }
 
-    /// Windows DPAPI暗号化
+    /// Windows DPAPI暗号化（CryptProtectData）
+    ///
+    /// # 副作用
+    /// - DPAPIが確保した出力バッファを LocalFree で解放する
+    ///
+    /// # 事後条件
+    /// - 成功時: 現在のユーザープロファイルで保護されたDPAPIブロブが返される
+    /// - 説明文字列・追加エントロピーなし、フラグは CRYPTPROTECT_UI_FORBIDDEN のみ
+    ///   （既存の encryption.key と同一の呼び出し条件）
     #[cfg(target_os = "windows")]
     fn dpapi_encrypt(data: &[u8]) -> AppResult<Vec<u8>> {
-        use std::ptr;
-        use winapi::um::dpapi::CryptProtectData;
-        use winapi::um::wincrypt::DATA_BLOB;
+        use windows::core::PCWSTR;
+        use windows::Win32::Security::Cryptography::{
+            CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        };
 
-        const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-
-        let mut data_in = DATA_BLOB {
+        let data_in = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
+        let mut data_out = CRYPT_INTEGER_BLOB::default();
 
-        let mut data_out = DATA_BLOB {
-            cbData: 0,
-            pbData: ptr::null_mut(),
-        };
-
-        let success = unsafe {
+        unsafe {
             CryptProtectData(
-                &mut data_in,
-                ptr::null_mut(),           // 説明文字列なし
-                ptr::null_mut(),           // 追加エントロピーなし
-                ptr::null_mut(),           // 予約済み
-                ptr::null_mut(),           // プロンプト構造体なし
+                &data_in,
+                PCWSTR::null(),            // 説明文字列なし
+                None,                      // 追加エントロピーなし
+                None,                      // 予約済み
+                None,                      // プロンプト構造体なし
                 CRYPTPROTECT_UI_FORBIDDEN, // UIプロンプトを禁止
                 &mut data_out,
             )
-        };
-
-        if success == 0 {
-            return Err(AppError::authentication(
-                "DPAPI encryption failed",
-                None::<std::io::Error>,
-            ));
         }
+        .map_err(|_| AppError::authentication("DPAPI encryption failed", None::<std::io::Error>))?;
 
-        let encrypted_data = unsafe {
-            std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec()
-        };
-
-        // メモリ解放
-        unsafe {
-            winapi::um::winbase::LocalFree(data_out.pbData as *mut _);
-        }
-
-        Ok(encrypted_data)
+        // 出力バッファをコピーして解放
+        Ok(unsafe { Self::take_dpapi_output(data_out) })
     }
 
-    /// Windows DPAPI復号化
+    /// Windows DPAPI復号化（CryptUnprotectData）
+    ///
+    /// # 副作用
+    /// - DPAPIが確保した出力バッファを LocalFree で解放する
+    ///
+    /// # 事後条件
+    /// - 成功時: 復号された平文が返される
+    /// - 説明文字列出力・追加エントロピーなし、フラグなし（0）
     #[cfg(target_os = "windows")]
     fn dpapi_decrypt(encrypted_data: &[u8]) -> AppResult<Vec<u8>> {
-        use std::ptr;
-        use winapi::um::dpapi::CryptUnprotectData;
-        use winapi::um::wincrypt::DATA_BLOB;
+        use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
 
-        let mut data_in = DATA_BLOB {
+        let data_in = CRYPT_INTEGER_BLOB {
             cbData: encrypted_data.len() as u32,
             pbData: encrypted_data.as_ptr() as *mut u8,
         };
+        let mut data_out = CRYPT_INTEGER_BLOB::default();
 
-        let mut data_out = DATA_BLOB {
-            cbData: 0,
-            pbData: ptr::null_mut(),
-        };
-
-        let success = unsafe {
+        unsafe {
             CryptUnprotectData(
-                &mut data_in,
-                ptr::null_mut(), // 説明文字列出力なし
-                ptr::null_mut(), // 追加エントロピーなし
-                ptr::null_mut(), // 予約済み
-                ptr::null_mut(), // プロンプト構造体なし
-                0,               // フラグなし
+                &data_in,
+                None, // 説明文字列出力なし
+                None, // 追加エントロピーなし
+                None, // 予約済み
+                None, // プロンプト構造体なし
+                0,    // フラグなし
                 &mut data_out,
             )
-        };
-
-        if success == 0 {
-            return Err(AppError::authentication(
-                "DPAPI decryption failed",
-                None::<std::io::Error>,
-            ));
         }
+        .map_err(|_| AppError::authentication("DPAPI decryption failed", None::<std::io::Error>))?;
 
-        let decrypted_data = unsafe {
-            std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec()
-        };
+        // 出力バッファをコピーして解放
+        Ok(unsafe { Self::take_dpapi_output(data_out) })
+    }
 
-        // メモリ解放
-        unsafe {
-            winapi::um::winbase::LocalFree(data_out.pbData as *mut _);
+    /// DPAPIの出力ブロブを Vec<u8> にコピーし、元のバッファを LocalFree で解放する
+    ///
+    /// # Safety
+    /// - `blob` は CryptProtectData / CryptUnprotectData が成功時に返した出力であること
+    ///   （pbData は LocalAlloc で確保された cbData バイトの領域）
+    /// - 呼び出し後に `blob.pbData` を再利用してはならない
+    #[cfg(target_os = "windows")]
+    unsafe fn take_dpapi_output(
+        blob: windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB,
+    ) -> Vec<u8> {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+
+        if blob.pbData.is_null() {
+            return Vec::new();
         }
-
-        Ok(decrypted_data)
+        let data = std::slice::from_raw_parts(blob.pbData, blob.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(blob.pbData.cast()));
+        data
     }
 
     /// データを暗号化
@@ -627,5 +623,25 @@ mod tests {
         second.initialize_master_key_blocking().unwrap();
         let decrypted = second.decrypt_from_json(&json).unwrap();
         assert_eq!(decrypted.expose_secret_string().unwrap(), "persisted");
+    }
+
+    /// DPAPIで保護したデータが復号で元に戻り、保護後のブロブは平文と異なること（Windowsのみ）
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_dpapi_protect_unprotect_roundtrip() {
+        let plaintext: Vec<u8> = (0u8..32).collect();
+
+        let protected = CryptoComponent::dpapi_encrypt(&plaintext).unwrap();
+        assert!(!protected.is_empty());
+        assert_ne!(protected, plaintext);
+
+        let unprotected = CryptoComponent::dpapi_decrypt(&protected).unwrap();
+        assert_eq!(unprotected, plaintext);
+
+        // 改ざんされたブロブは復号に失敗する
+        let mut tampered = protected.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(CryptoComponent::dpapi_decrypt(&tampered).is_err());
     }
 }

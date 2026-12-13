@@ -1,4 +1,4 @@
-use chrono::{Datelike, Duration, NaiveDate, Utc};
+use chrono::{Duration, NaiveDate, Utc};
 use tempfile::TempDir;
 /// 統合テスト - コンポーネント間の連携をテスト
 ///
@@ -8,39 +8,11 @@ use tempfile::TempDir;
 /// - エラー処理の統合テスト
 use zoom_video_mover_lib::components::{
     api::{ApiComponent, ApiConfig, RecordingSearchRequest},
-    auth::{AuthComponent, AuthToken},
-    config::{ApiSettings, AppConfig, OAuthConfig},
+    auth::{AuthComponent, AuthToken, OAuthConfig},
     download::{DownloadComponent, DownloadConfig},
     ComponentLifecycle,
 };
 use zoom_video_mover_lib::errors::AppResult;
-
-/// テスト用のモック設定を作成
-#[allow(dead_code)]
-fn create_test_config() -> AppConfig {
-    AppConfig {
-        oauth: OAuthConfig {
-            client_id: "test_client_id".to_string(),
-            client_secret: "test_client_secret".to_string(),
-            redirect_uri: "http://localhost:8080/callback".to_string(),
-            scopes: vec!["recording:read".to_string(), "user:read".to_string()],
-        },
-        output_directory: "./test_downloads".to_string(),
-        max_concurrent_downloads: 2,
-        request_timeout_seconds: 30,
-        rate_limit_per_second: 5,
-        debug_mode: true,
-        log_level: "debug".to_string(),
-        api: ApiSettings {
-            base_url: "https://api.zoom.us/v2".to_string(),
-            timeout_seconds: 30,
-            max_retries: 3,
-            default_page_size: 10,
-            max_pages: 100,
-            page_interval_ms: 100,
-        },
-    }
-}
 
 /// テスト用の認証トークンを作成
 fn create_test_auth_token() -> AuthToken {
@@ -154,19 +126,6 @@ async fn test_recording_search_request_validation() -> AppResult<()> {
     Ok(())
 }
 
-/// 設定ファイルの読み込みテスト
-#[tokio::test]
-async fn test_config_loading() -> AppResult<()> {
-    let temp_dir = TempDir::new().unwrap();
-    let config_path = temp_dir.path().join("test_config.toml");
-
-    // 存在しない設定ファイルの場合はデフォルト設定が返されることを確認
-    let config = AppConfig::load_from_file(&config_path)?;
-    assert!(!config.oauth.client_id.is_empty() || config.oauth.client_id.is_empty()); // デフォルト値をチェック
-
-    Ok(())
-}
-
 /// エラー処理の統合テスト
 #[tokio::test]
 async fn test_error_handling_integration() -> AppResult<()> {
@@ -214,22 +173,6 @@ fn test_filename_sanitization() {
     let long_name = "a".repeat(250);
     let sanitized = sanitize_filename(&long_name);
     assert!(sanitized.len() <= 200);
-}
-
-/// 日時解析テスト
-#[test]
-fn test_datetime_parsing() {
-    use zoom_video_mover_lib::parse_datetime;
-
-    // 有効なISO 8601形式
-    let valid_datetime = "2025-01-01T12:00:00Z";
-    let parsed = parse_datetime(valid_datetime);
-    assert_eq!(parsed.year(), 2025);
-
-    // 無効な形式（デフォルト値が返される）
-    let invalid_datetime = "invalid_datetime";
-    let parsed = parse_datetime(invalid_datetime);
-    assert_eq!(parsed.year(), 2025); // デフォルト値
 }
 
 /// Property-basedテストの基本例

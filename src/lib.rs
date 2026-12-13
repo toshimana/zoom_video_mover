@@ -18,12 +18,10 @@ pub use components::api::{
     MeetingRecording, MeetingSummaryResponse, RecordingFile, RecordingFileType,
     RecordingSearchResponse, SummaryDetail,
 };
-pub use components::auth::AuthToken;
-pub use components::config::{AppConfig, OAuthConfig};
+pub use components::auth::{AuthToken, OAuthConfig};
 pub use errors::{AppError, AppResult};
 pub use gui::{AppMessage, ZoomDownloaderApp};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -285,29 +283,6 @@ pub fn generate_unique_file_paths(files: &[(&MeetingRecording, &RecordingFile)])
     result
 }
 
-/// 日時文字列をパース
-///
-/// # 事前条件
-/// - datetime_str は空でない文字列である
-///
-/// # 事後条件
-/// - 有効なDateTime<Utc>が返される
-/// - パース失敗時はデフォルト値が返される
-///
-/// # 不変条件
-/// - 入力文字列は変更されない
-pub fn parse_datetime(datetime_str: &str) -> DateTime<Utc> {
-    assert!(!datetime_str.is_empty(), "datetime_str must not be empty");
-
-    chrono::DateTime::parse_from_rfc3339(datetime_str)
-        .unwrap_or_else(|_| {
-            // フォールバック: 2025年1月1日のUTC時刻
-            chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
-                .expect("Default datetime should be valid")
-        })
-        .with_timezone(&chrono::Utc)
-}
-
 /// 旧バージョンが使用していた設定ファイルパス（カレントディレクトリ相対）
 pub const LEGACY_CONFIG_PATH: &str = "config.toml";
 
@@ -538,19 +513,12 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Datelike;
 
     #[test]
     fn test_sanitize_filename() {
         assert_eq!(sanitize_filename("test"), "test");
         assert_eq!(sanitize_filename("test/file"), "test_file");
         assert_eq!(sanitize_filename("CON"), "_CON");
-    }
-
-    #[test]
-    fn test_parse_datetime() {
-        let dt = parse_datetime("2025-01-01T00:00:00Z");
-        assert_eq!(dt.year(), 2025);
     }
 
     fn make_test_meeting(start_time: &str, topic: &str) -> MeetingRecording {

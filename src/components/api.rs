@@ -15,7 +15,6 @@ use chrono::NaiveDate;
 use log;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
@@ -322,8 +321,6 @@ pub struct ApiComponent {
     current_token: Arc<RwLock<Option<AuthToken>>>,
     /// リクエストごとに有効なトークンを返すプロバイダ（設定時は current_token より優先）
     token_provider: Option<Arc<dyn TokenProvider>>,
-    /// API呼び出し統計
-    metrics: Arc<Mutex<ApiCallMetrics>>,
     /// リトライ待機の基準値（ネットワークエラー: base*2^n、5xx: 2*base*2^n、Retry-Afterなし429: 2*base）
     retry_base_delay: Duration,
 }
@@ -340,51 +337,6 @@ pub enum MeetingSummaryLookup {
     NotAvailable,
     /// 権限不足（403: meeting:read スコープ未付与など）
     Forbidden,
-}
-
-/// API呼び出し統計
-#[derive(Debug, Clone)]
-pub struct ApiCallMetrics {
-    pub total_calls: u64,
-    pub successful_calls: u64,
-    pub error_calls: u64,
-    pub rate_limit_errors: u64,
-    pub response_times: VecDeque<Duration>,
-}
-
-impl ApiCallMetrics {
-    fn new() -> Self {
-        Self {
-            total_calls: 0,
-            successful_calls: 0,
-            error_calls: 0,
-            rate_limit_errors: 0,
-            response_times: VecDeque::with_capacity(100),
-        }
-    }
-
-    fn record_call(&mut self, duration: Duration, success: bool) {
-        self.total_calls += 1;
-        if success {
-            self.successful_calls += 1;
-        } else {
-            self.error_calls += 1;
-        }
-
-        self.response_times.push_back(duration);
-        if self.response_times.len() > 100 {
-            self.response_times.pop_front();
-        }
-    }
-
-    fn average_response_time(&self) -> Option<Duration> {
-        if self.response_times.is_empty() {
-            return None;
-        }
-
-        let total: Duration = self.response_times.iter().sum();
-        Some(total / self.response_times.len() as u32)
-    }
 }
 
 impl ApiComponent {
@@ -413,7 +365,6 @@ impl ApiComponent {
             rate_limiter,
             current_token: Arc::new(RwLock::new(None)),
             token_provider: None,
-            metrics: Arc::new(Mutex::new(ApiCallMetrics::new())),
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
         }
     }
@@ -453,14 +404,11 @@ impl ApiComponent {
         loop {
             // 認証トークン取得（試行ごとに有効なトークンを取得する）
             let token = self.get_valid_token().await?;
-            let start_time = Instant::now();
             let result = build(&token).send().await;
-            let duration = start_time.elapsed();
 
             let response = match result {
                 Ok(response) => response,
                 Err(e) => {
-                    self.record_api_call(duration, false).await;
                     if attempt < max_retries {
                         let wait = self
                             .retry_base_delay
@@ -485,7 +433,6 @@ impl ApiComponent {
             };
 
             let status = response.status();
-            self.record_api_call(duration, status.is_success()).await;
 
             if status == StatusCode::UNAUTHORIZED && !auth_refreshed {
                 if let Some(provider) = &self.token_provider {
@@ -497,7 +444,6 @@ impl ApiComponent {
             }
 
             if status == StatusCode::TOO_MANY_REQUESTS {
-                self.record_rate_limit_error().await;
                 let retry_after = response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
@@ -934,38 +880,6 @@ impl ApiComponent {
             tokio::time::sleep(wait_time).await;
         }
     }
-
-    /// API呼び出し統計を記録
-    async fn record_api_call(&self, duration: Duration, success: bool) {
-        let mut metrics = self.metrics.lock().await;
-        metrics.record_call(duration, success);
-    }
-
-    /// レート制限エラーを記録
-    async fn record_rate_limit_error(&self) {
-        let mut metrics = self.metrics.lock().await;
-        metrics.rate_limit_errors += 1;
-    }
-
-    /// API統計情報を取得
-    ///
-    /// # 副作用
-    /// - 内部メトリクスデータの読み取り（非破壊的）
-    ///
-    /// # 事前条件
-    /// - コンポーネントが初期化されている
-    ///
-    /// # 事後条件
-    /// - 現在のAPI統計情報が返される
-    /// - メトリクスの値は呼び出し時点でのスナップショット
-    ///
-    /// # 不変条件
-    /// - 内部のメトリクスデータは変更されない
-    /// - コンポーネントの状態は保持される
-    pub async fn get_metrics(&self) -> ApiCallMetrics {
-        let metrics = self.metrics.lock().await;
-        metrics.clone()
-    }
 }
 
 #[async_trait]
@@ -982,20 +896,6 @@ impl ComponentLifecycle for ApiComponent {
 
     async fn shutdown(&mut self) -> AppResult<()> {
         log::info!("Shutting down ApiComponent");
-
-        // メトリクスのログ出力
-        let metrics = self.get_metrics().await;
-        log::info!(
-            "API call statistics: total={}, success={}, errors={}, rate_limit_errors={}",
-            metrics.total_calls,
-            metrics.successful_calls,
-            metrics.error_calls,
-            metrics.rate_limit_errors
-        );
-
-        if let Some(avg_response_time) = metrics.average_response_time() {
-            log::info!("Average API response time: {:?}", avg_response_time);
-        }
 
         log::info!("ApiComponent shut down successfully");
         Ok(())
