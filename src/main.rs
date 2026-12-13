@@ -1,5 +1,5 @@
 use eframe::egui;
-use zoom_video_mover_lib::gui::setup_gui_appearance;
+use zoom_video_mover_lib::gui::{setup_gui_appearance, DEFAULT_WINDOW_SIZE};
 use zoom_video_mover_lib::windows_console;
 
 use zoom_video_mover_lib::ZoomDownloaderApp;
@@ -28,7 +28,7 @@ fn main() -> Result<(), eframe::Error> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([820.0, 650.0]) // Optimized size for GUI display
+            .with_inner_size(DEFAULT_WINDOW_SIZE)
             .with_title("Zoom Recording Downloader"),
         // 描画は glow（OpenGL）に固定する。eframe 0.34 以降の既定は wgpu だが、
         // このアプリは glow だけを有効にしている（Cargo.toml）。

@@ -37,15 +37,24 @@ use std::collections::VecDeque;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use theme::{
-    BG_BASE, BG_CARD, BORDER_DEFAULT, ERROR_TEXT, PRIMARY, SUCCESS_TEXT, TEXT_ON_PRIMARY,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    button_row, pin_bottom, text_row, BG_BASE, BG_CARD, BORDER_DEFAULT, ERROR_TEXT, PRIMARY,
+    SUCCESS_TEXT, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+
+/// ウィンドウの初期サイズ（幅, 高さ。論理ピクセル）
+///
+/// 既定の状態で、どの画面も画面全体をスクロールせずに表示できる大きさ
+/// （スクロールするのは一覧・ログ・認可 URL の欄だけ）。
+pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [820.0, 800.0];
 
 /// ダウンロードログの最大保持行数（超えた分は古い行から捨てる）
 pub const DOWNLOAD_LOG_CAPACITY: usize = 1000;
 
 /// 処理中（検索・ダウンロード）の定期再描画間隔。メッセージ受信時は送信側が即座に起こす
 const BUSY_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
+
+/// ステータスバーの文字の大きさ
+const STATUS_TEXT_SIZE: f32 = 14.0;
 
 #[derive(Debug, PartialEq)]
 pub enum AppScreen {
@@ -246,21 +255,20 @@ impl ZoomDownloaderApp {
 
                 ui.add_space(8.0);
 
-                // 現在のタブコンテンツ表示エリア
-                match self.current_screen {
-                    AppScreen::Config => self.render_config(ui),
-                    AppScreen::Auth => self.render_auth(ui),
-                    AppScreen::Recordings => self.render_recordings(ui),
-                    AppScreen::Progress => self.render_progress(ui),
-                    AppScreen::Error => {
-                        self.render_error(ui);
-                    }
-                }
-
-                ui.add_space(8.0);
-
-                // MC003: ステータスバー
-                self.render_status_bar(ui);
+                // MC003: ステータスバーはウィンドウの下端に固定し、その上の残りを現在のタブの画面に使う
+                pin_bottom(
+                    ui,
+                    self,
+                    8.0,
+                    |ui, app| app.render_status_bar(ui),
+                    |ui, app| match app.current_screen {
+                        AppScreen::Config => app.render_config(ui),
+                        AppScreen::Auth => app.render_auth(ui),
+                        AppScreen::Recordings => app.render_recordings(ui),
+                        AppScreen::Progress => app.render_progress(ui),
+                        AppScreen::Error => app.render_error(ui),
+                    },
+                );
             });
 
         if self.is_downloading || self.is_searching {
@@ -273,7 +281,7 @@ impl ZoomDownloaderApp {
     /// # 副作用
     /// - クリックされたタブの画面へ切り替える
     fn render_tabs(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        button_row(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
             let tabs: Vec<(&str, AppScreen, bool)> = vec![
@@ -306,8 +314,9 @@ impl ZoomDownloaderApp {
                     PRIMARY
                 } else {
                     Color32::TRANSPARENT
-                });
-                if ui.add_sized([100.0, 36.0], btn).clicked() {
+                })
+                .min_size(egui::vec2(100.0, 0.0));
+                if ui.add(btn).clicked() {
                     self.current_screen = screen;
                 }
             }
@@ -315,6 +324,10 @@ impl ZoomDownloaderApp {
     }
 
     /// MC003: ステータスバーをレンダリングする
+    ///
+    /// 下から上へ並ぶレイアウトの中でも下へはみ出さないよう、行の高さは文字の高さに固定する。
+    /// メッセージは1行に収める。長い文や複数行のメッセージ（API のエラー応答を含むものなど）は
+    /// 末尾を省略し、全文はポインタを重ねると表示される（エラーの全文はエラー画面にも表示される）。
     fn render_status_bar(&self, ui: &mut egui::Ui) {
         egui::Frame::new()
             .fill(BG_CARD)
@@ -322,10 +335,10 @@ impl ZoomDownloaderApp {
             .stroke(egui::Stroke::new(1.0, BORDER_DEFAULT))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                text_row(ui, STATUS_TEXT_SIZE, |ui| {
                     ui.add(egui::Label::new(
                         egui::RichText::new("Status:")
-                            .size(14.0)
+                            .size(STATUS_TEXT_SIZE)
                             .color(TEXT_SECONDARY),
                     ));
                     let status_color = if self.error_message.is_empty() {
@@ -333,11 +346,14 @@ impl ZoomDownloaderApp {
                     } else {
                         ERROR_TEXT
                     };
-                    ui.add(egui::Label::new(
-                        egui::RichText::new(&self.status_message)
-                            .size(14.0)
-                            .color(status_color),
-                    ));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&self.status_message)
+                                .size(STATUS_TEXT_SIZE)
+                                .color(status_color),
+                        )
+                        .truncate(),
+                    );
                 });
             });
     }

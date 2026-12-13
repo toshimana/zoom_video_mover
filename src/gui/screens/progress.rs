@@ -1,11 +1,33 @@
 //! SC005: ダウンロード進捗画面
 
 use crate::gui::theme::{
-    add_progress_bar, card_frame, BTN_CANCEL, BTN_PAUSE, BTN_SAVE, TEXT_ON_PRIMARY, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    add_progress_bar, button_row, card_frame, list_height, pin_bottom, screen_scroll, BTN_CANCEL,
+    BTN_PAUSE, BTN_SAVE, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::gui::ZoomDownloaderApp;
 use eframe::egui;
+
+/// ダウンロードログの見える範囲の最小の高さ（egui の ScrollArea の既定の最小値と同じ）
+///
+/// 既定のウィンドウでは、現在のファイルを表示していてもログに 94 px 残るので、画面全体はスクロールしない
+/// （UI-020 で確認している）。
+const DOWNLOAD_LOG_MIN_HEIGHT: f32 = 64.0;
+
+/// 進捗率の表示（例: `50%`）。egui の ProgressBar が表示していたのと同じく、小数点以下は切り捨てる
+///
+/// # 不変条件
+/// - 純粋関数
+fn percent_text(fraction: f32) -> String {
+    format!("{}%", (fraction * 100.0) as usize)
+}
+
+/// 受信量の表示（例: `12.3 MB`）。総サイズが不明なときに進捗率の代わりに使う
+///
+/// # 不変条件
+/// - 純粋関数
+fn received_text(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
+}
 
 impl ZoomDownloaderApp {
     /// SC005: ダウンロード進捗画面をレンダリングする
@@ -13,6 +35,18 @@ impl ZoomDownloaderApp {
     /// # 副作用
     /// - 一時停止・再開・キャンセルのボタン操作を処理する
     pub(in crate::gui) fn render_progress(&mut self, ui: &mut egui::Ui) {
+        // 統計と Status の行は、画面の下端に固定する
+        pin_bottom(
+            ui,
+            self,
+            6.0,
+            |ui, app| app.render_progress_summary(ui),
+            |ui, app| screen_scroll(ui, "progress_screen", |ui| app.render_progress_contents(ui)),
+        );
+    }
+
+    /// SC005: ダウンロード進捗画面の中身（画面のスクロール領域の中に置く）
+    fn render_progress_contents(&mut self, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(
             egui::RichText::new("ダウンロード進捗")
                 .size(26.0)
@@ -27,70 +61,58 @@ impl ZoomDownloaderApp {
             let overall = &self.download_view.overall;
             ui.add(egui::Label::new(
                 egui::RichText::new(format!(
-                    "Overall Progress ({}/{} files)",
+                    "Overall Progress ({}/{} files) - {}",
                     overall.finished_files(),
-                    overall.total_files
+                    overall.total_files,
+                    percent_text(overall.fraction())
                 ))
                 .color(TEXT_SECONDARY),
             ));
-            add_progress_bar(
-                ui,
-                egui::ProgressBar::new(overall.fraction()).show_percentage(),
-            );
+            add_progress_bar(ui, egui::ProgressBar::new(overall.fraction()));
 
             ui.add_space(10.0);
 
             // PR002: 現在ファイル名
             if let Some(current_file) = &self.download_view.current_file {
-                ui.add(egui::Label::new(
-                    egui::RichText::new(format!("Current: {}", current_file)).color(TEXT_PRIMARY),
-                ));
-
-                // PR003: ファイル進捗バー（総サイズ不明時は受信量のみ表示）
-                let bytes = self
-                    .download_view
-                    .current_entry()
-                    .map(|(bytes, _)| bytes)
-                    .unwrap_or(0);
-                let bar = match self.download_view.current_fraction() {
-                    Some(fraction) => egui::ProgressBar::new(fraction).show_percentage(),
-                    None => egui::ProgressBar::new(0.0)
-                        .text(format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)),
+                // PR003: ファイル進捗（総サイズ不明時は、進捗率の代わりに受信量を表示する）
+                let fraction = self.download_view.current_fraction();
+                let amount = match fraction {
+                    Some(fraction) => percent_text(fraction),
+                    None => received_text(
+                        self.download_view
+                            .current_entry()
+                            .map(|(bytes, _)| bytes)
+                            .unwrap_or(0),
+                    ),
                 };
-                add_progress_bar(ui, bar);
+                ui.add(egui::Label::new(
+                    egui::RichText::new(format!("Current: {} - {}", current_file, amount))
+                        .color(TEXT_PRIMARY),
+                ));
+                add_progress_bar(ui, egui::ProgressBar::new(fraction.unwrap_or(0.0)));
             }
 
             ui.add_space(12.0);
 
             // PR004 & PR005: 制御ボタン
-            ui.horizontal(|ui| {
+            button_row(ui, |ui| {
                 let controls_enabled = self.is_downloading && !self.is_cancelling;
                 if self.is_download_paused {
                     let resume_button =
                         egui::Button::new(egui::RichText::new("再開").color(TEXT_ON_PRIMARY))
                             .fill(BTN_SAVE)
-                            .corner_radius(egui::CornerRadius::same(8));
-                    if ui
-                        .add_enabled_ui(controls_enabled, |ui| {
-                            ui.add_sized([120.0, 40.0], resume_button)
-                        })
-                        .inner
-                        .clicked()
-                    {
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(egui::vec2(120.0, 0.0));
+                    if ui.add_enabled(controls_enabled, resume_button).clicked() {
                         self.resume_download();
                     }
                 } else {
                     let pause_button =
                         egui::Button::new(egui::RichText::new("一時停止").color(TEXT_ON_PRIMARY))
                             .fill(BTN_PAUSE)
-                            .corner_radius(egui::CornerRadius::same(8));
-                    if ui
-                        .add_enabled_ui(controls_enabled, |ui| {
-                            ui.add_sized([120.0, 40.0], pause_button)
-                        })
-                        .inner
-                        .clicked()
-                    {
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(egui::vec2(120.0, 0.0));
+                    if ui.add_enabled(controls_enabled, pause_button).clicked() {
                         self.pause_download();
                     }
                 }
@@ -105,14 +127,9 @@ impl ZoomDownloaderApp {
                 let cancel_button =
                     egui::Button::new(egui::RichText::new(cancel_label).color(TEXT_ON_PRIMARY))
                         .fill(BTN_CANCEL)
-                        .corner_radius(egui::CornerRadius::same(8));
-                if ui
-                    .add_enabled_ui(controls_enabled, |ui| {
-                        ui.add_sized([120.0, 40.0], cancel_button)
-                    })
-                    .inner
-                    .clicked()
-                {
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .min_size(egui::vec2(120.0, 0.0));
+                if ui.add_enabled(controls_enabled, cancel_button).clicked() {
                     self.cancel_download();
                 }
             });
@@ -128,8 +145,12 @@ impl ZoomDownloaderApp {
             ui.add_space(4.0);
             let font = egui::FontId::proportional(13.0);
             let row_height = ui.fonts_mut(|f| f.row_height(&font));
+            // カードの残りの高さをすべて使う（ウィンドウを大きくすると伸びる）
+            let height = list_height(ui.available_height(), DOWNLOAD_LOG_MIN_HEIGHT);
             egui::ScrollArea::vertical()
-                .max_height(200.0)
+                .id_salt("download_log")
+                .max_height(height)
+                .min_scrolled_height(height)
                 .auto_shrink([false, true])
                 .stick_to_bottom(true)
                 .show_rows(ui, row_height, self.download_log.len(), |ui, row_range| {
@@ -145,9 +166,15 @@ impl ZoomDownloaderApp {
                     }
                 });
         });
+    }
 
-        ui.add_space(6.0);
-
+    /// SC005: 統計と状態の行（画面の下端に固定する。下から上へ並ぶので、下の行を先に追加する）
+    fn render_progress_summary(&self, ui: &mut egui::Ui) {
+        ui.add(egui::Label::new(
+            egui::RichText::new(format!("Status: {}", self.status_message))
+                .size(14.0)
+                .color(TEXT_SECONDARY),
+        ));
         // PR007: 統計情報
         let overall = &self.download_view.overall;
         ui.add(egui::Label::new(
@@ -157,11 +184,6 @@ impl ZoomDownloaderApp {
             ))
             .size(14.0)
             .color(TEXT_SECONDARY),
-        ));
-        ui.add(egui::Label::new(
-            egui::RichText::new(format!("Status: {}", self.status_message))
-                .size(14.0)
-                .color(TEXT_SECONDARY),
         ));
     }
 }

@@ -1,8 +1,8 @@
 //! SC002: 設定画面
 
 use crate::gui::theme::{
-    card_frame, BTN_LOAD, BTN_SAVE, SUCCESS_BG, SUCCESS_TEXT, TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY,
-    TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
+    button_row, card_frame, screen_scroll, BTN_LOAD, BTN_SAVE, SUCCESS_BG, SUCCESS_TEXT,
+    TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
 };
 use crate::gui::ZoomDownloaderApp;
 use eframe::egui;
@@ -14,6 +14,11 @@ impl ZoomDownloaderApp {
     /// - 出力ディレクトリが未入力なら既定値を設定する
     /// - 保存・読込ボタンで設定ファイルを読み書きする
     pub(in crate::gui) fn render_config(&mut self, ui: &mut egui::Ui) {
+        screen_scroll(ui, "config_screen", |ui| self.render_config_contents(ui));
+    }
+
+    /// SC002: 設定画面の中身（画面のスクロール領域の中に置く）
+    fn render_config_contents(&mut self, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(
             egui::RichText::new("設定")
                 .size(26.0)
@@ -39,10 +44,10 @@ impl ZoomDownloaderApp {
                         egui::RichText::new("Client ID").color(TEXT_SECONDARY),
                     ));
                     let id_changed = ui
-                        .add_sized(
-                            [field_width, 30.0],
+                        .add(
                             egui::TextEdit::singleline(&mut self.client_id)
-                                .margin(TEXT_EDIT_MARGIN),
+                                .margin(TEXT_EDIT_MARGIN)
+                                .desired_width(field_width),
                         )
                         .changed();
                     ui.end_row();
@@ -52,11 +57,11 @@ impl ZoomDownloaderApp {
                         egui::RichText::new("Client Secret").color(TEXT_SECONDARY),
                     ));
                     let secret_changed = ui
-                        .add_sized(
-                            [field_width, 30.0],
+                        .add(
                             egui::TextEdit::singleline(&mut self.client_secret)
                                 .password(true)
-                                .margin(TEXT_EDIT_MARGIN),
+                                .margin(TEXT_EDIT_MARGIN)
+                                .desired_width(field_width),
                         )
                         .changed();
                     ui.end_row();
@@ -71,9 +76,10 @@ impl ZoomDownloaderApp {
                     if self.output_dir.is_empty() {
                         self.output_dir = self.get_default_downloads_dir();
                     }
-                    ui.add_sized(
-                        [field_width, 30.0],
-                        egui::TextEdit::singleline(&mut self.output_dir).margin(TEXT_EDIT_MARGIN),
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.output_dir)
+                            .margin(TEXT_EDIT_MARGIN)
+                            .desired_width(field_width),
                     );
                     ui.end_row();
                 });
@@ -82,12 +88,13 @@ impl ZoomDownloaderApp {
         ui.add_space(12.0);
 
         // CF004 & CF005: 設定保存・読込ボタン
-        ui.horizontal(|ui| {
+        button_row(ui, |ui| {
             let save_button =
                 egui::Button::new(egui::RichText::new("設定を保存").color(TEXT_ON_PRIMARY))
                     .fill(BTN_SAVE)
-                    .corner_radius(egui::CornerRadius::same(8));
-            if ui.add_sized([140.0, 40.0], save_button).clicked() {
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(egui::vec2(140.0, 0.0));
+            if ui.add(save_button).clicked() {
                 self.save_config();
             }
 
@@ -96,8 +103,9 @@ impl ZoomDownloaderApp {
             let load_button =
                 egui::Button::new(egui::RichText::new("設定を読込").color(TEXT_ON_PRIMARY))
                     .fill(BTN_LOAD)
-                    .corner_radius(egui::CornerRadius::same(8));
-            if ui.add_sized([140.0, 40.0], load_button).clicked() {
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(egui::vec2(140.0, 0.0));
+            if ui.add(load_button).clicked() {
                 self.load_config();
             }
         });

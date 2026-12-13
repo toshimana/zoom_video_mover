@@ -7,18 +7,15 @@
 use super::helpers::run_frame;
 use egui::epaint::ClippedPrimitive;
 use std::path::Path;
-use zoom_video_mover_lib::gui::{setup_gui_appearance, ZoomDownloaderApp};
+use zoom_video_mover_lib::gui::{setup_gui_appearance, ZoomDownloaderApp, DEFAULT_WINDOW_SIZE};
 
-/// スクリーンショットのサイズ（本番ウィンドウの初期サイズ。src/main.rs と同じ）
-const SCREENSHOT_WIDTH: u32 = 820;
-const SCREENSHOT_HEIGHT: u32 = 650;
+/// スクリーンショットのサイズ（本番ウィンドウの初期サイズ `DEFAULT_WINDOW_SIZE`。src/main.rs も同じ定数を使う）
+const SCREENSHOT_WIDTH: u32 = DEFAULT_WINDOW_SIZE[0] as u32;
+const SCREENSHOT_HEIGHT: u32 = DEFAULT_WINDOW_SIZE[1] as u32;
 
 /// 本番ウィンドウの初期サイズの矩形（egui の論理座標）
 pub fn default_window_rect() -> egui::Rect {
-    egui::Rect::from_min_size(
-        egui::Pos2::ZERO,
-        egui::vec2(SCREENSHOT_WIDTH as f32, SCREENSHOT_HEIGHT as f32),
-    )
+    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::from(DEFAULT_WINDOW_SIZE))
 }
 
 /// wgpuデバイスとキューをヘッドレスで作成する

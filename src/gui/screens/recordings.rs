@@ -1,12 +1,18 @@
 //! SC004: 録画リスト画面
 
 use crate::gui::theme::{
-    card_frame, BORDER_DEFAULT, PRIMARY, TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
+    button_row, card_frame, list_height, pin_bottom, screen_scroll, BORDER_DEFAULT, PRIMARY,
+    TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
 };
 use crate::gui::ZoomDownloaderApp;
 use chrono::{Datelike, Local};
 use eframe::egui;
+
+/// 録画一覧の見える範囲の最小の高さ（ウィンドウが低いときは、画面全体をスクロールして見る）
+const RECORDINGS_LIST_MIN_HEIGHT: f32 = 120.0;
+
+/// 選択数バッジの文字の大きさ
+const BADGE_TEXT_SIZE: f32 = 13.0;
 
 impl ZoomDownloaderApp {
     /// SC004: 録画リスト画面をレンダリングする
@@ -15,6 +21,30 @@ impl ZoomDownloaderApp {
     /// - 検索期間が未入力なら既定値（当月1日〜今日）を設定する
     /// - 検索・選択・ダウンロード開始の操作を処理する
     pub(in crate::gui) fn render_recordings(&mut self, ui: &mut egui::Ui) {
+        // 選択数とダウンロードボタンの行は、録画があるときだけ画面の下端に固定する。
+        // 録画がないときも同じ `pin_bottom` を通して、Ui の階層を変えない（階層が変わると、
+        // 画面のスクロール位置と入力欄のフォーカスが、検索結果が届いたときに失われる）。
+        let has_recordings = self.recordings.is_some();
+        let gap = if has_recordings { 8.0 } else { 0.0 };
+        pin_bottom(
+            ui,
+            self,
+            gap,
+            |ui, app| {
+                if has_recordings {
+                    app.render_download_row(ui);
+                }
+            },
+            |ui, app| {
+                screen_scroll(ui, "recordings_screen", |ui| {
+                    app.render_recordings_contents(ui)
+                })
+            },
+        );
+    }
+
+    /// SC004: 録画リスト画面の中身（画面のスクロール領域の中に置く）
+    fn render_recordings_contents(&mut self, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(
             egui::RichText::new("録画リスト")
                 .size(26.0)
@@ -28,7 +58,7 @@ impl ZoomDownloaderApp {
             ui.add(egui::Label::new(
                 egui::RichText::new("検索期間").color(TEXT_SECONDARY),
             ));
-            ui.horizontal(|ui| {
+            button_row(ui, |ui| {
                 ui.add(egui::Label::new(
                     egui::RichText::new("From").color(TEXT_SECONDARY),
                 ));
@@ -37,9 +67,13 @@ impl ZoomDownloaderApp {
                     let month_start = today.with_day(1).unwrap();
                     self.from_date = month_start.format("%Y-%m-%d").to_string();
                 }
-                ui.add_sized(
-                    [150.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.from_date).margin(TEXT_EDIT_MARGIN),
+                // 日付の欄には名前（id_salt）を付ける。付けないと Id が描画の順番から自動で決まり、
+                // 下端の行が現れたとき（検索結果が届いたとき）に Id が変わって、入力中のフォーカスが外れる
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.from_date)
+                        .id_salt("recordings_from_date")
+                        .margin(TEXT_EDIT_MARGIN)
+                        .desired_width(150.0),
                 );
 
                 ui.add(egui::Label::new(
@@ -48,9 +82,11 @@ impl ZoomDownloaderApp {
                 if self.to_date.is_empty() {
                     self.to_date = Local::now().date_naive().format("%Y-%m-%d").to_string();
                 }
-                ui.add_sized(
-                    [150.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.to_date).margin(TEXT_EDIT_MARGIN),
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.to_date)
+                        .id_salt("recordings_to_date")
+                        .margin(TEXT_EDIT_MARGIN)
+                        .desired_width(150.0),
                 );
 
                 // RL003: 検索実行ボタン
@@ -59,14 +95,16 @@ impl ZoomDownloaderApp {
                     let disabled_btn =
                         egui::Button::new(egui::RichText::new("検索中...").color(TEXT_SECONDARY))
                             .fill(BORDER_DEFAULT)
-                            .corner_radius(egui::CornerRadius::same(8));
-                    ui.add_sized([120.0, 36.0], disabled_btn);
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(egui::vec2(120.0, 0.0));
+                    ui.add(disabled_btn);
                 } else {
                     let search_btn =
                         egui::Button::new(egui::RichText::new("検索実行").color(TEXT_ON_PRIMARY))
                             .fill(PRIMARY)
-                            .corner_radius(egui::CornerRadius::same(8));
-                    if ui.add_sized([120.0, 36.0], search_btn).clicked() {
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(egui::vec2(120.0, 0.0));
+                    if ui.add(search_btn).clicked() {
                         self.fetch_recordings();
                     }
                 }
@@ -94,23 +132,37 @@ impl ZoomDownloaderApp {
 
             card_frame().show(ui, |ui| {
                 // ヘッダー行: 選択数バッジ + 全選択/全解除
-                ui.horizontal(|ui| {
+                button_row(ui, |ui| {
                     ui.add(egui::Label::new(
                         egui::RichText::new("録画一覧").strong().color(TEXT_PRIMARY),
                     ));
 
-                    // 選択数バッジ
-                    egui::Frame::new()
-                        .fill(PRIMARY)
-                        .corner_radius(egui::CornerRadius::same(12))
-                        .inner_margin(egui::Margin::symmetric(10, 3))
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(
-                                egui::RichText::new(format!("{}", self.selected_recordings.len()))
-                                    .color(TEXT_ON_PRIMARY)
-                                    .size(13.0),
-                            ));
-                        });
+                    // 選択数バッジ。横並びの行の中の Frame は行の高さいっぱいに伸びるので、
+                    // バッジの高さ（文字の行の高さ + 上下の余白）の帯を行の中央に確保して、その中に描く
+                    let badge_margin = egui::Margin::symmetric(10, 3);
+                    let badge_height = ui
+                        .fonts_mut(|f| f.row_height(&egui::FontId::proportional(BADGE_TEXT_SIZE)))
+                        + badge_margin.sum().y;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), badge_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(PRIMARY)
+                                .corner_radius(egui::CornerRadius::same(12))
+                                .inner_margin(badge_margin)
+                                .show(ui, |ui| {
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{}",
+                                            self.selected_recordings.len()
+                                        ))
+                                        .color(TEXT_ON_PRIMARY)
+                                        .size(BADGE_TEXT_SIZE),
+                                    ));
+                                });
+                        },
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let deselect_btn =
@@ -130,28 +182,32 @@ impl ZoomDownloaderApp {
 
                 ui.add_space(6.0);
 
-                // 録画リスト
+                // 録画リスト（カードの残りの高さをすべて使う。ウィンドウを大きくすると伸びる）
+                let height = list_height(ui.available_height(), RECORDINGS_LIST_MIN_HEIGHT);
                 egui::ScrollArea::vertical()
-                    .max_height(300.0)
+                    .id_salt("recordings_list")
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for meeting in &recordings.meetings {
-                            ui.horizontal(|ui| {
-                                let mut meeting_selected =
-                                    self.selected_recordings.contains(&meeting.uuid);
-                                if ui
-                                    .checkbox(
-                                        &mut meeting_selected,
-                                        format!("Meeting - {}", meeting.topic),
-                                    )
-                                    .changed()
-                                {
-                                    if meeting_selected {
-                                        self.selected_recordings.insert(meeting.uuid.clone());
-                                    } else {
-                                        self.selected_recordings.remove(&meeting.uuid);
-                                    }
+                            // 会議名は長さが決まっていないので、横並びの行に入れず、一覧の幅で折り返す
+                            // （横並びの行の中では折り返されず、一覧がカードの外まで広がる）
+                            let mut meeting_selected =
+                                self.selected_recordings.contains(&meeting.uuid);
+                            if ui
+                                .checkbox(
+                                    &mut meeting_selected,
+                                    format!("Meeting - {}", meeting.topic),
+                                )
+                                .changed()
+                            {
+                                if meeting_selected {
+                                    self.selected_recordings.insert(meeting.uuid.clone());
+                                } else {
+                                    self.selected_recordings.remove(&meeting.uuid);
                                 }
-                            });
+                            }
 
                             for file in &meeting.recording_files {
                                 ui.horizontal(|ui| {
@@ -188,35 +244,6 @@ impl ZoomDownloaderApp {
                         }
                     });
             });
-
-            ui.add_space(8.0);
-
-            // ダウンロードボタン
-            ui.horizontal(|ui| {
-                ui.add(egui::Label::new(
-                    egui::RichText::new(format!(
-                        "Selected: {} items",
-                        self.selected_recordings.len()
-                    ))
-                    .color(TEXT_SECONDARY),
-                ));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let dl_btn = egui::Button::new(
-                        egui::RichText::new("ダウンロード").color(TEXT_ON_PRIMARY),
-                    )
-                    .fill(PRIMARY)
-                    .corner_radius(egui::CornerRadius::same(8));
-                    if ui
-                        .add_enabled(
-                            !self.selected_recordings.is_empty() && !self.is_downloading,
-                            dl_btn,
-                        )
-                        .clicked()
-                    {
-                        self.start_download();
-                    }
-                });
-            });
         } else {
             // 空状態
             card_frame().show(ui, |ui| {
@@ -228,5 +255,36 @@ impl ZoomDownloaderApp {
                 ));
             });
         }
+    }
+
+    /// SC004: 選択数とダウンロードボタンの行（画面の下端に固定する）
+    ///
+    /// # 副作用
+    /// - ダウンロードボタンでダウンロードを開始する
+    fn render_download_row(&mut self, ui: &mut egui::Ui) {
+        button_row(ui, |ui| {
+            ui.add(egui::Label::new(
+                egui::RichText::new(format!(
+                    "Selected: {} items",
+                    self.selected_recordings.len()
+                ))
+                .color(TEXT_SECONDARY),
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dl_btn =
+                    egui::Button::new(egui::RichText::new("ダウンロード").color(TEXT_ON_PRIMARY))
+                        .fill(PRIMARY)
+                        .corner_radius(egui::CornerRadius::same(8));
+                if ui
+                    .add_enabled(
+                        !self.selected_recordings.is_empty() && !self.is_downloading,
+                        dl_btn,
+                    )
+                    .clicked()
+                {
+                    self.start_download();
+                }
+            });
+        });
     }
 }

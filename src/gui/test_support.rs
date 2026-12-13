@@ -129,6 +129,11 @@ impl ZoomDownloaderApp {
         self.selected_recordings.insert(id.to_string());
     }
 
+    /// 認証コード入力欄の内容を設定する
+    pub fn set_auth_code(&mut self, code: &str) {
+        self.auth_code = code.to_string();
+    }
+
     pub fn set_output_dir(&mut self, dir: &str) {
         self.output_dir = dir.to_string();
     }

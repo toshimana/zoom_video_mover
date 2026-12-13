@@ -6,6 +6,7 @@
 //! `cargo test --features test-support --test gui_tests screenshot -- --nocapture`
 //! で実行し、tests/snapshots/（gitignore対象）にPNG画像を出力する。
 //! wgpu アダプタが無い環境（GPUなしのCIランナー等）では描画をスキップして成功扱いとする。
+use super::fixtures::{auth_app, error_app, progress_app, recordings_app, AUTH_URL};
 use super::helpers::{create_test_app, test_session};
 use super::screenshot::render_app_to_png;
 use std::path::PathBuf;
@@ -68,4 +69,28 @@ fn screenshot_error_screen() {
     app.set_error_message("Test error: connection timeout".to_string());
     app.set_current_screen(AppScreen::Error);
     generate_screenshot(&mut app, "error_screen.png");
+}
+
+/// 認証コード待ちの認証画面（認可 URL を表示し、認証コードを入力済み）のスクリーンショット成果物を生成する
+#[test]
+fn screenshot_auth_in_progress_screen() {
+    generate_screenshot(&mut auth_app(AUTH_URL), "auth_in_progress_screen.png");
+}
+
+/// 録画一覧を表示した録画リスト画面のスクリーンショット成果物を生成する
+#[test]
+fn screenshot_recordings_list_screen() {
+    generate_screenshot(&mut recordings_app(), "recordings_list_screen.png");
+}
+
+/// ダウンロード中（現在のファイルとログを表示）の進捗画面のスクリーンショット成果物を生成する
+#[test]
+fn screenshot_progress_with_log_screen() {
+    generate_screenshot(&mut progress_app(), "progress_with_log_screen.png");
+}
+
+/// リトライできるエラーを表示したエラー画面のスクリーンショット成果物を生成する
+#[test]
+fn screenshot_error_with_retry_screen() {
+    generate_screenshot(&mut error_app(), "error_with_retry_screen.png");
 }

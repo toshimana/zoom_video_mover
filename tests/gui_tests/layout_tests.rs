@@ -1,0 +1,827 @@
+//! レイアウトのテスト（UI-010〜UI-027）
+//!
+//! ウィンドウの初期サイズ（`default_window_rect()`）で各画面を描画し、accesskit のツリーから
+//! 実際のウィジェットの矩形を測って、操作に必要な要素がウィンドウに収まっていることを検証する。
+//! UI-016・UI-021・UI-026 は、それより小さい・大きいウィンドウでも確かめる。UI-022・UI-023 は、表示倍率を変えて確かめる。
+//! UI-024・UI-025 は、長い文字（エラーのメッセージ、会議名）で確かめる。UI-027 は、フォーカスが保たれることを確かめる。
+//! 「ウィンドウに収まる」とは `window.contains_rect(rect)` のこと。
+//! ステータスバーの Label は文字がちょうど `Status:` のもの（進捗画面にある `Status: <メッセージ>` とは別）。
+
+use super::fixtures::{
+    all_tabs_app, auth_app, auth_app_with, config_app, error_app, error_app_with_message,
+    fake_recordings, log_lines, long_auth_url, progress_app, recordings_app, recordings_app_with,
+    FIRST_MEETING_CHECKBOX,
+};
+use super::helpers::{mock_services, test_session};
+use super::layout::{assert_above, assert_inside, Measured, Probe, TOLERANCE};
+use egui::accesskit::Role;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zoom_video_mover_lib::gui::{AppScreen, ZoomDownloaderApp};
+use zoom_video_mover_lib::services::{DownloadOutcome, MockAuthService, MockDownloadService};
+
+/// 状態ごとに回すフレーム数
+///
+/// レイアウトは最初のフレームから決まるが、スクロール位置（ログの末尾への追従）と
+/// スクロールバーの表示・非表示のアニメーションは前のフレームに依存するので、数フレーム回して落ち着かせる。
+const FRAMES: usize = 6;
+
+/// 画面の状態を作る関数（fixtures の `*_app` など）
+type MakeApp = fn() -> ZoomDownloaderApp;
+
+/// 測定結果から、ある要素の矩形を取り出す関数
+type FindRect = fn(&Measured) -> egui::Rect;
+
+/// アプリを既定のウィンドウで描画し、測定器と結果を返す
+fn measure(app: &mut ZoomDownloaderApp) -> (Probe, Measured) {
+    let mut probe = Probe::new();
+    let measured = probe.frames(app, FRAMES);
+    (probe, measured)
+}
+
+/// 同じ行のウィジェットが、上端と高さをそろえて並んでいること
+fn assert_same_top_and_height(row: &str, items: &[(&str, egui::Rect)]) {
+    let (first_name, first) = items[0];
+    for (name, rect) in &items[1..] {
+        assert!(
+            (rect.min.y - first.min.y).abs() <= TOLERANCE
+                && (rect.height() - first.height()).abs() <= TOLERANCE,
+            "{row}: {name} の上端・高さが {first_name} とそろっていない: \
+             {first_name} = (top {}, height {})、{name} = (top {}, height {})",
+            first.min.y,
+            first.height(),
+            rect.min.y,
+            rect.height()
+        );
+    }
+}
+
+/// UI-010: 設定画面で、検証メッセージとステータスバーがウィンドウに収まり、重ならないこと
+///
+/// ステータスバーはウィンドウの下端に固定され、設定画面はその上の領域（収まらなければ縦にスクロールする）
+/// に描画される。既定のウィンドウでは、検証メッセージがスクロールせずに見え、ステータスバーより上にあることを確認する
+/// （画面全体がスクロールしないことは UI-020 で確認する）。
+/// 検証メッセージはどの状態でも1行なので、高さは入力内容によらない。
+#[test]
+fn ui010_config_screen_fits_in_default_window() {
+    let mut app = config_app();
+    let (probe, m) = measure(&mut app);
+    let window = probe.window();
+
+    let message = m.label("Client ID is required");
+    let status = m.status();
+    assert_inside(window, message, "検証メッセージ");
+    assert_inside(window, status, "Status ラベル");
+    assert_above(message, "検証メッセージ", status, "Status ラベル");
+}
+
+/// UI-011: 認証待ちの画面で、`認証完了` ボタンが収まり、URL の長さで位置が変わらないこと
+///
+/// 認証コードを入れて押すのは `認証完了` なので、ウィンドウの外にあると認証を完了できない。
+/// 認可 URL は 260 文字でも 600 文字でも、複数行の入力欄は同じ高さで表示されるはずなので、
+/// ボタンの矩形は URL の長さによらず同じでなければならない。
+#[test]
+fn ui011_auth_complete_button_fits_and_is_stable() {
+    let mut app = auth_app(super::fixtures::AUTH_URL);
+    let (probe, m) = measure(&mut app);
+    let window = probe.window();
+
+    let button = m.button("認証完了");
+    let status = m.status();
+    assert_inside(window, button, "認証完了 ボタン");
+    assert_inside(window, status, "Status ラベル");
+    assert_above(button, "認証完了 ボタン", status, "Status ラベル");
+
+    let mut long_app = auth_app(&long_auth_url());
+    let (_, long) = measure(&mut long_app);
+    let long_button = long.button("認証完了");
+    assert!(
+        (long_button.min - button.min).abs().max_elem() <= TOLERANCE
+            && (long_button.max - button.max).abs().max_elem() <= TOLERANCE,
+        "URL が 600 文字のとき 認証完了 ボタンの位置が変わった: 260 文字 = {button:?}、600 文字 = {long_button:?}"
+    );
+}
+
+/// UI-012: 録画リスト画面で、ダウンロードボタンと一覧が収まり、一覧が十分な高さを持つこと
+///
+/// 一覧はスクロール領域なので、画面の残りの高さに合わせて伸び縮みするはずである。
+/// ボタン・`Selected:` 表示・ステータスバーがウィンドウの外に出ず、一覧の見える範囲が
+/// 100 px 以上あり、ボタンに重ならないことを確認する。
+/// 一覧の見える範囲は、先頭会議のチェックボックスを含む最小の ScrollBar の矩形で測る。
+#[test]
+fn ui012_recordings_screen_fits_in_default_window() {
+    let mut app = recordings_app();
+    let (probe, m) = measure(&mut app);
+    let window = probe.window();
+
+    let button = m.button("ダウンロード");
+    let selected = m.label_starting_with("Selected:");
+    let status = m.status();
+    assert_inside(window, button, "ダウンロード ボタン");
+    assert_inside(window, selected, "Selected 表示");
+    assert_inside(window, status, "Status ラベル");
+    assert_above(button, "ダウンロード ボタン", status, "Status ラベル");
+
+    let first = m.rect(Role::CheckBox, FIRST_MEETING_CHECKBOX);
+    let list = m.scroll_view_around(first.center().y);
+    assert!(
+        list.height() >= 100.0,
+        "一覧の見える範囲が低すぎる: 高さ {}（100 以上のはず）、範囲 {list:?}",
+        list.height()
+    );
+    assert_inside(window, list, "一覧の見える範囲");
+    assert_above(list, "一覧の見える範囲", button, "ダウンロード ボタン");
+}
+
+/// UI-013: 進捗画面で、統計・ボタン・ステータスが収まり、ログが十分な高さを持つこと
+///
+/// ダウンロード中に操作する `一時停止` / `キャンセル` と、進行状況の統計・`Status: ...` が
+/// ウィンドウの外に出ないこと、ログの見える範囲が 60 px 以上あり統計に重ならないことを確認する。
+/// ログの見える範囲は、末尾付近の行（最後の行はステータスバーにも出るので、その1つ前）を
+/// 含む最小の ScrollBar の矩形で測る。
+#[test]
+fn ui013_progress_screen_fits_in_default_window() {
+    let mut app = progress_app();
+    let (probe, m) = measure(&mut app);
+    let window = probe.window();
+
+    let stats = m.label_starting_with("Completed: 2 / Skipped: 0 / Failed: 0");
+    let own_status = m.label_starting_with("Status: ");
+    let status = m.status();
+    let pause = m.button("一時停止");
+    let cancel = m.button("キャンセル");
+    assert_inside(window, stats, "統計 Label");
+    assert_inside(window, own_status, "進捗画面の Status: ... Label");
+    assert_inside(window, status, "Status ラベル");
+    assert_inside(window, pause, "一時停止 ボタン");
+    assert_inside(window, cancel, "キャンセル ボタン");
+
+    let near_last_line = &log_lines()[12];
+    let row = m.label(near_last_line);
+    let log = m.scroll_view_around(row.center().y);
+    assert!(
+        log.height() >= 60.0,
+        "ログの見える範囲が低すぎる: 高さ {}（60 以上のはず）、範囲 {log:?}",
+        log.height()
+    );
+    assert_above(log, "ログの見える範囲", stats, "統計 Label");
+}
+
+/// UI-014: エラー画面で、3つのボタンとステータスバーが収まること
+///
+/// `リトライ` / `設定に戻る` / `ログ出力` はエラーから復帰する唯一の操作なので、
+/// ウィンドウの外に出ると操作できない。
+#[test]
+fn ui014_error_screen_fits_in_default_window() {
+    let mut app = error_app();
+    let (probe, m) = measure(&mut app);
+    let window = probe.window();
+
+    let status = m.status();
+    assert_inside(window, status, "Status ラベル");
+    for name in ["リトライ", "設定に戻る", "ログ出力"] {
+        let button = m.button(name);
+        assert_inside(window, button, &format!("{name} ボタン"));
+        assert_above(button, &format!("{name} ボタン"), status, "Status ラベル");
+    }
+}
+
+/// UI-015: 進捗画面を見た後でも、録画一覧のスクロール位置が影響を受けないこと
+///
+/// 進捗画面のログと録画一覧が同じスクロール状態を共有していると、ログが末尾に張り付いた
+/// スクロール位置が録画一覧にも持ち込まれ、先頭の会議が見えなくなる。
+/// 同じ Context で進捗画面 → 録画リストと切り替えたときの先頭会議の位置が、
+/// 録画リストだけを表示した新しい Context での位置と一致することを確認する。
+#[test]
+fn ui015_list_scroll_state_is_independent_of_progress_log() {
+    let mut control_app = recordings_app();
+    let (_, control) = measure(&mut control_app);
+    let expected = control.rect(Role::CheckBox, FIRST_MEETING_CHECKBOX).min.y;
+
+    let mut app = progress_app();
+    let mut probe = Probe::new();
+    probe.frames(&mut app, FRAMES);
+    app.set_is_downloading(false);
+    app.set_current_screen(AppScreen::Recordings);
+    let m = probe.frames(&mut app, FRAMES);
+    let actual = m.rect(Role::CheckBox, FIRST_MEETING_CHECKBOX).min.y;
+
+    assert!(
+        (actual - expected).abs() <= TOLERANCE,
+        "進捗画面の後で録画一覧の先頭会議の位置が変わった: 進捗画面の後 {actual}、録画リストのみ {expected}"
+    );
+}
+
+/// UI-016: 高さ 500 の小さいウィンドウでも、操作に必要な要素が見えること
+///
+/// 画面が狭くなっても、各画面のステータスバーと主要な操作がウィンドウの外に出ないこと
+/// （縮められない部分は内容をスクロールして届くこと）を確認する。認証待ちの画面は
+/// 画面中央にポインタを置いてホイールで下へスクロールし、`認証完了` が届くかを見る。
+/// 全画面を調べてから、はみ出しをまとめて報告する。
+#[test]
+fn ui016_small_window_keeps_essentials_reachable() {
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 500.0));
+    let mut failures: Vec<String> = Vec::new();
+    fn check_in(
+        window: egui::Rect,
+        failures: &mut Vec<String>,
+        screen: &str,
+        name: &str,
+        rect: egui::Rect,
+    ) {
+        if !window.contains_rect(rect) {
+            failures.push(format!("{screen}: {name} がはみ出し {rect:?}"));
+        }
+    }
+    macro_rules! check {
+        ($screen:expr, $name:expr, $rect:expr $(,)?) => {
+            check_in(window, &mut failures, $screen, $name, $rect)
+        };
+    }
+
+    // 設定
+    {
+        let mut app = config_app();
+        let m = Probe::with_window(window).frames(&mut app, FRAMES);
+        check!("設定", "Status", m.status());
+    }
+    // 認証待ち（スクロールで届くこと）
+    {
+        let mut app = auth_app(super::fixtures::AUTH_URL);
+        let mut probe = Probe::with_window(window);
+        let m = probe.frames(&mut app, FRAMES);
+        check!("認証", "Status", m.status());
+        let m = probe.scroll_down(&mut app, window.center(), 20);
+        let button = m.button("認証完了");
+        let status = m.status();
+        check!("認証(スクロール後)", "認証完了", button);
+        if button.max.y > status.min.y {
+            failures.push(format!(
+                "認証(スクロール後): 認証完了 の下端 {} が Status の上端 {} より下",
+                button.max.y, status.min.y
+            ));
+        }
+    }
+    // 録画リスト
+    {
+        let mut app = recordings_app();
+        let m = Probe::with_window(window).frames(&mut app, FRAMES);
+        check!("録画リスト", "Status", m.status());
+        check!("録画リスト", "ダウンロード", m.button("ダウンロード"));
+        check!(
+            "録画リスト",
+            "Selected:",
+            m.label_starting_with("Selected:"),
+        );
+    }
+    // 進捗
+    {
+        let mut app = progress_app();
+        let m = Probe::with_window(window).frames(&mut app, FRAMES);
+        check!("進捗", "Status", m.status());
+        check!(
+            "進捗",
+            "統計",
+            m.label_starting_with("Completed: 2 / Skipped: 0 / Failed: 0"),
+        );
+        check!("進捗", "Status: ...", m.label_starting_with("Status: "));
+    }
+    // エラー
+    {
+        let mut app = error_app();
+        let m = Probe::with_window(window).frames(&mut app, FRAMES);
+        check!("エラー", "Status", m.status());
+        for name in ["リトライ", "設定に戻る", "ログ出力"] {
+            check!("エラー", name, m.button(name));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "高さ 500 のウィンドウで届かない要素がある:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+/// UI-017: 同じ行に並ぶウィジェットの縦位置がそろっていること
+///
+/// (a) タブ、(b) 設定画面のボタン、(c) 進捗画面のボタン、(d) エラー画面のボタンは、
+/// 上端と高さが同じであること。(e) 録画リストの検索行（From / 入力欄 / To / 入力欄 / 検索実行）は、
+/// 縦方向の中心が同じ（許容 1.0 px）であること。
+#[test]
+fn ui017_row_widgets_are_aligned() {
+    // (a) 4つのタブ
+    let mut app = all_tabs_app();
+    let (_, m) = measure(&mut app);
+    let tabs: Vec<(&str, egui::Rect)> = ["設定", "認証", "録画リスト", "ダウンロード"]
+        .into_iter()
+        .map(|name| (name, m.button(name)))
+        .collect();
+    assert_same_top_and_height("(a) タブ", &tabs);
+
+    // (b) 設定画面のボタン
+    let m = measure(&mut config_app()).1;
+    assert_same_top_and_height(
+        "(b) 設定画面",
+        &[
+            ("設定を保存", m.button("設定を保存")),
+            ("設定を読込", m.button("設定を読込")),
+        ],
+    );
+
+    // (c) 進捗画面のボタン
+    let m = measure(&mut progress_app()).1;
+    assert_same_top_and_height(
+        "(c) 進捗画面",
+        &[
+            ("一時停止", m.button("一時停止")),
+            ("キャンセル", m.button("キャンセル")),
+        ],
+    );
+
+    // (d) エラー画面のボタン
+    let m = measure(&mut error_app()).1;
+    assert_same_top_and_height(
+        "(d) エラー画面",
+        &[
+            ("リトライ", m.button("リトライ")),
+            ("設定に戻る", m.button("設定に戻る")),
+            ("ログ出力", m.button("ログ出力")),
+        ],
+    );
+
+    // (e) 録画リストの検索行
+    let m = measure(&mut recordings_app()).1;
+    let mut inputs: Vec<egui::Rect> = m.all(Role::TextInput).iter().map(|n| n.rect).collect();
+    assert_eq!(inputs.len(), 2, "検索行の入力欄は From / To の2つのはず");
+    inputs.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    let row = [
+        ("From", m.label("From")),
+        ("From 入力欄", inputs[0]),
+        ("To", m.label("To")),
+        ("To 入力欄", inputs[1]),
+        ("検索実行", m.button("検索実行")),
+    ];
+    let base = row[0].1.center().y;
+    for (name, rect) in &row[1..] {
+        assert!(
+            (rect.center().y - base).abs() <= 1.0,
+            "(e) 検索行: {name} の縦中心 {} が From の縦中心 {base} とそろっていない",
+            rect.center().y
+        );
+    }
+}
+
+/// UI-018(1): 認証待ちの画面で `認証完了` を押すと認証が完了すること
+///
+/// ボタンがウィンドウの外にあると押せないので、まず収まっていることを確認する
+/// （失敗したときに本当の原因がわかるように）。そのうえで、ボタンの中心にポインタを動かして
+/// 押して離し、5 秒以内にアプリが認証済みになることを確認する。
+#[test]
+fn ui018_auth_complete_button_is_clickable() {
+    let mut auth = MockAuthService::new();
+    auth.expect_exchange_code_for_token()
+        .returning(|_, _, _| Ok(test_session("diag_token")));
+    let mut services = mock_services();
+    services.auth_service = Arc::new(auth);
+    let mut app = auth_app_with(super::fixtures::AUTH_URL, services);
+
+    let (mut probe, m) = measure(&mut app);
+    let button = m.button("認証完了");
+    assert_inside(probe.window(), button, "認証完了 ボタン");
+
+    probe.click(&mut app, button.center());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app.is_authenticated() && Instant::now() < deadline {
+        probe.frames(&mut app, 1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.is_authenticated(),
+        "認証完了 を押しても認証済みにならない"
+    );
+}
+
+/// UI-018(2): 録画を選んで `ダウンロード` を押すと進捗画面に移ること
+///
+/// ボタンがウィンドウの外にあると押せないので、まず収まっていることを確認する。
+/// ダウンロード処理のモックは、テストが画面を確認するまで終わらない
+/// （終わると録画リストへ戻ってしまうため）。
+#[test]
+fn ui018_download_button_is_clickable() {
+    let release = Arc::new(AtomicBool::new(false));
+    let worker_release = Arc::clone(&release);
+    let mut download = MockDownloadService::new();
+    download
+        .expect_download_files()
+        .returning(move |_, _, _, _, _, _| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !worker_release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(DownloadOutcome::Completed(vec![]))
+        });
+    let mut services = mock_services();
+    services.download_service = Arc::new(download);
+    let mut app = recordings_app_with(services);
+    app.select_recording("diagUuid1==");
+    app.set_output_dir("unused-by-mock");
+
+    let (mut probe, m) = measure(&mut app);
+    let button = m.button("ダウンロード");
+    assert_inside(probe.window(), button, "ダウンロード ボタン");
+
+    probe.click(&mut app, button.center());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.current_screen() != &AppScreen::Progress && Instant::now() < deadline {
+        probe.frames(&mut app, 1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let screen = app.current_screen();
+    release.store(true, Ordering::SeqCst);
+    assert!(
+        screen == &AppScreen::Progress,
+        "ダウンロード を押しても進捗画面に移らない（現在: {screen:?}）"
+    );
+}
+
+/// UI-019: 進捗の百分率が、進捗バーの中ではなく Label の文字として読めること
+///
+/// 進捗バーの高さが小さいと、バーの中に描いた百分率は読めない。全体が 50%、現在のファイルが
+/// 37% のとき、`Overall Progress ...` の Label に `50%`、`Current: ...` の Label に `37%` が含まれることを確認する。
+#[test]
+fn ui019_percentages_are_in_labels() {
+    let mut app = progress_app();
+    let (_, m) = measure(&mut app);
+
+    let overall = m.label_text_starting_with("Overall Progress");
+    let current = m.label_text_starting_with("Current: ");
+    assert!(
+        overall.contains("50%"),
+        "Overall Progress の Label に 50% がない: {overall:?}"
+    );
+    assert!(
+        current.contains("37%"),
+        "Current の Label に 37% がない: {current:?}"
+    );
+}
+
+/// 画面全体のスクロールが要らないことを、ScrollBar のノードで確かめる
+///
+/// ScrollBar のノードは、そのスクロール領域の内容が収まらないとき（スクロールバーを表示しているとき）だけ
+/// 出力され、縦範囲はその領域の見えている範囲になる。`allowed` は、スクロールしてよい領域
+/// （一覧・ログ・認可 URL の欄）の中にある縦位置。ScrollBar はちょうど `allowed` の数だけあり、
+/// それぞれがどれか1つの縦位置を含み、画面の見出し（画面全体のスクロール領域の先頭）を含まないこと。
+fn assert_only_lists_scroll(screen: &str, m: &Measured, heading: egui::Rect, allowed: &[f32]) {
+    let bars: Vec<egui::Rect> = m.all(Role::ScrollBar).iter().map(|n| n.rect).collect();
+    assert_eq!(
+        bars.len(),
+        allowed.len(),
+        "{screen}: スクロールバーの数が {} 個（{} 個のはず）: {bars:?}",
+        bars.len(),
+        allowed.len()
+    );
+    for bar in &bars {
+        assert!(
+            !(bar.min.y <= heading.center().y && heading.center().y <= bar.max.y),
+            "{screen}: 画面全体がスクロールしている（見出し {heading:?} を含むスクロールバー {bar:?}）"
+        );
+        assert!(
+            allowed.iter().any(|&y| bar.min.y <= y && y <= bar.max.y),
+            "{screen}: 想定外のスクロールバー {bar:?}（一覧などの縦位置 {allowed:?} を含まない）"
+        );
+    }
+}
+
+/// UI-020: 既定のウィンドウでは、どの画面も画面全体をスクロールせずに表示できること
+///
+/// スクロールするのは一覧・ログ・認可 URL の欄だけで、画面全体のスクロール領域にはスクロールバーが出ない
+/// （設定 0 本、認証は URL の欄の 1 本、録画リストは一覧の 1 本、進捗はログの 1 本、エラー 0 本）。
+/// 内容がちょうど収まる画面では、1 px の端数のはみ出しでもスクロールバーが出るので、それも検出できる。
+/// スクロールバーの表示はアニメーションするので、通常より多くフレームを回してから数える。
+#[test]
+fn ui020_screens_do_not_scroll_in_default_window() {
+    const SETTLE_FRAMES: usize = FRAMES + 30;
+    let measure_settled = |app: &mut ZoomDownloaderApp| Probe::new().frames(app, SETTLE_FRAMES);
+
+    let m = measure_settled(&mut config_app());
+    assert_only_lists_scroll("設定", &m, m.label("設定"), &[]);
+
+    let m = measure_settled(&mut auth_app(super::fixtures::AUTH_URL));
+    let url = m.all(Role::MultilineTextInput);
+    assert_eq!(url.len(), 1, "認可 URL の欄は1つのはず");
+    // 欄の上端ちょうどではなく少し内側の位置で判定する（端数の丸めで境界から外れないように）
+    let inside_url_box = url[0].rect.min.y + 10.0;
+    assert_only_lists_scroll("認証", &m, m.label("認証"), &[inside_url_box]);
+
+    let m = measure_settled(&mut recordings_app());
+    let first = m.rect(Role::CheckBox, FIRST_MEETING_CHECKBOX);
+    assert_only_lists_scroll("録画リスト", &m, m.label("録画リスト"), &[first.center().y]);
+
+    let m = measure_settled(&mut progress_app());
+    let row = m.label(&log_lines()[12]);
+    assert_only_lists_scroll("進捗", &m, m.label("ダウンロード進捗"), &[row.center().y]);
+
+    let m = measure_settled(&mut error_app());
+    assert_only_lists_scroll("エラー", &m, m.label("エラー"), &[]);
+}
+
+/// UI-021: とても小さいウィンドウでも大きいウィンドウでもパニックせず、大きいウィンドウでは一覧が伸びること
+///
+/// 5つの状態を、240×160 と 1600×1200 のウィンドウで数フレームずつ描画する
+/// （egui はデバッグビルドで、負の大きさの確保などをパニックで知らせる）。
+/// 1600×1200 では、録画一覧が伸びて全行（チェックボックス 9 個）がスクロールせずにウィンドウに収まり、
+/// スクロールバーが1本もないことを確認する。
+#[test]
+fn ui021_tiny_and_large_windows() {
+    let tiny = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 160.0));
+    let large = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1200.0));
+    let states: [MakeApp; 5] = [
+        config_app,
+        || auth_app(super::fixtures::AUTH_URL),
+        recordings_app,
+        progress_app,
+        error_app,
+    ];
+    for window in [tiny, large] {
+        for make in states {
+            let mut app = make();
+            Probe::with_window(window).frames(&mut app, FRAMES);
+        }
+    }
+
+    let mut app = recordings_app();
+    let m = Probe::with_window(large).frames(&mut app, FRAMES + 30);
+    let checkboxes = m.all(Role::CheckBox);
+    assert_eq!(
+        checkboxes.len(),
+        9,
+        "録画一覧のチェックボックスは 3 会議 × 3 行のはず"
+    );
+    for checkbox in checkboxes {
+        assert_inside(large, checkbox.rect, &format!("{:?}", checkbox.label));
+    }
+    let bars: Vec<egui::Rect> = m.all(Role::ScrollBar).iter().map(|n| n.rect).collect();
+    assert!(
+        bars.is_empty(),
+        "1600×1200 で録画一覧または画面がスクロールしている: {bars:?}"
+    );
+}
+
+/// UI-022: 表示倍率が整数でない画面でも、既定の大きさの付近で画面全体がスクロールしないこと
+///
+/// egui の ScrollArea は中身に渡す領域をピクセルの境界に丸める。一覧が残りの高さをちょうど使い切ると、
+/// 表示倍率とウィンドウの高さの組み合わせによっては内容が半ピクセルはみ出し、画面全体にスクロールバーが出る
+/// （150% では進捗画面、225% では録画リスト画面で実際に起きた。theme.rs の LIST_FIT_SLACK を 0 にすると失敗する）。
+/// 一覧が残りの高さを使う2つの画面を、倍率 125%・150%・175%・225% で、既定の高さから 1 ピクセルずつ
+/// 9 通りに高さを変えて確かめる（丸めの出方は高さの端数で決まり、どの倍率でも 9 ピクセル以内で一巡する）。
+#[test]
+fn ui022_screens_do_not_scroll_at_fractional_scales() {
+    let default = Probe::new().window();
+    // 画面の見出し（画面全体のスクロール領域の先頭にある Label）と、その画面を作る関数
+    let screens: [(&str, MakeApp); 2] = [
+        ("録画リスト", recordings_app),
+        ("ダウンロード進捗", progress_app),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for pixels_per_point in [1.25_f32, 1.5, 1.75, 2.25] {
+        for extra_pixels in 0..9_u8 {
+            let height = default.height() + f32::from(extra_pixels) / pixels_per_point;
+            let window =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(default.width(), height));
+            for (heading, make) in screens {
+                let mut app = make();
+                let m = Probe::with_window(window)
+                    .with_pixels_per_point(pixels_per_point)
+                    .frames(&mut app, FRAMES);
+                // 見出しを縦範囲に含むスクロールバーは、画面全体のもの（一覧やログのものは見出しを含まない）
+                let screen_bars = m.scroll_bars_around(m.label(heading).center().y);
+                if !screen_bars.is_empty() {
+                    failures.push(format!(
+                        "{heading}: 倍率 {pixels_per_point}、高さ {height}: {screen_bars:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "画面全体がスクロールしている組み合わせがある:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+/// UI-023: 認可 URL がちょうど 2 行のとき、URL の欄がスクロールしないこと（表示倍率を変えて確かめる）
+///
+/// URL の欄は 2 行分の高さで、URL が 3 行以上のときだけ欄の中でスクロールする。文字の行の高さは
+/// ピクセルの境界に丸められるので、欄の高さを丸める前の値で決めると、表示倍率によっては（175% で実際に起きた）
+/// 2 行の URL がわずかにはみ出してスクロールバーが出る。幅 1400 のウィンドウでは 260 文字の URL が
+/// 2 行になるので、その状態でスクロールバーが 1 本もないことを確認する。
+#[test]
+fn ui023_url_box_fits_two_rows_at_any_scale() {
+    let default = Probe::new().window();
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, default.height()));
+    for pixels_per_point in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5] {
+        let mut app = auth_app(super::fixtures::AUTH_URL);
+        let m = Probe::with_window(window)
+            .with_pixels_per_point(pixels_per_point)
+            .frames(&mut app, FRAMES);
+
+        // 前提: URL は 2 行。この幅では 1 行に収まらず、3 行なら入力欄が 2 行分より高くなる
+        // （`Auth URL` の Label が、同じ文字の大きさの 1 行分の高さ）
+        let url = m.all(Role::MultilineTextInput);
+        assert_eq!(url.len(), 1, "認可 URL の欄は1つのはず");
+        let rows = url[0].rect.height() / m.label("Auth URL").height();
+        assert!(
+            (1.5..2.5).contains(&rows),
+            "倍率 {pixels_per_point}: 前提が崩れている（URL が 2 行でない: {rows} 行分の高さ）"
+        );
+
+        let bars: Vec<egui::Rect> = m.all(Role::ScrollBar).iter().map(|n| n.rect).collect();
+        assert!(
+            bars.is_empty(),
+            "倍率 {pixels_per_point}: URL が 2 行なのにスクロールバーが出ている: {bars:?}"
+        );
+    }
+}
+
+/// UI-024: ステータスバーのメッセージが複数行でも長くても、ステータスバーが1行のままであること
+///
+/// エラーのメッセージ（API の応答の本文を含むことがある）は、`Error: <メッセージ>` としてステータスバーにも出る。
+/// ステータスバーはウィンドウの下端に固定した1行なので、メッセージが複数行になったり右へ伸びたりすると、
+/// ウィンドウの外にはみ出す。改行を含むメッセージと、1行に収まらない長さのメッセージで、
+/// ステータスバーの2つの Label が、短いメッセージのときと同じ縦位置・高さでウィンドウに収まることを確認する。
+/// 省略されたメッセージの全文は、ポインタを重ねるとツールチップで読めること（同じ文字の Label が
+/// ステータスバーとツールチップの2つになること）も確認する。
+#[test]
+fn ui024_status_bar_stays_one_row() {
+    let (probe, base) = measure(&mut error_app());
+    let window = probe.window();
+    let base_status = base.status();
+    let base_message = base.label_starting_with("Error: ");
+
+    let cases = [
+        (
+            "改行を含むメッセージ",
+            "diag line 1\ndiag line 2\ndiag line 3".to_string(),
+        ),
+        ("1行に収まらないメッセージ", "diag long message ".repeat(30)),
+    ];
+    for (case, text) in cases {
+        let mut app = error_app_with_message(&text);
+        let (mut probe, m) = measure(&mut app);
+        let status = m.status();
+        let message = m.label_starting_with("Error: ");
+        assert_inside(window, status, &format!("{case}: Status ラベル"));
+        assert_inside(window, message, &format!("{case}: ステータスのメッセージ"));
+        assert!(
+            (status.min.y - base_status.min.y).abs() <= TOLERANCE,
+            "{case}: Status ラベルの縦位置が変わった: {status:?}（短いメッセージでは {base_status:?}）"
+        );
+        assert!(
+            (message.min.y - base_message.min.y).abs() <= TOLERANCE
+                && (message.height() - base_message.height()).abs() <= TOLERANCE,
+            "{case}: ステータスのメッセージが1行でない: {message:?}（短いメッセージでは {base_message:?}）"
+        );
+        for name in ["リトライ", "設定に戻る", "ログ出力"] {
+            let button = m.button(name);
+            assert_inside(window, button, &format!("{case}: {name} ボタン"));
+            assert_above(
+                button,
+                &format!("{case}: {name} ボタン"),
+                status,
+                "Status ラベル",
+            );
+        }
+
+        let full_text = format!("Error: {text}");
+        assert_eq!(
+            m.count(Role::Label, &full_text),
+            1,
+            "{case}: 前提: ポインタを重ねる前は、全文を持つ Label はステータスバーの1つだけ"
+        );
+        let hovered = probe.hover(&mut app, message.center(), 60);
+        assert_eq!(
+            hovered.count(Role::Label, &full_text),
+            2,
+            "{case}: ポインタを重ねても、全文のツールチップが出ない"
+        );
+    }
+}
+
+/// UI-025: 長い会議名が、一覧の幅で折り返されること
+///
+/// 会議名が一覧の幅より長いとき、折り返さずに右へ伸びると、一覧（とそのスクロールバー）が
+/// カードとウィンドウの外まで広がる。全角 63 文字の会議名で、そのチェックボックスが複数行になり、
+/// 右端がカードの内側（ヘッダー行の右端にある `全解除` ボタンの右端）を越えないこと、
+/// 一覧のスクロールバーもカードの内側にあることを確認する。
+#[test]
+fn ui025_long_meeting_topic_wraps() {
+    let topic = "長い会議名のテスト".repeat(7);
+    let mut recordings = fake_recordings();
+    recordings.meetings[0].topic = topic.clone();
+    let mut app = recordings_app();
+    app.set_recordings(Some(recordings));
+    let (probe, m) = measure(&mut app);
+    let window = probe.window();
+
+    let long = m.rect(Role::CheckBox, &format!("Meeting - {topic}"));
+    let short = m.rect(Role::CheckBox, "Meeting - Diag Meeting 2");
+    let card_right = m.button("全解除").max.x;
+    assert!(
+        long.max.x <= card_right + TOLERANCE,
+        "長い会議名がカードの外まで伸びている: 右端 {}（カードの内側の右端 {card_right}）、{long:?}",
+        long.max.x
+    );
+    assert!(
+        long.height() >= short.height() * 1.5,
+        "長い会議名が折り返されていない: 高さ {}（1行の会議名は {}）",
+        long.height(),
+        short.height()
+    );
+
+    let list = m.scroll_view_around(long.center().y);
+    assert!(
+        list.max.x <= card_right + TOLERANCE,
+        "一覧のスクロールバーがカードの外にある: {list:?}（カードの内側の右端 {card_right}）"
+    );
+    assert_inside(window, m.button("ダウンロード"), "ダウンロード ボタン");
+}
+
+/// UI-026: とても低いウィンドウでも、画面のスクロール領域が下端に固定した行に重ならないこと
+///
+/// 画面のスクロール領域には、残りの高さだけを使わせる。egui の ScrollArea は既定で 64 px より
+/// 低くならないので、残りが 64 px に満たないと下へはみ出して、下端に固定した行に重なる。
+/// 高さ 320 のウィンドウ（残りは約 33 px）で、画面全体のスクロールバー（見出しを縦範囲に含むもの）の
+/// 下端が、固定した行の先頭の要素の上端より上にあることを確認する。
+#[test]
+fn ui026_screen_scroll_does_not_overlap_pinned_rows_in_low_window() {
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 320.0));
+    // 画面の見出し、その画面を作る関数、下端に固定した行の先頭の要素
+    let screens: [(&str, MakeApp, FindRect); 3] = [
+        ("録画リスト", recordings_app, |m| {
+            m.button("ダウンロード")
+        }),
+        ("ダウンロード進捗", progress_app, |m| {
+            m.label_starting_with("Completed: 2 / Skipped: 0 / Failed: 0")
+        }),
+        ("エラー", error_app, |m| m.button("リトライ")),
+    ];
+    for (heading, make, find_pinned) in screens {
+        let mut app = make();
+        let m = Probe::with_window(window).frames(&mut app, FRAMES);
+
+        let pinned = find_pinned(&m);
+        assert_inside(window, pinned, &format!("{heading}: 下端に固定した行"));
+
+        // 前提: この高さでは内容が収まらないので、画面全体のスクロールバーが出ている
+        let screen_bars = m.scroll_bars_around(m.label(heading).min.y + 5.0);
+        assert_eq!(
+            screen_bars.len(),
+            1,
+            "{heading}: 画面全体のスクロールバーが1本のはず: {screen_bars:?}"
+        );
+        assert!(
+            screen_bars[0].max.y <= pinned.min.y + TOLERANCE,
+            "{heading}: 画面のスクロール領域が下端に固定した行に重なっている: \
+             スクロール領域の下端 {}、固定した行の上端 {}",
+            screen_bars[0].max.y,
+            pinned.min.y
+        );
+    }
+}
+
+/// UI-027: 検索結果が初めて届いても、入力中の日付の欄がフォーカスを失わないこと
+///
+/// 録画リスト画面は、録画があるときだけ下端に `ダウンロード` の行を固定する。録画の有無で Ui の階層や
+/// 自動で振られる Id が変わると、検索中に日付の欄を編集していた場合に、結果が届いた瞬間にフォーカス
+/// （カーソル）が外れる。録画がない状態で From の欄をクリックしてフォーカスを入れ、録画を設定した後も
+/// 同じ欄がフォーカスを持っていることを確認する。
+#[test]
+fn ui027_date_field_keeps_focus_when_results_arrive() {
+    let mut app = recordings_app();
+    app.set_recordings(None);
+    let (mut probe, m) = measure(&mut app);
+    let mut inputs: Vec<egui::Rect> = m.all(Role::TextInput).iter().map(|n| n.rect).collect();
+    assert_eq!(inputs.len(), 2, "検索行の入力欄は From / To の2つのはず");
+    inputs.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    let from = inputs[0];
+    let is_from = |rect: egui::Rect| (rect.min - from.min).abs().max_elem() <= TOLERANCE;
+
+    probe.click(&mut app, from.center());
+    let m = probe.frames(&mut app, 1);
+    let focused = m.focused().map(|n| (n.role, n.rect));
+    assert!(
+        focused.is_some_and(|(role, rect)| role == Role::TextInput && is_from(rect)),
+        "前提: From の欄をクリックしてもフォーカスが入らない（フォーカス: {focused:?}、From の欄: {from:?}）"
+    );
+
+    app.set_recordings(Some(fake_recordings()));
+    let m = probe.frames(&mut app, FRAMES);
+    let focused = m.focused().map(|n| (n.role, n.rect));
+    assert!(
+        focused.is_some_and(|(role, rect)| role == Role::TextInput && is_from(rect)),
+        "録画が届いた後、From の欄がフォーカスを失った（フォーカス: {focused:?}、From の欄: {from:?}）"
+    );
+}

@@ -205,6 +205,7 @@ pub(in crate::gui) fn error_card_frame() -> egui::Frame {
 ///
 /// # 事後条件
 /// - 塗り色 PROGRESS_FILL・角丸6・高さ12で描画され、そのレスポンスを返す
+/// - 高さ12ではバーの中の文字が切れるので、百分率などはバーに入れず見出しの文字に入れること
 pub(in crate::gui) fn add_progress_bar(
     ui: &mut egui::Ui,
     bar: egui::ProgressBar,
@@ -220,9 +221,163 @@ pub(in crate::gui) fn add_progress_bar(
     .inner
 }
 
+/// ボタン1個の高さ（ボタンの文字の行の高さ + 上下の余白）
+///
+/// # 不変条件
+/// - ui を変更しない（スタイルから計算するだけ）
+pub(in crate::gui) fn button_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y
+}
+
+/// 高さ `height` の横並びの行を追加し、その中に `add_contents` で要素を並べる
+///
+/// `ui.horizontal` の行は最初 `interact_size.y` の高さしかなく、高い要素が来るたびに伸びて
+/// 後の要素だけがその中央にそろうため、右へ行くほど要素が下がる。高さを最初から決めておけば、
+/// どの要素も同じ中心にそろう。横並びのレイアウトでは、`min_size` で広げたボタンの文字も中央に置かれる。
+///
+/// # 副作用
+/// - ui に行を1つ追加する（実際に使った範囲だけを確保する）
+///
+/// # 事後条件
+/// - 行の中の要素は縦方向の中央にそろう
+fn fixed_row<R>(
+    ui: &mut egui::Ui,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let size = egui::vec2(ui.available_width().max(0.0), height.max(0.0));
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center),
+        add_contents,
+    )
+    .inner
+}
+
+/// ボタンを含む横並びの行を追加する（行の高さはボタンの高さ）
+///
+/// 固定幅のボタン（`Button::min_size`）は、文字を中央に置くために1個だけでもこの行に入れる。
+///
+/// # 副作用
+/// - ui に行を1つ追加する
+pub(in crate::gui) fn button_row<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let height = button_height(ui);
+    fixed_row(ui, height, add_contents)
+}
+
+/// 大きさ `size` の文字だけの横並びの行を追加する（行の高さはその文字の行の高さ）
+///
+/// # 副作用
+/// - ui に行を1つ追加する
+pub(in crate::gui) fn text_row<R>(
+    ui: &mut egui::Ui,
+    size: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let height = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(size)));
+    fixed_row(ui, height, add_contents)
+}
+
+/// 画面全体の縦スクロール領域（内容が収まらないときだけスクロールする）
+///
+/// 高さは、残りの領域がどれだけ低くてもそれに合わせる。egui の ScrollArea は既定で 64 px より
+/// 低くならず、残りがそれに満たないと下へはみ出して、下端に固定した行やステータスバーに重なるため、
+/// 下限を 0 にしている（UI-026 で確認している）。
+///
+/// # 副作用
+/// - ui の残りの領域いっぱいにスクロール領域を追加する
+pub(in crate::gui) fn screen_scroll<R>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .min_scrolled_height(0.0)
+        .show(ui, add_contents)
+        .inner
+}
+
+/// 下端に固定する要素と、その上の残りの領域に置く要素を描画する
+///
+/// `bottom` は下から上へ並ぶレイアウトで描画する（最初に追加した要素が一番下になる）。
+/// その上に `gap` の間隔を空け、残りの領域を上から下へ並ぶレイアウトで `rest` に渡す。
+/// 同じフレームで残りの高さが決まるので、前のフレームの大きさには依存しない。
+/// 2つの描画関数がどちらも状態を変更できるよう、状態は引数 `state` で渡す。
+///
+/// # 副作用
+/// - ui の残りの領域をすべて使う
+///
+/// # 注意
+/// - `bottom` の中の要素は高さが決まっているものにすること（`ui.horizontal` は下へはみ出す。
+///   横並びには `button_row` / `text_row` を使う）
+/// - `bottom` の要素が先に描画されるため、Tab キーのフォーカスも先にそちらへ移る
+pub(in crate::gui) fn pin_bottom<T: ?Sized>(
+    ui: &mut egui::Ui,
+    state: &mut T,
+    gap: f32,
+    bottom: impl FnOnce(&mut egui::Ui, &mut T),
+    rest: impl FnOnce(&mut egui::Ui, &mut T),
+) {
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        bottom(ui, state);
+        ui.add_space(gap);
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            rest(ui, state)
+        });
+    });
+}
+
+/// 一覧の下に残す余裕（ポイント）
+///
+/// 画面のスクロール領域（egui の ScrollArea）は、中身に渡す領域をピクセルの境界に丸める。
+/// 表示倍率が整数でない画面（150% など）では、この丸めで中身の領域が最大で半ピクセル大きくなる。
+/// 一覧が残りの高さをちょうど使い切ると、その分だけ内容がはみ出し、画面全体がわずかに
+/// スクロールできる状態になる（UI-022 で確認している）。半ピクセルは1ポイントを超えない。
+const LIST_FIT_SLACK: f32 = 1.0;
+
+/// 一覧（スクロール領域）の高さ: 残りの高さから `LIST_FIT_SLACK` を引いた値。ただし `min_height` を下回らない
+///
+/// `available_height` は一覧を置く位置での `ui.available_height()`。画面のスクロール領域の中では
+/// 「見えている範囲の高さ − 一覧より上にあるもの」になり、カードの中ではカードの下の余白も
+/// すでに除かれている（`Frame::show` は余白を引いた領域を中身に渡す）ので、ここでは引かない。
+///
+/// # 事後条件
+/// - 戻り値 >= min_height（`available_height` が負・NaN でも）
+///
+/// # 不変条件
+/// - 純粋関数
+pub(in crate::gui) fn list_height(available_height: f32, min_height: f32) -> f32 {
+    (available_height - LIST_FIT_SLACK).max(min_height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 十分な高さがあれば、一覧は残りの高さ（余裕の分を除く）をすべて使うこと
+    #[test]
+    fn list_height_uses_remaining_height() {
+        assert_eq!(list_height(178.0, 120.0), 178.0 - LIST_FIT_SLACK);
+        assert_eq!(
+            list_height(120.0 + LIST_FIT_SLACK, 120.0),
+            120.0,
+            "余裕を引いた値がちょうど下限になる境界"
+        );
+    }
+
+    /// 残りが足りない・負・NaN のときは、下限の高さになること
+    #[test]
+    fn list_height_never_goes_below_minimum() {
+        assert_eq!(list_height(120.0, 120.0), 120.0);
+        assert_eq!(list_height(30.0, 120.0), 120.0);
+        assert_eq!(list_height(-50.0, 64.0), 64.0);
+        assert_eq!(list_height(f32::NAN, 64.0), 64.0);
+    }
 
     /// OS のテーマ設定（ライト／ダーク／不明）によらず、アプリのテーマが適用されること
     ///
