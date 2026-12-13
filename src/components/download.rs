@@ -13,12 +13,17 @@ use futures::stream::StreamExt;
 use log;
 use reqwest::Client;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Mutex, RwLock};
+
+/// リトライ待機時間の基準値（指数バックオフの初回待機時間）
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+/// リトライ待機時間の上限
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 
 /// ダウンロード設定
 #[derive(Debug, Clone)]
@@ -360,13 +365,55 @@ impl DownloadComponent {
                         .await
                         .insert(task_id.clone(), task.clone());
 
-                    // ダウンロード実行
-                    let result =
-                        Self::download_file(&http_client, &mut task, &event_sender, &config).await;
+                    // ダウンロード実行（失敗時は指数バックオフでリトライ）
+                    let result = loop {
+                        match Self::download_file(&http_client, &mut task, &event_sender, &config)
+                            .await
+                        {
+                            Ok(()) => break Ok(()),
+                            Err(e) => {
+                                task.error = Some(e.to_string());
+                                task.retry_count += 1;
+
+                                // 不完全な一時ファイルを削除（既存の最終ファイルには触れない）
+                                let part_path = Self::part_path(&task.output_path);
+                                if tokio::fs::remove_file(&part_path).await.is_ok() {
+                                    log::info!("Removed incomplete file: {}", part_path.display());
+                                }
+
+                                if !Self::is_retryable(&e) {
+                                    log::error!(
+                                        "Download failed with non-retryable error: {} - {}",
+                                        task_id,
+                                        e
+                                    );
+                                    break Err(e);
+                                }
+                                if task.retry_count >= config.max_retries {
+                                    log::error!(
+                                        "Download failed after {} attempts: {}",
+                                        task.retry_count,
+                                        task_id
+                                    );
+                                    break Err(e);
+                                }
+
+                                let delay = Self::retry_backoff_delay(task.retry_count);
+                                log::warn!(
+                                    "Download failed, retrying in {:?}: {} (attempt {}) - {}",
+                                    delay,
+                                    task_id,
+                                    task.retry_count + 1,
+                                    e
+                                );
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                    };
 
                     // 結果処理
                     match result {
-                        Ok(_) => {
+                        Ok(()) => {
                             task.state = TaskState::Completed;
                             if let Some(sender) = &event_sender {
                                 let _ = sender.send(DownloadEvent::TaskCompleted {
@@ -377,41 +424,12 @@ impl DownloadComponent {
                             log::info!("Download completed: {}", task_id);
                         }
                         Err(e) => {
-                            task.error = Some(e.to_string());
-                            task.retry_count += 1;
-
-                            // 不完全なファイルを削除
-                            if task.output_path.exists() {
-                                let _ = tokio::fs::remove_file(&task.output_path).await;
-                                log::info!(
-                                    "Removed incomplete file: {}",
-                                    task.output_path.display()
-                                );
-                            }
-
-                            if task.retry_count < config.max_retries {
-                                // リトライ
-                                task.state = TaskState::Pending;
-                                task_queue.lock().await.push_back(task.clone());
-                                log::warn!(
-                                    "Download failed, retrying: {} (attempt {})",
-                                    task_id,
-                                    task.retry_count + 1
-                                );
-                            } else {
-                                // 最終的に失敗
-                                task.state = TaskState::Failed;
-                                if let Some(sender) = &event_sender {
-                                    let _ = sender.send(DownloadEvent::TaskFailed {
-                                        task_id: task_id.clone(),
-                                        error: e.to_string(),
-                                    });
-                                }
-                                log::error!(
-                                    "Download failed after {} retries: {}",
-                                    config.max_retries,
-                                    task_id
-                                );
+                            task.state = TaskState::Failed;
+                            if let Some(sender) = &event_sender {
+                                let _ = sender.send(DownloadEvent::TaskFailed {
+                                    task_id: task_id.clone(),
+                                    error: e.to_string(),
+                                });
                             }
                         }
                     }
@@ -444,6 +462,18 @@ impl DownloadComponent {
                 .map_err(|e| AppError::io("Failed to create output directory", Some(e)))?;
         }
 
+        // 期待サイズと一致する最終ファイルが既にあればダウンロードをスキップ（完了扱い）
+        if Self::is_already_downloaded(task).await {
+            log::info!(
+                "File already exists with expected size, skipping: {}",
+                task.output_path.display()
+            );
+            if let Some(size) = task.expected_size {
+                task.progress.update(size, Some(size), 0.0);
+            }
+            return Ok(());
+        }
+
         // HTTPリクエスト
         let response = http_client
             .get(&task.download_url)
@@ -459,21 +489,18 @@ impl DownloadComponent {
                 "[DL-DIAG] Download HTTP error: task={}, status={}, body={}",
                 task.task_id,
                 status,
-                if error_body.len() > 500 {
-                    &error_body[..500]
-                } else {
-                    &error_body
-                }
+                crate::truncate_at_char_boundary(&error_body, 500)
             );
-            return Err(AppError::external_service(format!(
-                "Download failed with status: {} - {}",
-                status,
-                if error_body.len() > 200 {
-                    &error_body[..200]
-                } else {
-                    &error_body
-                }
-            )));
+            // ステータスコードを保持し、リトライ可否の判定に使う
+            return Err(AppError::api(
+                status.as_u16(),
+                format!(
+                    "Download failed with status: {} - {}",
+                    status,
+                    crate::truncate_at_char_boundary(&error_body, 200)
+                ),
+                None::<std::io::Error>,
+            ));
         }
 
         // ファイルサイズ取得
@@ -485,8 +512,9 @@ impl DownloadComponent {
 
         task.progress.total_bytes = total_size;
 
-        // ファイル作成
-        let mut file = File::create(&task.output_path)
+        // 一時ファイル(.part)に書き込み、検証後に最終名へリネームする
+        let part_path = Self::part_path(&task.output_path);
+        let mut file = File::create(&part_path)
             .await
             .map_err(|e| AppError::io("Failed to create output file", Some(e)))?;
 
@@ -537,17 +565,18 @@ impl DownloadComponent {
             }
         }
 
-        // ファイルをフラッシュ
+        // ファイルをフラッシュし、リネーム前にハンドルを閉じる（Windowsでは開いたままだと失敗する）
         file.flush()
             .await
             .map_err(|e| AppError::io("Failed to flush file", Some(e)))?;
+        drop(file);
 
         // 最終進捗更新
         task.progress.downloaded_bytes = downloaded;
         task.progress.percentage = 1.0;
 
-        // サイズ検証
-        if let Some(expected_size) = task.expected_size {
+        // サイズ検証（APIの期待サイズ優先、なければContent-Length）
+        if let Some(expected_size) = task.expected_size.or(total_size) {
             if downloaded != expected_size {
                 return Err(AppError::data_integrity(format!(
                     "File size mismatch: expected {}, got {}",
@@ -556,7 +585,77 @@ impl DownloadComponent {
             }
         }
 
+        // 検証済みの一時ファイルを最終名へリネーム
+        tokio::fs::rename(&part_path, &task.output_path)
+            .await
+            .map_err(|e| AppError::io("Failed to rename downloaded file", Some(e)))?;
+
         Ok(())
+    }
+
+    /// 出力パスに対応する一時ファイル(.part)のパスを返す
+    ///
+    /// # 事後条件
+    /// - `<output_path>.part` が返される
+    ///
+    /// # 不変条件
+    /// - 純粋関数（ファイルシステムにはアクセスしない）
+    fn part_path(output_path: &Path) -> PathBuf {
+        let mut part = output_path.as_os_str().to_owned();
+        part.push(".part");
+        PathBuf::from(part)
+    }
+
+    /// 期待サイズ既知かつ同サイズの最終ファイルが既に存在するか判定する
+    ///
+    /// # 副作用
+    /// - ファイルメタデータの読み取り
+    ///
+    /// # 事後条件
+    /// - expected_size が Some(n) (n > 0) かつ output_path が n バイトの通常ファイルなら true
+    async fn is_already_downloaded(task: &DownloadTask) -> bool {
+        match task.expected_size {
+            Some(expected) if expected > 0 => tokio::fs::metadata(&task.output_path)
+                .await
+                .map(|meta| meta.is_file() && meta.len() == expected)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// エラーがリトライで回復しうるか判定する
+    ///
+    /// # 事後条件
+    /// - HTTP 401/403/404 は再試行しても成功しないため false
+    /// - それ以外は true（従来どおり再試行する）
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    fn is_retryable(error: &AppError) -> bool {
+        !matches!(
+            error,
+            AppError::Api {
+                code: 401 | 403 | 404,
+                ..
+            }
+        )
+    }
+
+    /// リトライ前の待機時間（指数バックオフ）を返す
+    ///
+    /// # 事前条件
+    /// - failed_attempts は失敗済み試行回数（1以上）
+    ///
+    /// # 事後条件
+    /// - RETRY_BASE_DELAY * 2^(failed_attempts-1) を RETRY_MAX_DELAY で頭打ちにした値
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    fn retry_backoff_delay(failed_attempts: u32) -> Duration {
+        let exponent = failed_attempts.saturating_sub(1).min(16);
+        RETRY_BASE_DELAY
+            .saturating_mul(1u32 << exponent)
+            .min(RETRY_MAX_DELAY)
     }
 
     /// 全体進捗を更新
@@ -724,5 +823,221 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_retry_policy_and_backoff() {
+        assert!(!DownloadComponent::is_retryable(&AppError::api(
+            404,
+            "nf",
+            None::<std::io::Error>
+        )));
+        assert!(!DownloadComponent::is_retryable(&AppError::api(
+            401,
+            "x",
+            None::<std::io::Error>
+        )));
+        assert!(!DownloadComponent::is_retryable(&AppError::api(
+            403,
+            "x",
+            None::<std::io::Error>
+        )));
+        assert!(DownloadComponent::is_retryable(&AppError::api(
+            500,
+            "x",
+            None::<std::io::Error>
+        )));
+        assert!(DownloadComponent::is_retryable(&AppError::data_integrity(
+            "size"
+        )));
+
+        assert_eq!(
+            DownloadComponent::retry_backoff_delay(1),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            DownloadComponent::retry_backoff_delay(2),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            DownloadComponent::retry_backoff_delay(3),
+            Duration::from_secs(8)
+        );
+        assert_eq!(DownloadComponent::retry_backoff_delay(100), RETRY_MAX_DELAY);
+    }
+
+    mod http {
+        use super::*;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// 1タスクを実行し、完了/失敗イベントを返す
+        async fn run_single_task(
+            output_dir: &Path,
+            url: String,
+            file_name: &str,
+            expected_size: Option<u64>,
+            max_retries: u32,
+        ) -> DownloadEvent {
+            let config = DownloadConfig {
+                concurrent_downloads: 1,
+                max_retries,
+                output_directory: output_dir.to_path_buf(),
+                ..DownloadConfig::default()
+            };
+            let mut component = DownloadComponent::new(config);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            component.set_event_listener(tx);
+            component
+                .add_download_task(
+                    "task-1".to_string(),
+                    url,
+                    file_name.to_string(),
+                    expected_size,
+                )
+                .await
+                .unwrap();
+            component.start_downloads().await.unwrap();
+
+            let event = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match rx.recv().await.expect("event channel closed") {
+                        ev @ DownloadEvent::TaskCompleted { .. } => break ev,
+                        ev @ DownloadEvent::TaskFailed { .. } => break ev,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("download did not finish in time");
+            component.stop_downloads().await.unwrap();
+            event
+        }
+
+        /// 回帰テスト: .part に書き込み、検証後に最終名へリネームされる
+        #[tokio::test]
+        async fn test_download_writes_part_then_renames() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/file"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello world".to_vec()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+
+            let event = run_single_task(
+                dir.path(),
+                format!("{}/file", server.uri()),
+                "sub/video.mp4",
+                Some(11),
+                3,
+            )
+            .await;
+
+            let final_path = dir.path().join("sub/video.mp4");
+            assert!(
+                matches!(event, DownloadEvent::TaskCompleted { .. }),
+                "{:?}",
+                event
+            );
+            assert_eq!(std::fs::read(&final_path).unwrap(), b"hello world");
+            assert!(!DownloadComponent::part_path(&final_path).exists());
+        }
+
+        /// 回帰テスト: サイズ不一致なら最終名にリネームせず、.part を削除し、既存ファイルも壊さない
+        #[tokio::test]
+        async fn test_download_size_mismatch_keeps_existing_file_and_removes_part() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/file"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"short".to_vec()))
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let final_path = dir.path().join("video.mp4");
+            std::fs::write(&final_path, b"old").unwrap();
+
+            let event = run_single_task(
+                dir.path(),
+                format!("{}/file", server.uri()),
+                "video.mp4",
+                Some(100),
+                1,
+            )
+            .await;
+
+            assert!(
+                matches!(event, DownloadEvent::TaskFailed { .. }),
+                "{:?}",
+                event
+            );
+            assert_eq!(std::fs::read(&final_path).unwrap(), b"old");
+            assert!(!DownloadComponent::part_path(&final_path).exists());
+        }
+
+        /// 回帰テスト: 期待サイズと同じ既存ファイルはダウンロードせず完了扱い
+        #[tokio::test]
+        async fn test_download_skips_existing_file_with_expected_size() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"new content".to_vec()))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let final_path = dir.path().join("video.mp4");
+            std::fs::write(&final_path, b"old content").unwrap(); // 11 bytes
+
+            let event = run_single_task(
+                dir.path(),
+                format!("{}/file", server.uri()),
+                "video.mp4",
+                Some(11),
+                3,
+            )
+            .await;
+
+            match event {
+                DownloadEvent::TaskCompleted { output_path, .. } => {
+                    assert_eq!(output_path, final_path)
+                }
+                other => panic!("unexpected event: {:?}", other),
+            }
+            assert_eq!(std::fs::read(&final_path).unwrap(), b"old content");
+        }
+
+        /// 回帰テスト: 404 はリトライしない（リクエストは1回のみ）
+        #[tokio::test]
+        async fn test_download_does_not_retry_on_404() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/missing"))
+                .respond_with(ResponseTemplate::new(404).set_body_string("見つかりません"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+
+            let started = Instant::now();
+            let event = run_single_task(
+                dir.path(),
+                format!("{}/missing", server.uri()),
+                "video.mp4",
+                Some(11),
+                3,
+            )
+            .await;
+
+            assert!(
+                matches!(event, DownloadEvent::TaskFailed { .. }),
+                "{:?}",
+                event
+            );
+            // バックオフ待機が発生していないこと
+            assert!(started.elapsed() < RETRY_BASE_DELAY);
+            assert!(!dir.path().join("video.mp4").exists());
+            server.verify().await;
+        }
     }
 }

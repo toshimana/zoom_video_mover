@@ -16,6 +16,7 @@ use crate::services::{
 use crate::Config;
 use chrono::{Datelike, NaiveDate};
 use log;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use tokio::sync::Semaphore;
@@ -176,10 +177,18 @@ impl RecordingService for RealRecordingService {
                     result
                 }));
             }
+            // チャンク境界の日付は隣接チャンクの双方に含まれるため、UUIDで重複除去する
+            let mut seen_uuids: HashSet<String> = HashSet::new();
             for handle in handles {
                 let chunk_meetings = handle.await
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })??;
-                all_meetings.extend(chunk_meetings);
+                for meeting in chunk_meetings {
+                    if seen_uuids.insert(meeting.uuid.clone()) {
+                        all_meetings.push(meeting);
+                    } else {
+                        log::info!("Duplicate meeting across chunks skipped: uuid={}", meeting.uuid);
+                    }
+                }
             }
 
             log::info!("Total meetings fetched: {}", all_meetings.len());
@@ -325,8 +334,11 @@ impl RealDownloadService {
             "[DL-DIAG] resolve result: {} files before dedup",
             result.len()
         );
-        // 重複除去（同じ stable_id を持つものは1つだけ）
-        result.dedup_by_key(|(_, f)| f.stable_id());
+        // 重複除去（同じミーティング内で同じ stable_id を持つものは1つだけ、順序は保持）
+        // ミーティング全体選択と個別ファイル選択の併用等で同じファイルが複数回現れうる。
+        // stable_id はミーティング間で重複しうる（例: "auto_summary"）ため、キーにUUIDを含める。
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        result.retain(|(m, f)| seen.insert((m.uuid.clone(), f.stable_id())));
         log::info!(
             "[DL-DIAG] resolve result: {} files after dedup",
             result.len()
@@ -367,14 +379,17 @@ impl DownloadService for RealDownloadService {
         let output_dir = output_dir.to_string();
         let mut tasks: Vec<(String, String, String, Option<u64>)> = Vec::new();
         let mut skipped_files: Vec<String> = Vec::new();
-        let mut summary_fallback_targets: Vec<(MeetingRecording, RecordingFile)> = Vec::new();
+        let mut summary_fallback_targets: Vec<(MeetingRecording, String)> = Vec::new();
 
-        for (meeting, file) in &files_to_download {
+        // バッチ内の全ファイル（SUMMARYフォールバック含む）で保存パスが衝突しないよう一括生成
+        let file_paths = crate::generate_unique_file_paths(&files_to_download);
+
+        for ((meeting, file), file_name) in files_to_download.iter().zip(file_paths) {
             if file.download_url.is_empty() {
                 if file.file_type == RecordingFileType::Summary {
                     // SUMMARYファイルはMeeting Summary APIでフォールバック取得
                     log::info!("[DL-DIAG] SUMMARY file has empty download_url, will use Meeting Summary API: meeting_id={}", meeting.id);
-                    summary_fallback_targets.push(((*meeting).clone(), (*file).clone()));
+                    summary_fallback_targets.push(((*meeting).clone(), file_name));
                 } else {
                     let msg = format!(
                         "{}: meeting='{}' ({})",
@@ -392,7 +407,6 @@ impl DownloadService for RealDownloadService {
             } else {
                 format!("{}?access_token={}", file.download_url, access_token)
             };
-            let file_name = crate::generate_file_path(meeting, file);
             let file_size = if file.file_size > 0 {
                 Some(file.file_size)
             } else {
@@ -561,7 +575,7 @@ impl DownloadService for RealDownloadService {
                 };
                 api.set_auth_token(token).await;
 
-                for (meeting, file) in &summary_fallback_targets {
+                for (meeting, file_name) in &summary_fallback_targets {
                     let _ = sender_clone.send(AppMessage::DownloadProgress(format!(
                         "Fetching AI summary: {}",
                         meeting.topic
@@ -569,8 +583,7 @@ impl DownloadService for RealDownloadService {
 
                     match api.get_meeting_summary(&meeting.uuid).await {
                         Ok(Some(summary)) => {
-                            let file_name = crate::generate_file_path(meeting, file);
-                            let output_path = PathBuf::from(&output_dir).join(&file_name);
+                            let output_path = PathBuf::from(&output_dir).join(file_name);
 
                             if let Some(parent) = output_path.parent() {
                                 let _ = tokio::fs::create_dir_all(parent).await;
@@ -826,5 +839,51 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1.file_type, RecordingFileType::Summary);
         assert_eq!(result[0].1.stable_id(), "auto_summary");
+    }
+
+    /// 回帰テスト: 重複選択は1件に集約され、別ミーティングの同一stable_idは両方残ること
+    #[test]
+    fn test_resolve_selected_files_dedup_keyed_by_meeting_and_stable_id() {
+        let mp4_a = make_file(
+            "file-a",
+            RecordingFileType::MP4,
+            "https://example.com/a.mp4",
+        );
+        let summary_a = make_file("", RecordingFileType::Summary, "");
+        let summary_b = make_file("", RecordingFileType::Summary, "");
+        let recordings = RecordingSearchResponse {
+            from: "2025-01-01".to_string(),
+            to: "2025-01-31".to_string(),
+            page_count: 1,
+            page_size: 30,
+            total_records: 2,
+            next_page_token: None,
+            meetings: vec![
+                make_meeting("uuid-a", vec![mp4_a, summary_a]),
+                make_meeting("uuid-b", vec![summary_b]),
+            ],
+        };
+
+        // ミーティング全体選択と個別選択を非隣接に混在させる（HashSet由来の任意順を模擬）
+        let selected = vec![
+            "uuid-a-file-a".to_string(),
+            "uuid-b-auto_summary".to_string(),
+            "uuid-a".to_string(),
+            "uuid-a-auto_summary".to_string(),
+        ];
+        let result = RealDownloadService::resolve_selected_files(&recordings, &selected);
+
+        let keys: Vec<(String, String)> = result
+            .iter()
+            .map(|(m, f)| (m.uuid.clone(), f.stable_id()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("uuid-a".to_string(), "file-a".to_string()),
+                ("uuid-b".to_string(), "auto_summary".to_string()),
+                ("uuid-a".to_string(), "auto_summary".to_string()),
+            ]
+        );
     }
 }

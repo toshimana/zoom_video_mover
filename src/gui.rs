@@ -1382,20 +1382,59 @@ impl ZoomDownloaderApp {
 
     /// 設定ファイルを読み込み、GUI状態を更新する（サービス経由）
     fn load_config(&mut self) {
-        match self.services.config_service.load_config("config.toml") {
+        self.load_config_from("config.toml");
+    }
+
+    /// 指定パスの設定ファイルを読み込み、GUI状態を更新する（サービス経由）
+    ///
+    /// # 副作用
+    /// - ファイルが存在しない場合のみサンプル設定ファイルを作成する
+    /// - status_message / ログを更新する
+    ///
+    /// # 事後条件
+    /// - 読込成功時: client_id / client_secret が更新され config_loaded = true
+    /// - ファイルが存在しない場合: サンプル設定ファイルが作成される
+    /// - 読込・パースに失敗した場合: 既存ファイルは一切変更されず、エラーが表示される
+    fn load_config_from(&mut self, path: &str) {
+        match self.services.config_service.load_config(path) {
             Ok(config) => {
                 self.client_id = config.client_id;
                 self.client_secret = config.client_secret;
                 self.config_loaded = true;
                 self.status_message = "Configuration loaded".to_string();
             }
-            Err(_) => {
-                let _ = self
-                    .services
-                    .config_service
-                    .create_sample_config("config.toml");
-                self.status_message =
-                    "Configuration file not found. Created config.toml.".to_string();
+            Err(e) => {
+                let not_found = e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound);
+                if not_found {
+                    match self.services.config_service.create_sample_config(path) {
+                        Ok(()) => {
+                            self.status_message =
+                                format!("Configuration file not found. Created {}.", path);
+                        }
+                        Err(create_err) => {
+                            self.status_message = format!(
+                                "Configuration file not found and failed to create {}: {}",
+                                path, create_err
+                            );
+                        }
+                    }
+                } else {
+                    // パースエラー等: ユーザーの設定（client_secret等）を上書きしない。
+                    // TOMLエラーのDisplayは該当行の抜粋（秘密情報を含みうる）を含むため、
+                    // メッセージ部分のみを表示する。
+                    let detail = match e.downcast_ref::<toml::de::Error>() {
+                        Some(toml_err) => toml_err.message().trim().to_string(),
+                        None => e.to_string(),
+                    };
+                    let message = format!(
+                        "Failed to load configuration ({}): {}. The file was left unchanged; please fix it manually.",
+                        path, detail
+                    );
+                    self.status_message = message.clone();
+                    self.add_log_entry(LogLevel::Error, message, None);
+                }
             }
         }
     }
@@ -1686,5 +1725,44 @@ impl ZoomDownloaderApp {
 
     pub fn set_error_message(&mut self, msg: String) {
         self.error_message = msg;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回帰テスト: 不正な設定ファイルは読込時に上書きされず、バイト単位で保持されること
+    #[test]
+    fn test_load_config_leaves_malformed_file_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = b"client_id = \"abc\"\nclient_secret = \"SECRET_VALUE\nbroken = [\n";
+        std::fs::write(&path, original).unwrap();
+
+        let mut app = ZoomDownloaderApp::new_with_services(AppServices::default());
+        app.load_config_from(path.to_str().unwrap());
+
+        assert_eq!(std::fs::read(&path).unwrap(), original.to_vec());
+        assert!(!app.config_loaded());
+        assert!(
+            app.status_message()
+                .contains("Failed to load configuration"),
+            "{}",
+            app.status_message()
+        );
+        assert!(!app.status_message().contains("SECRET_VALUE"));
+    }
+
+    #[test]
+    fn test_load_config_creates_sample_only_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut app = ZoomDownloaderApp::new_with_services(AppServices::default());
+        app.load_config_from(path.to_str().unwrap());
+
+        assert!(path.exists());
+        assert!(app.status_message().contains("Created"));
     }
 }

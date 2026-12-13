@@ -22,7 +22,7 @@ use zoom_video_mover_lib::{generate_file_path, sanitize_filename};
 
 // ===== 任意値生成器定義 =====
 
-/// 有効なファイル名文字列生成器
+// 有効なファイル名文字列生成器
 prop_compose! {
     fn arb_valid_filename()
         (base in "[a-zA-Z0-9_\\-]{1,50}",
@@ -33,7 +33,7 @@ prop_compose! {
     }
 }
 
-/// 危険なファイル名文字列生成器（特殊文字含む）
+// 危険なファイル名文字列生成器（特殊文字含む）
 prop_compose! {
     fn arb_dangerous_filename()
         (chars in "[\\PC]{1,100}")
@@ -43,7 +43,7 @@ prop_compose! {
     }
 }
 
-/// 有効な日付範囲生成器
+// 有効な日付範囲生成器
 prop_compose! {
     fn arb_valid_date_range()
         (year in 2020i32..2030i32,
@@ -58,7 +58,7 @@ prop_compose! {
     }
 }
 
-/// OAuth設定生成器
+// OAuth設定生成器
 prop_compose! {
     fn arb_oauth_config()
         (client_id in "[a-zA-Z0-9]{10,50}",
@@ -76,7 +76,7 @@ prop_compose! {
     }
 }
 
-/// 認証トークン生成器
+// 認証トークン生成器
 prop_compose! {
     fn arb_auth_token()
         (access_token in "[a-zA-Z0-9]{50,100}",
@@ -95,7 +95,7 @@ prop_compose! {
     }
 }
 
-/// 録画ファイル情報生成器
+// 録画ファイル情報生成器
 prop_compose! {
     fn arb_recording_file()
         (id in "[a-zA-Z0-9]{10,20}",
@@ -119,7 +119,7 @@ prop_compose! {
             recording_start: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             recording_end: (Utc::now() + Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             file_type,
-            file_extension: file_name.split('.').last().unwrap_or("mp4").to_string(),
+            file_extension: file_name.split('.').next_back().unwrap_or("mp4").to_string(),
             file_size,
             play_url: Some(format!("https://example.com/play/{}", id)),
             download_url: format!("https://example.com/download/{}", id),
@@ -129,7 +129,7 @@ prop_compose! {
     }
 }
 
-/// 会議録画情報生成器
+// 会議録画情報生成器
 prop_compose! {
     fn arb_meeting_recording()
         (id in 1000000000u64..9999999999u64,
@@ -396,7 +396,7 @@ proptest! {
         let path = generate_file_path(&meeting, &file);
 
         // ファイル名部分を取得
-        let file_name = path.split('/').last().unwrap_or(&path);
+        let file_name = path.split('/').next_back().unwrap_or(&path);
 
         // 二重拡張子パターンがないことを確認
         let double_ext_patterns = [

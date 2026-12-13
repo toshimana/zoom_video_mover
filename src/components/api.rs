@@ -588,11 +588,7 @@ impl ApiComponent {
 
         log::debug!(
             "[DL-DIAG] API raw response (truncated): {}",
-            if response_text.len() > 2000 {
-                &response_text[..2000]
-            } else {
-                &response_text
-            }
+            crate::truncate_at_char_boundary(&response_text, 2000)
         );
 
         // SUMMARYファイルのdownload_url有無を個別にINFOログ出力
@@ -776,11 +772,7 @@ impl ApiComponent {
         log::debug!(
             "Meeting summary response for meeting_uuid={}: {}",
             meeting_uuid,
-            if response_text.len() > 500 {
-                &response_text[..500]
-            } else {
-                &response_text
-            }
+            crate::truncate_at_char_boundary(&response_text, 500)
         );
 
         let summary: MeetingSummaryResponse =

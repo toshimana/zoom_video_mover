@@ -1,4 +1,4 @@
-/// GUI自動テスト エントリーポイント
+//! GUI自動テスト エントリーポイント
 
 #[path = "gui_tests/helpers.rs"]
 mod helpers;

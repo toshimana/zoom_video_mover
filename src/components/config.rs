@@ -451,9 +451,11 @@ mod tests {
         assert!(config_path.exists());
 
         // 設定更新テスト
-        let mut oauth_config = OAuthConfig::default();
-        oauth_config.client_id = "test_client_id".to_string();
-        oauth_config.client_secret = "test_client_secret".to_string();
+        let oauth_config = OAuthConfig {
+            client_id: "test_client_id".to_string(),
+            client_secret: "test_client_secret".to_string(),
+            ..OAuthConfig::default()
+        };
 
         assert!(manager.update_oauth_config(oauth_config).is_ok());
         assert!(manager.is_modified());
