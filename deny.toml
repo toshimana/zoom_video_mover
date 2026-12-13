@@ -1,84 +1,93 @@
-# cargo-deny設定
-# セキュリティ・ライセンス・依存関係チェック
+# cargo-deny 設定（cargo-deny 0.22 のスキーマ）
+# https://embarkstudios.github.io/cargo-deny/
+#
+# 実行: cargo deny check
+# cargo-deny はビルド済みバイナリ（0.22.3）を使う。0.19 以降は rustc 1.88 以上を要するため
+# rustc 1.87 では `cargo install` できず、ビルドできる 0.18.3 は現在のアドバイザリDB（CVSS 4.0）を読めない。
+#
+# 現状（2026-12 時点）: bans / sources は通過、licenses / advisories は以下の理由で失敗する。
+# CI では `cargo deny check bans sources` のみ実行し、解消後に `cargo deny check` へ切り替える。
+#   licenses:   このアプリ自身に license がない。Cargo.toml に `publish = false` を追加すれば
+#               [licenses.private] により対象外となり通過する（ローカルのコピーで確認済み）。
+#   advisories: いずれも推移的・既知の警告で、cargo audit では警告扱い（CI は失敗しない）。
+#     - RUSTSEC-2026-0543 chrono は保守終了（直接依存。安全な更新先なし。jiff / time への移行判断が必要）
+#     - RUSTSEC-2026-0386 tokio 1.49 の AsyncFd（Unix のみ）が unsound。修正版 1.51.6+ は
+#       rust-version 1.87 では解決されない（`cargo update -p tokio` は 1.50 止まり）
+#     - yanked: async-executor / clipboard-win / owned_ttf_parser / pin-project-lite は
+#       `cargo update -p <crate>` で解消可能。core2 は全バージョンが yank 済み（上流の置き換え待ち）
+
+[graph]
+# 判定対象のプラットフォーム。リリース対象（Windows x86_64）に加え、
+# CI で参考ビルドしている Linux / macOS の依存も含めて検査する。
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+all-features = true
 
 [advisories]
-# セキュリティアドバイザリチェック
-vulnerability = "deny"
-unmaintained = "warn"
+# 脆弱性（vulnerability）は常にエラー。
+# 保守終了（unmaintained）・健全性（unsound）の指摘は、直接依存のものだけをエラーにする
+# （推移的依存は上流の更新待ちになるため対象外。cargo audit の出力で確認できる）。
+unmaintained = "workspace"
+unsound = "workspace"
 yanked = "deny"
-notice = "warn"
 ignore = [
-    # 無視するアドバイザリID（必要に応じて追加）
+    # quick-xml 0.38.4 の脆弱性（2件）。依存経路は Linux のアクセシビリティ層のみ:
+    #   eframe -> egui-winit -> accesskit_unix -> atspi -> zbus_xml -> quick-xml
+    # Windows 版（リリース対象）には含まれず、上流（zbus_xml / atspi）の新リリースが出るまで更新できない。
+    # 解除条件: `cargo update -p quick-xml` 等で修正版に上がるか、依存経路が無くなった時点で削除すること。
+    # （.github/workflows/ci.yml の cargo audit の --ignore と同期させる）
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml via Linux-only accesskit_unix/zbus_xml; no fixed release reachable upstream yet" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml via Linux-only accesskit_unix/zbus_xml; no fixed release reachable upstream yet" },
 ]
 
 [licenses]
-# ライセンスポリシー
-unlicensed = "deny"
-copyleft = "warn"
+# `cargo deny check licenses` が実際にこの依存ツリーで報告したライセンスのみを許可する。
+# （OR 式は許可済みのいずれかを満たせばよいため、OR の選択肢にしか現れないものは含めない）
 allow = [
     "MIT",
     "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
-    "BSD-3-Clause", 
+    "BSD-3-Clause",
     "ISC",
-    "Unicode-DFS-2016",
-    "CC0-1.0",
-]
-deny = [
-    "GPL-2.0",
-    "GPL-3.0",
-    "AGPL-3.0",
+    "Zlib",
+    "Unicode-3.0",
+    # clipboard-win / error-code（arboard 経由、Windows のクリップボード）
+    "BSL-1.0",
+    # option-ext（dirs 経由）
+    "MPL-2.0",
 ]
 confidence-threshold = 0.8
 
+# epaint_default_fonts が同梱するフォント（Ubuntu-Light / Noto Emoji 等）のライセンス。
+# フォントデータに限った許可なので、このクレートにだけ例外として認める。
 [[licenses.exceptions]]
-# 特定クレートのライセンス例外
-allow = ["GPL-3.0"]
-name = "example-gpl-crate"  # 実際のクレート名に置換
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[licenses.private]
+# このアプリ自身（crates.io に公開しない）はライセンス検査の対象外とする。
+# 注意: cargo-deny は Cargo.toml に `publish = false` がある場合のみ非公開クレートと判定する。
+ignore = true
 
 [bans]
-# 禁止されたクレート・バージョン
+# 重複バージョンは GUI / wgpu 系の推移的依存で避けられないため警告にとどめる
 multiple-versions = "warn"
-wildcards = "warn"
+wildcards = "deny"
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
-
 deny = [
-    # セキュリティ上問題のあるクレート
-    { name = "openssl", version = "*" },  # rustls-tlsを使用
-    
-    # 非推奨・メンテナンス停止クレート
-    { name = "time", version = "<0.3.0" },  # chronoを使用
-    { name = "chrono", version = "<0.4.20" },  # 脆弱性のあるバージョン
-]
-
-skip = [
-    # 複数バージョン許可するクレート
-    { name = "windows_x86_64_msvc" },  # Windowsバイナリ
-    { name = "syn" },  # マクロ処理で複数バージョン必要
-]
-
-skip-tree = [
-    # 特定クレートの依存ツリー全体をスキップ
-    { name = "windows" },  # Windows固有の依存関係
+    # TLS は rustls（aws-lc-rs）に統一している。OpenSSL を引き込む変更を検出する。
+    { crate = "openssl" },
+    { crate = "openssl-sys" },
+    { crate = "native-tls" },
 ]
 
 [sources]
-# 許可されたソース
-unknown-registry = "warn"
-unknown-git = "warn"
-
-allow-registry = [
-    "https://github.com/rust-lang/crates.io-index"
-]
-
-allow-git = [
-    # 信頼できるGitリポジトリ
-    "https://github.com/rust-lang/",
-    "https://github.com/tokio-rs/",
-    "https://github.com/serde-rs/",
-    "https://github.com/dtolnay/",
-    "https://github.com/emilk/egui",
-]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

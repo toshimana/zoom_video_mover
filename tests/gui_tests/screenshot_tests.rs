@@ -1,11 +1,15 @@
+//! 各画面のスクリーンショット成果物生成
+//!
+//! これらは回帰テストではなく、目視確認用のPNGを生成するための成果物ジェネレータである。
+//! 基準画像との比較は行わず、検証しているのは「各画面がパニックせずに描画できること」のみ。
+//!
+//! `cargo test --features test-support --test gui_tests screenshot -- --nocapture`
+//! で実行し、tests/snapshots/（gitignore対象）にPNG画像を出力する。
+//! wgpu アダプタが無い環境（GPUなしのCIランナー等）では描画をスキップして成功扱いとする。
 use super::helpers::{create_test_app, test_session};
 use super::screenshot::render_app_to_png;
-/// 各画面のスクリーンショット生成テスト
-///
-/// `cargo test --features test-support --test gui_tests screenshot -- --nocapture`
-/// で実行し、tests/snapshots/ にPNG画像を出力する。
 use std::path::PathBuf;
-use zoom_video_mover_lib::gui::AppScreen;
+use zoom_video_mover_lib::gui::{AppScreen, ZoomDownloaderApp};
 
 /// スナップショット出力ディレクトリ
 fn snapshots_dir() -> PathBuf {
@@ -14,42 +18,54 @@ fn snapshots_dir() -> PathBuf {
         .join("snapshots")
 }
 
+/// アプリを描画してPNG成果物を出力する（アダプタが無ければスキップを報告する）
+fn generate_screenshot(app: &mut ZoomDownloaderApp, file_name: &str) {
+    if !render_app_to_png(app, &snapshots_dir().join(file_name)) {
+        eprintln!("{file_name}: wgpu アダプタが無いため生成をスキップしました");
+    }
+}
+
+/// 設定画面のスクリーンショット成果物を生成する
 #[test]
 fn screenshot_config_screen() {
     let mut app = create_test_app();
     app.set_current_screen(AppScreen::Config);
-    render_app_to_png(&mut app, &snapshots_dir().join("config_screen.png"));
+    generate_screenshot(&mut app, "config_screen.png");
 }
 
+/// 認証画面のスクリーンショット成果物を生成する
 #[test]
 fn screenshot_auth_screen() {
     let mut app = create_test_app();
     app.set_config_loaded(true);
     app.set_current_screen(AppScreen::Auth);
-    render_app_to_png(&mut app, &snapshots_dir().join("auth_screen.png"));
+    generate_screenshot(&mut app, "auth_screen.png");
 }
 
+/// 録画一覧画面のスクリーンショット成果物を生成する
 #[test]
 fn screenshot_recordings_screen() {
     let mut app = create_test_app();
     app.set_config_loaded(true);
     app.set_auth_session(Some(test_session("test_token")));
     app.set_current_screen(AppScreen::Recordings);
-    render_app_to_png(&mut app, &snapshots_dir().join("recordings_screen.png"));
+    generate_screenshot(&mut app, "recordings_screen.png");
 }
 
+/// 進捗画面のスクリーンショット成果物を生成する
 #[test]
 fn screenshot_progress_screen() {
     let mut app = create_test_app();
     app.set_is_downloading(true);
     app.set_current_screen(AppScreen::Progress);
-    render_app_to_png(&mut app, &snapshots_dir().join("progress_screen.png"));
+    generate_screenshot(&mut app, "progress_screen.png");
 }
 
+/// エラー画面のスクリーンショット成果物を生成する
 #[test]
 fn screenshot_error_screen() {
     let mut app = create_test_app();
     app.set_error_message("Test error: connection timeout".to_string());
     app.set_current_screen(AppScreen::Error);
-    render_app_to_png(&mut app, &snapshots_dir().join("error_screen.png"));
+    generate_screenshot(&mut app, "error_screen.png");
 }

@@ -1,7 +1,9 @@
-/// ヘッドレスwgpuレンダラーによるスクリーンショット生成
-///
-/// egui::Context + egui_wgpu::Renderer でオフスクリーンレンダリングし、
-/// PNG画像として保存する。ウィンドウ不要でCI環境でも動作する。
+//! ヘッドレスwgpuレンダラーによるスクリーンショット生成
+//!
+//! egui::Context + egui_wgpu::Renderer でオフスクリーンレンダリングし、
+//! PNG画像として保存する（目視確認用の成果物生成であり、基準画像との比較は行わない）。
+//! ウィンドウは不要だが、wgpu アダプタ（ソフトウェアラスタライザを含む）が
+//! 見つからない環境（GPUなしのCIランナー等）では描画をスキップする。
 use egui::epaint::ClippedPrimitive;
 use std::path::Path;
 use zoom_video_mover_lib::gui::{setup_gui_appearance, ZoomDownloaderApp};
@@ -11,7 +13,10 @@ const SCREENSHOT_WIDTH: u32 = 820;
 const SCREENSHOT_HEIGHT: u32 = 650;
 
 /// wgpuデバイスとキューをヘッドレスで作成する
-fn create_headless_device() -> (wgpu::Device, wgpu::Queue) {
+///
+/// 事後条件:
+/// - アダプタまたはデバイスが得られない環境では理由を出力して `None` を返す（パニックしない）
+fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -32,10 +37,16 @@ fn create_headless_device() -> (wgpu::Device, wgpu::Queue) {
                     force_fallback_adapter: false,
                     compatible_surface: None,
                 }))
-            })
-            .expect("Failed to find a suitable GPU adapter");
+            });
+        let adapter = match adapter {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                eprintln!("スクリーンショット生成をスキップ: wgpu アダプタが見つかりません ({e})");
+                return None;
+            }
+        };
 
-        adapter
+        let device = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("screenshot_device"),
                 required_features: wgpu::Features::empty(),
@@ -43,8 +54,14 @@ fn create_headless_device() -> (wgpu::Device, wgpu::Queue) {
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: wgpu::Trace::Off,
             })
-            .await
-            .expect("Failed to create wgpu device")
+            .await;
+        match device {
+            Ok(device_and_queue) => Some(device_and_queue),
+            Err(e) => {
+                eprintln!("スクリーンショット生成をスキップ: wgpu デバイスを作成できません ({e})");
+                None
+            }
+        }
     })
 }
 
@@ -55,9 +72,12 @@ fn create_headless_device() -> (wgpu::Device, wgpu::Queue) {
 /// - output_path の親ディレクトリが存在する（なければ自動作成）
 ///
 /// 事後条件:
-/// - 指定パスにPNG画像が保存される
-pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) {
-    let (device, queue) = create_headless_device();
+/// - wgpu アダプタが利用可能なら指定パスにPNG画像が保存され、`true` を返す
+/// - 利用できない環境では何も書き込まず `false` を返す（スキップ扱い）
+pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) -> bool {
+    let Some((device, queue)) = create_headless_device() else {
+        return false;
+    };
 
     let ctx = egui::Context::default();
     setup_gui_appearance(&ctx);
@@ -243,4 +263,5 @@ pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) {
         .expect("Failed to save screenshot PNG");
 
     println!("Screenshot saved: {}", output_path.display());
+    true
 }

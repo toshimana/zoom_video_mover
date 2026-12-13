@@ -294,6 +294,8 @@ impl AuthService for RealAuthService {
 pub struct RealRecordingService {
     /// 非同期処理を実行する共有ランタイム
     runtime: Arc<ServiceRuntime>,
+    /// Zoom API のベースURL（既定は本番、テストではモックサーバーに差し替える）
+    api_base_url: String,
 }
 
 impl RealRecordingService {
@@ -301,8 +303,21 @@ impl RealRecordingService {
     ///
     /// # 事後条件
     /// - 非同期処理は runtime 上で実行される
+    /// - API呼び出し先は本番の Zoom API（`ApiConfig::default().base_url`）
     pub fn new(runtime: Arc<ServiceRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            api_base_url: ApiConfig::default().base_url,
+        }
+    }
+
+    /// API呼び出し先のベースURLを差し替える（主にテスト用）
+    ///
+    /// # 事後条件
+    /// - 以降の録画検索・AI要約照会は base_url 配下に送られる
+    pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.api_base_url = base_url.into();
+        self
     }
 }
 
@@ -350,7 +365,11 @@ impl RecordingService for RealRecordingService {
         let to_date = to_date.to_string();
         self.runtime.block_on(async {
             // ApiComponent を生成し、リクエストごとに有効なトークンを取得させる
-            let api = ApiComponent::new(ApiConfig::default()).with_token_provider(token_provider);
+            let api = ApiComponent::new(ApiConfig {
+                base_url: self.api_base_url.clone(),
+                ..ApiConfig::default()
+            })
+            .with_token_provider(token_provider);
 
             // 日付パース
             let from = NaiveDate::parse_from_str(&from_date, "%Y-%m-%d")
@@ -523,6 +542,8 @@ impl BrowserLauncher for RealBrowserLauncher {
 pub struct RealDownloadService {
     /// 非同期処理を実行する共有ランタイム
     runtime: Arc<ServiceRuntime>,
+    /// AI要約フォールバックで使う Zoom API のベースURL（既定は本番）
+    api_base_url: String,
 }
 
 impl RealDownloadService {
@@ -530,8 +551,22 @@ impl RealDownloadService {
     ///
     /// # 事後条件
     /// - 非同期処理は runtime 上で実行される
+    /// - AI要約フォールバックの呼び出し先は本番の Zoom API（`ApiConfig::default().base_url`）
     pub fn new(runtime: Arc<ServiceRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            api_base_url: ApiConfig::default().base_url,
+        }
+    }
+
+    /// AI要約フォールバックの呼び出し先ベースURLを差し替える（主にテスト用）
+    ///
+    /// # 事後条件
+    /// - 以降の Meeting Summary API 呼び出しは base_url 配下に送られる
+    ///   （録画ファイル本体は各ファイルの download_url から取得するため影響しない）
+    pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.api_base_url = base_url.into();
+        self
     }
 
     /// 選択IDから対象ファイルを解決する
@@ -806,6 +841,7 @@ impl DownloadService for RealDownloadService {
         notify(DownloadProgressEvent::Overall(tracker.snapshot()));
 
         // 共有ランタイムで非同期ダウンロードを実行
+        let api_base_url = self.api_base_url.clone();
         self.runtime.block_on(async move {
             let mut completed_files: Vec<String> = Vec::new();
 
@@ -963,8 +999,11 @@ impl DownloadService for RealDownloadService {
                     summary_fallback_targets.len()
                 )));
 
-                let api = ApiComponent::new(ApiConfig::default())
-                    .with_token_provider(Arc::clone(&token_provider));
+                let api = ApiComponent::new(ApiConfig {
+                    base_url: api_base_url,
+                    ..ApiConfig::default()
+                })
+                .with_token_provider(Arc::clone(&token_provider));
 
                 for (meeting, key) in &summary_fallback_targets {
                     if control.wait_while_paused().await.is_err() {

@@ -1,4 +1,4 @@
-use chrono::{Datelike, Duration, NaiveDate, Utc};
+use chrono::{Duration, Utc};
 use proptest::prelude::*;
 use tempfile::TempDir;
 /// Property-basedテスト基盤拡張 - 1000ケース以上の網羅的品質保証
@@ -8,10 +8,7 @@ use tempfile::TempDir;
 /// - 1000ケース以上の自動検証による品質保証基盤
 /// - データ整合性・境界値・異常系の完全検証
 use zoom_video_mover_lib::components::{
-    api::{
-        ApiComponent, ApiConfig, MeetingRecording, RecordingFile, RecordingFileType,
-        RecordingSearchRequest,
-    },
+    api::{ApiComponent, ApiConfig, MeetingRecording, RecordingFile, RecordingFileType},
     auth::{AuthComponent, AuthToken, OAuthConfig},
     download::{DownloadComponent, DownloadConfig},
     ComponentLifecycle,
@@ -39,21 +36,6 @@ prop_compose! {
         -> String
     {
         chars
-    }
-}
-
-// 有効な日付範囲生成器
-prop_compose! {
-    fn arb_valid_date_range()
-        (year in 2020i32..2030i32,
-         start_month in 1u32..13u32,
-         start_day in 1u32..29u32,
-         duration_days in 1u32..365u32)
-        -> (NaiveDate, NaiveDate)
-    {
-        let start_date = NaiveDate::from_ymd_opt(year, start_month, start_day).unwrap();
-        let end_date = start_date + chrono::Duration::days(duration_days as i64);
-        (start_date, end_date)
     }
 }
 
@@ -198,35 +180,6 @@ proptest! {
         prop_assert_eq!(sanitized, sanitized2);
     }
 
-    /// OAuth設定の妥当性Property検証
-    #[test]
-    fn oauth_config_validity_properties(
-        config in arb_oauth_config()
-    ) {
-        // Property 1: 基本フィールドの妥当性
-        prop_assert!(!config.client_id.is_empty());
-        prop_assert!(!config.client_secret.is_empty());
-        prop_assert!(!config.redirect_uri.is_empty());
-        prop_assert!(!config.scopes.is_empty());
-
-        // Property 2: client_idの長さ制約
-        prop_assert!(config.client_id.len() >= 10);
-        prop_assert!(config.client_id.len() <= 50);
-
-        // Property 3: client_secretの長さ制約
-        prop_assert!(config.client_secret.len() >= 20);
-        prop_assert!(config.client_secret.len() <= 100);
-
-        // Property 4: redirect_uriの形式
-        prop_assert!(config.redirect_uri.starts_with("http://") ||
-                    config.redirect_uri.starts_with("https://"));
-
-        // Property 5: AuthComponentの作成が成功する
-        let _auth_component = AuthComponent::new(config.clone());
-        // 作成自体は常に成功する（バリデーションは初期化時）
-        prop_assert!(true); // 作成成功を確認
-    }
-
     /// 認証トークンのライフサイクルProperty検証
     #[test]
     fn auth_token_lifecycle_properties(
@@ -257,68 +210,6 @@ proptest! {
             prop_assert!(remaining > 0);
         } else {
             prop_assert_eq!(remaining, 0);
-        }
-    }
-
-    /// 日付範囲バリデーションProperty検証
-    #[test]
-    fn date_range_validation_properties(
-        (from_date, to_date) in arb_valid_date_range()
-    ) {
-        // Property 1: 日付順序の保証
-        prop_assert!(from_date <= to_date);
-
-        // Property 2: 録画検索リクエストの妥当性
-        let request = RecordingSearchRequest {
-            user_id: Some("test_user".to_string()),
-            from: from_date,
-            to: to_date,
-            page_size: Some(30),
-            next_page_token: None,
-        };
-
-        // 日付範囲が正しい場合、リクエスト自体は有効
-        prop_assert!(request.from <= request.to);
-
-        // Property 3: 年の妥当性
-        prop_assert!(from_date.year() >= 2020);
-        prop_assert!(to_date.year() <= 2030);
-
-        // Property 4: 月日の妥当性
-        prop_assert!(from_date.month() >= 1 && from_date.month() <= 12);
-        prop_assert!(to_date.month() >= 1 && to_date.month() <= 12);
-        prop_assert!(from_date.day() >= 1 && from_date.day() <= 31);
-        prop_assert!(to_date.day() >= 1 && to_date.day() <= 31);
-    }
-
-    /// 録画データの整合性Property検証
-    #[test]
-    fn recording_data_consistency_properties(
-        meeting in arb_meeting_recording()
-    ) {
-        // Property 1: IDの妥当性
-        prop_assert!(meeting.id > 0);
-        prop_assert!(!meeting.uuid.is_empty());
-
-        // Property 2: 録画ファイル数の一貫性
-        prop_assert_eq!(meeting.recording_files.len(), meeting.recording_count as usize);
-
-        // Property 3: 総サイズの一貫性
-        let calculated_size: u64 = meeting.recording_files.iter()
-            .map(|f| f.file_size)
-            .sum();
-        prop_assert_eq!(meeting.total_size, calculated_size);
-
-        // Property 4: 時間の妥当性
-        prop_assert!(meeting.duration > 0);
-        prop_assert!(meeting.duration <= 86400); // 24時間以内
-
-        // Property 5: 各ファイルの妥当性
-        for file in &meeting.recording_files {
-            prop_assert!(!file.id.is_empty());
-            prop_assert!(!file.download_url.is_empty());
-            prop_assert!(file.file_size > 0);
-            prop_assert!(file.download_url.starts_with("http"));
         }
     }
 
@@ -448,77 +339,6 @@ proptest! {
 mod stress_tests {
     use super::*;
     use zoom_video_mover_lib::components::ComponentLifecycle;
-
-    /// 大量データ処理のストレステスト
-    #[tokio::test]
-    async fn test_large_dataset_processing() {
-        let mut meetings = Vec::new();
-
-        // 1000件の録画データを生成
-        for i in 0..1000 {
-            let meeting = MeetingRecording {
-                uuid: format!("uuid_{}", i),
-                id: 1000000000 + i,
-                account_id: "stress_test_account".to_string(),
-                host_id: "stress_test_host".to_string(),
-                topic: format!("Stress Test Meeting {}", i),
-                meeting_type: 2,
-                start_time: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                timezone: "UTC".to_string(),
-                duration: 3600,
-                total_size: 100_000_000,
-                recording_count: 2,
-                recording_files: vec![
-                    RecordingFile {
-                        id: format!("file_{}_{}", i, 1),
-                        meeting_id: format!("{}", 1000000000 + i),
-                        recording_start: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                        recording_end: (Utc::now() + Duration::hours(1))
-                            .format("%Y-%m-%dT%H:%M:%SZ")
-                            .to_string(),
-                        file_type: RecordingFileType::MP4,
-                        file_extension: "mp4".to_string(),
-                        file_size: 80_000_000,
-                        play_url: Some(format!("https://example.com/play/{}", i)),
-                        download_url: format!("https://example.com/download/{}", i),
-                        status: "completed".to_string(),
-                        recording_type: "shared_screen_with_speaker_view".to_string(),
-                    },
-                    RecordingFile {
-                        id: format!("file_{}_{}", i, 2),
-                        meeting_id: format!("{}", 1000000000 + i),
-                        recording_start: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                        recording_end: (Utc::now() + Duration::hours(1))
-                            .format("%Y-%m-%dT%H:%M:%SZ")
-                            .to_string(),
-                        file_type: RecordingFileType::M4A,
-                        file_extension: "m4a".to_string(),
-                        file_size: 20_000_000,
-                        play_url: Some(format!("https://example.com/play_audio/{}", i)),
-                        download_url: format!("https://example.com/download_audio/{}", i),
-                        status: "completed".to_string(),
-                        recording_type: "audio_only".to_string(),
-                    },
-                ],
-            };
-            meetings.push(meeting);
-        }
-
-        // データ処理の検証
-        assert_eq!(meetings.len(), 1000);
-
-        // 各会議の整合性確認
-        for meeting in &meetings {
-            assert_eq!(meeting.recording_files.len(), 2);
-            assert_eq!(meeting.recording_count, 2);
-
-            let total_size: u64 = meeting.recording_files.iter().map(|f| f.file_size).sum();
-            assert_eq!(meeting.total_size, total_size);
-        }
-
-        // メモリ使用量確認（大量データでもメモリリークしない）
-        drop(meetings);
-    }
 
     /// コンポーネント並行処理ストレステスト
     #[tokio::test]

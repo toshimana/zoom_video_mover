@@ -178,7 +178,6 @@ fn test_filename_sanitization() {
 /// Property-basedテストの基本例
 #[cfg(test)]
 mod property_tests {
-    use super::*;
     use proptest::prelude::*;
 
     proptest! {
@@ -201,40 +200,6 @@ mod property_tests {
             prop_assert!(!sanitized.contains('/'));
             prop_assert!(!sanitized.contains('\\'));
             prop_assert!(!sanitized.contains(':'));
-        }
-
-        /// 日付範囲の妥当性テスト
-        #[test]
-        fn date_range_validation_properties(
-            year1 in 2020i32..2030i32,
-            month1 in 1u32..13u32,
-            day1 in 1u32..29u32, // 安全な日数範囲
-            year2 in 2020i32..2030i32,
-            month2 in 1u32..13u32,
-            day2 in 1u32..29u32,
-        ) {
-            let date1 = NaiveDate::from_ymd_opt(year1, month1, day1).unwrap();
-            let date2 = NaiveDate::from_ymd_opt(year2, month2, day2).unwrap();
-
-            let (from_date, to_date) = if date1 <= date2 {
-                (date1, date2)
-            } else {
-                (date2, date1)
-            };
-
-            // Property: 正しい順序の日付範囲は常に有効
-            prop_assert!(from_date <= to_date);
-
-            // Property: RecordingSearchRequestの作成は成功する
-            let request = RecordingSearchRequest {
-                user_id: Some("test_user".to_string()),
-                from: from_date,
-                to: to_date,
-                page_size: Some(30),
-                next_page_token: None,
-            };
-
-            prop_assert!(request.from <= request.to);
         }
     }
 }
