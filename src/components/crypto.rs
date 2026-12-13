@@ -8,7 +8,7 @@
 
 use crate::errors::{AppError, AppResult};
 use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, Generate, KeyInit},
     Aes256Gcm, Key, Nonce,
 };
 use serde::{Deserialize, Serialize};
@@ -182,7 +182,7 @@ impl CryptoComponent {
                 Err(e) => {
                     log::warn!("Failed to load existing key from DPAPI: {:?}", e);
                     // 破損等で読めない既存キーは新規キーで置き換える（従来動作）
-                    let new_key = Aes256Gcm::generate_key(OsRng);
+                    let new_key = Key::<Aes256Gcm>::generate();
                     self.save_master_key_with_dpapi(&key_path, &new_key, true)?;
                     self.master_key = Some(new_key);
                     log::info!("Unreadable master key replaced with a new DPAPI-protected key");
@@ -192,7 +192,7 @@ impl CryptoComponent {
         }
 
         // 新規キー生成（既存ファイルは上書きしない）
-        let new_key = Aes256Gcm::generate_key(OsRng);
+        let new_key = Key::<Aes256Gcm>::generate();
         match self.save_master_key_with_dpapi(&key_path, &new_key, false) {
             Ok(()) => {
                 self.master_key = Some(new_key);
@@ -217,7 +217,7 @@ impl CryptoComponent {
         // WARNING: この実装はWindows DPAPI相当の保護を提供しない
         // 本格運用時はプラットフォーム固有のキーストア統合が必要
 
-        let new_key = Aes256Gcm::generate_key(OsRng);
+        let new_key = Key::<Aes256Gcm>::generate();
         self.master_key = Some(new_key);
 
         log::info!("Master key generated (generic mode - less secure)");
@@ -244,8 +244,13 @@ impl CryptoComponent {
             ));
         }
 
-        let key = Key::<Aes256Gcm>::from_slice(&decrypted_key_data);
-        Ok(*key)
+        let key = Key::<Aes256Gcm>::try_from(decrypted_key_data.as_slice()).map_err(|_| {
+            AppError::authentication(
+                "Invalid key size after DPAPI decryption",
+                None::<std::io::Error>,
+            )
+        })?;
+        Ok(key)
     }
 
     /// Windows DPAPI使用のキー保存
@@ -395,7 +400,7 @@ impl CryptoComponent {
             return Vec::new();
         }
         let data = std::slice::from_raw_parts(blob.pbData, blob.cbData as usize).to_vec();
-        let _ = LocalFree(HLOCAL(blob.pbData.cast()));
+        let _ = LocalFree(Some(HLOCAL(blob.pbData.cast())));
         data
     }
 
@@ -421,8 +426,8 @@ impl CryptoComponent {
         // AES-GCMクライアント作成
         let cipher = Aes256Gcm::new(master_key);
 
-        // ナンス生成（96ビット）
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        // ナンス生成（96ビット、OSの暗号論的乱数源を使用）
+        let nonce = Nonce::generate();
 
         // 暗号化実行
         let ciphertext = cipher
@@ -480,11 +485,13 @@ impl CryptoComponent {
         }
 
         let cipher = Aes256Gcm::new(master_key);
-        let nonce = Nonce::from_slice(&encrypted_data.nonce);
+        let nonce = Nonce::try_from(encrypted_data.nonce.as_slice()).map_err(|_| {
+            AppError::authentication("Invalid nonce length", None::<std::io::Error>)
+        })?;
 
         // 復号化実行（認証タグ検証込み）
         let plaintext = cipher
-            .decrypt(nonce, encrypted_data.ciphertext.as_ref())
+            .decrypt(&nonce, encrypted_data.ciphertext.as_ref())
             .map_err(|_| {
                 AppError::authentication(
                     "Decryption failed (data may be corrupted)",

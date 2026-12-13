@@ -13,7 +13,7 @@ const SCREENSHOT_HEIGHT: u32 = 650;
 /// wgpuデバイスとキューをヘッドレスで作成する
 fn create_headless_device() -> (wgpu::Device, wgpu::Queue) {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             ..Default::default()
         });
@@ -25,7 +25,7 @@ fn create_headless_device() -> (wgpu::Device, wgpu::Queue) {
                 compatible_surface: None,
             })
             .await
-            .or_else(|| {
+            .or_else(|_| {
                 // フォールバック: force_fallback_adapter なしで再試行
                 pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::LowPower,
@@ -36,14 +36,13 @@ fn create_headless_device() -> (wgpu::Device, wgpu::Queue) {
             .expect("Failed to find a suitable GPU adapter");
 
         adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("screenshot_device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
-                },
-                None,
-            )
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("screenshot_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                memory_hints: wgpu::MemoryHints::default(),
+                trace: wgpu::Trace::Off,
+            })
             .await
             .expect("Failed to create wgpu device")
     })
@@ -65,7 +64,8 @@ pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) {
 
     // wgpuレンダラーを先に作成（全フレームのテクスチャデルタを適用するため）
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+    // ディザリングは eframe の既定値（NativeOptions::dithering = true）に合わせる
+    let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1, true);
 
     let raw_input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -150,41 +150,44 @@ pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) {
     );
 
     // レンダーパスで描画
+    // （egui_wgpu::Renderer::render は 'static ライフタイムのレンダーパスを要求するため forget_lifetime する）
     {
-        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("screenshot_render_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.97,
-                        g: 0.97,
-                        b: 0.97,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut render_pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("screenshot_render_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.97,
+                            g: 0.97,
+                            b: 0.97,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            })
+            .forget_lifetime();
 
         renderer.render(&mut render_pass, &clipped_primitives, &screen_descriptor);
     }
 
     // テクスチャ→バッファコピー
     encoder.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(aligned_bytes_per_row),
                 rows_per_image: Some(SCREENSHOT_HEIGHT),
@@ -205,7 +208,9 @@ pub fn render_app_to_png(app: &mut ZoomDownloaderApp, output_path: &Path) {
     buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
         sender.send(result).unwrap();
     });
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::Wait)
+        .expect("Failed to poll wgpu device");
     receiver.recv().unwrap().expect("Failed to map buffer");
 
     let data = buffer_slice.get_mapped_range();

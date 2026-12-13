@@ -66,7 +66,9 @@ pub fn setup_gui_appearance(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "NotoSansJP".to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSansJP-Regular.ttf")),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/NotoSansJP-Regular.ttf"
+        ))),
     );
     fonts
         .families
@@ -90,45 +92,50 @@ pub fn setup_gui_appearance(ctx: &egui::Context) {
             font_id.size = (font_id.size * 1.5).max(20.0);
         }
 
+        // 文字のアンチエイリアス濃度を egui 0.28 と同じ（alpha = coverage^0.55）に保つ。
+        // egui 0.32 のライトモード既定値（Linear）では文字が細く薄くなり、
+        // 色付きボタン上の白文字などが読みにくくなるため。
+        style.visuals.text_alpha_from_coverage = egui::epaint::AlphaFromCoverage::Gamma(0.55);
+
         // スペーシングの改善
         style.spacing.item_spacing.x = 12.0;
         style.spacing.item_spacing.y = 10.0;
         style.spacing.button_padding.x = 20.0;
         style.spacing.button_padding.y = 10.0;
 
-        let rounding = egui::Rounding::same(8.0);
+        let rounding = egui::CornerRadius::same(8);
 
         // noninteractive
         style.visuals.widgets.noninteractive.bg_fill = BG_CARD;
-        style.visuals.widgets.noninteractive.rounding = rounding;
+        style.visuals.widgets.noninteractive.corner_radius = rounding;
         style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
 
         // inactive
         style.visuals.widgets.inactive.bg_fill = Color32::from_gray(245);
         style.visuals.widgets.inactive.weak_bg_fill = Color32::from_gray(240);
-        style.visuals.widgets.inactive.rounding = rounding;
+        style.visuals.widgets.inactive.corner_radius = rounding;
         style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
         style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_DEFAULT);
 
         // hovered
         style.visuals.widgets.hovered.bg_fill = Color32::from_gray(230);
         style.visuals.widgets.hovered.weak_bg_fill = Color32::from_gray(225);
-        style.visuals.widgets.hovered.rounding = rounding;
+        style.visuals.widgets.hovered.corner_radius = rounding;
         style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
 
         // active
         style.visuals.widgets.active.bg_fill = PRIMARY;
         style.visuals.widgets.active.weak_bg_fill = PRIMARY_HOVER;
-        style.visuals.widgets.active.rounding = rounding;
+        style.visuals.widgets.active.corner_radius = rounding;
         style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, TEXT_ON_PRIMARY);
 
         // パネル・ウィンドウ背景
         style.visuals.panel_fill = BG_BASE;
         style.visuals.window_fill = BG_CARD;
         style.visuals.window_shadow = egui::Shadow {
-            offset: [0.0, 4.0].into(),
-            blur: 12.0,
-            spread: 0.0,
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
             color: Color32::from_black_alpha(20),
         };
 
@@ -139,28 +146,28 @@ pub fn setup_gui_appearance(ctx: &egui::Context) {
 
 /// カード型フレーム（各セクションの囲み用）
 fn card_frame() -> egui::Frame {
-    egui::Frame::none()
+    egui::Frame::new()
         .fill(BG_CARD)
-        .rounding(egui::Rounding::same(12.0))
+        .corner_radius(egui::CornerRadius::same(12))
         .shadow(egui::Shadow {
-            offset: [0.0, 2.0].into(),
-            blur: 8.0,
-            spread: 0.0,
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
             color: Color32::from_black_alpha(15),
         })
         .stroke(egui::Stroke::new(1.0, BORDER_DEFAULT))
-        .inner_margin(egui::Margin::same(20.0))
-        .outer_margin(egui::Margin::symmetric(0.0, 6.0))
+        .inner_margin(egui::Margin::same(20))
+        .outer_margin(egui::Margin::symmetric(0, 6))
 }
 
 /// エラー表示用カードフレーム
 fn error_card_frame() -> egui::Frame {
-    egui::Frame::none()
+    egui::Frame::new()
         .fill(ERROR_BG)
-        .rounding(egui::Rounding::same(12.0))
+        .corner_radius(egui::CornerRadius::same(12))
         .stroke(egui::Stroke::new(2.0, ERROR))
-        .inner_margin(egui::Margin::same(20.0))
-        .outer_margin(egui::Margin::symmetric(0.0, 6.0))
+        .inner_margin(egui::Margin::same(20))
+        .outer_margin(egui::Margin::symmetric(0, 6))
 }
 
 /// バックグラウンド処理からGUIへメッセージを送る送信口
@@ -1022,9 +1029,9 @@ impl ZoomDownloaderApp {
         }
         self.process_messages();
 
-        let panel_frame = egui::Frame::none()
+        let panel_frame = egui::Frame::new()
             .fill(BG_BASE)
-            .inner_margin(egui::Margin::same(24.0));
+            .inner_margin(egui::Margin::same(24));
 
         egui::CentralPanel::default()
             .frame(panel_frame)
@@ -1068,7 +1075,7 @@ impl ZoomDownloaderApp {
                             } else {
                                 TEXT_PRIMARY
                             }))
-                            .rounding(egui::Rounding::same(20.0))
+                            .corner_radius(egui::CornerRadius::same(20))
                             .fill(if is_active {
                                 PRIMARY
                             } else {
@@ -1096,11 +1103,11 @@ impl ZoomDownloaderApp {
                 ui.add_space(8.0);
 
                 // MC003: ステータスバー
-                egui::Frame::none()
+                egui::Frame::new()
                     .fill(BG_CARD)
-                    .rounding(egui::Rounding::same(8.0))
+                    .corner_radius(egui::CornerRadius::same(8))
                     .stroke(egui::Stroke::new(1.0, BORDER_DEFAULT))
-                    .inner_margin(egui::Margin::same(10.0))
+                    .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.add(egui::Label::new(
@@ -1198,7 +1205,7 @@ impl ZoomDownloaderApp {
             let save_button =
                 egui::Button::new(egui::RichText::new("設定を保存").color(TEXT_ON_PRIMARY))
                     .fill(BTN_SAVE)
-                    .rounding(egui::Rounding::same(8.0));
+                    .corner_radius(egui::CornerRadius::same(8));
             if ui.add_sized([140.0, 40.0], save_button).clicked() {
                 self.save_config();
             }
@@ -1208,7 +1215,7 @@ impl ZoomDownloaderApp {
             let load_button =
                 egui::Button::new(egui::RichText::new("設定を読込").color(TEXT_ON_PRIMARY))
                     .fill(BTN_LOAD)
-                    .rounding(egui::Rounding::same(8.0));
+                    .corner_radius(egui::CornerRadius::same(8));
             if ui.add_sized([140.0, 40.0], load_button).clicked() {
                 self.load_config();
             }
@@ -1218,33 +1225,33 @@ impl ZoomDownloaderApp {
 
         // 入力検証とバリデーションメッセージ（色付きフレーム）
         if self.client_id.is_empty() {
-            egui::Frame::none()
+            egui::Frame::new()
                 .fill(WARNING_BG)
-                .rounding(egui::Rounding::same(8.0))
+                .corner_radius(egui::CornerRadius::same(8))
                 .stroke(egui::Stroke::new(1.0, WARNING_TEXT))
-                .inner_margin(egui::Margin::same(10.0))
+                .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(
                         egui::RichText::new("Client ID is required").color(WARNING_TEXT),
                     ));
                 });
         } else if self.client_secret.is_empty() {
-            egui::Frame::none()
+            egui::Frame::new()
                 .fill(WARNING_BG)
-                .rounding(egui::Rounding::same(8.0))
+                .corner_radius(egui::CornerRadius::same(8))
                 .stroke(egui::Stroke::new(1.0, WARNING_TEXT))
-                .inner_margin(egui::Margin::same(10.0))
+                .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(
                         egui::RichText::new("Client Secret is required").color(WARNING_TEXT),
                     ));
                 });
         } else {
-            egui::Frame::none()
+            egui::Frame::new()
                 .fill(SUCCESS_BG)
-                .rounding(egui::Rounding::same(8.0))
+                .corner_radius(egui::CornerRadius::same(8))
                 .stroke(egui::Stroke::new(1.0, SUCCESS_TEXT))
-                .inner_margin(egui::Margin::same(10.0))
+                .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(
                         egui::RichText::new("設定が有効です").color(SUCCESS_TEXT),
@@ -1297,10 +1304,10 @@ impl ZoomDownloaderApp {
                 ("Ready", Color32::from_gray(240), TEXT_SECONDARY)
             };
 
-            egui::Frame::none()
+            egui::Frame::new()
                 .fill(badge_bg)
-                .rounding(egui::Rounding::same(16.0))
-                .inner_margin(egui::Margin::symmetric(14.0, 6.0))
+                .corner_radius(egui::CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(14, 6))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(
                         egui::RichText::new(badge_text).color(badge_fg).size(14.0),
@@ -1315,7 +1322,7 @@ impl ZoomDownloaderApp {
                     let btn =
                         egui::Button::new(egui::RichText::new("認証開始").color(TEXT_ON_PRIMARY))
                             .fill(PRIMARY)
-                            .rounding(egui::Rounding::same(8.0));
+                            .corner_radius(egui::CornerRadius::same(8));
                     if ui.add_sized([140.0, 40.0], btn).clicked() {
                         self.start_authentication();
                     }
@@ -1326,8 +1333,8 @@ impl ZoomDownloaderApp {
                 ui.add(egui::Label::new(
                     egui::RichText::new("Authenticated").color(SUCCESS_TEXT),
                 ));
-                let btn =
-                    egui::Button::new("Reset Authentication").rounding(egui::Rounding::same(8.0));
+                let btn = egui::Button::new("Reset Authentication")
+                    .corner_radius(egui::CornerRadius::same(8));
                 if ui.add(btn).clicked() {
                     self.sign_out();
                 }
@@ -1351,16 +1358,17 @@ impl ZoomDownloaderApp {
             let url_for_open = url.clone();
             ui.horizontal(|ui| {
                 // AU003: URLコピーボタン
-                let copy_btn = egui::Button::new("コピー").rounding(egui::Rounding::same(8.0));
+                let copy_btn =
+                    egui::Button::new("コピー").corner_radius(egui::CornerRadius::same(8));
                 if ui.add(copy_btn).clicked() {
-                    ui.output_mut(|o| o.copied_text = url_for_open.clone());
+                    ui.ctx().copy_text(url_for_open.clone());
                 }
 
                 // AU004: ブラウザ起動ボタン（サービス経由）
                 let open_btn =
                     egui::Button::new(egui::RichText::new("ブラウザで開く").color(TEXT_ON_PRIMARY))
                         .fill(PRIMARY)
-                        .rounding(egui::Rounding::same(8.0));
+                        .corner_radius(egui::CornerRadius::same(8));
                 if ui.add(open_btn).clicked() {
                     let _ = self.services.browser_launcher.open_url(&url_for_open);
                 }
@@ -1384,7 +1392,7 @@ impl ZoomDownloaderApp {
             let complete_btn =
                 egui::Button::new(egui::RichText::new("認証完了").color(TEXT_ON_PRIMARY))
                     .fill(PRIMARY)
-                    .rounding(egui::Rounding::same(8.0));
+                    .corner_radius(egui::CornerRadius::same(8));
             if ui
                 .add_enabled(!self.auth_code.is_empty(), complete_btn)
                 .clicked()
@@ -1437,13 +1445,13 @@ impl ZoomDownloaderApp {
                     let disabled_btn =
                         egui::Button::new(egui::RichText::new("検索中...").color(TEXT_SECONDARY))
                             .fill(BORDER_DEFAULT)
-                            .rounding(egui::Rounding::same(8.0));
+                            .corner_radius(egui::CornerRadius::same(8));
                     ui.add_sized([120.0, 36.0], disabled_btn);
                 } else {
                     let search_btn =
                         egui::Button::new(egui::RichText::new("検索実行").color(TEXT_ON_PRIMARY))
                             .fill(PRIMARY)
-                            .rounding(egui::Rounding::same(8.0));
+                            .corner_radius(egui::CornerRadius::same(8));
                     if ui.add_sized([120.0, 36.0], search_btn).clicked() {
                         self.fetch_recordings();
                     }
@@ -1453,11 +1461,11 @@ impl ZoomDownloaderApp {
 
         // 検索時の警告（AI要約の権限不足など）
         if let Some(warning) = &self.search_warning {
-            egui::Frame::none()
+            egui::Frame::new()
                 .fill(WARNING_BG)
-                .rounding(egui::Rounding::same(8.0))
+                .corner_radius(egui::CornerRadius::same(8))
                 .stroke(egui::Stroke::new(1.0, WARNING_TEXT))
-                .inner_margin(egui::Margin::same(10.0))
+                .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(
                         egui::RichText::new(warning).color(WARNING_TEXT),
@@ -1478,10 +1486,10 @@ impl ZoomDownloaderApp {
                     ));
 
                     // 選択数バッジ
-                    egui::Frame::none()
+                    egui::Frame::new()
                         .fill(PRIMARY)
-                        .rounding(egui::Rounding::same(12.0))
-                        .inner_margin(egui::Margin::symmetric(10.0, 3.0))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(10, 3))
                         .show(ui, |ui| {
                             ui.add(egui::Label::new(
                                 egui::RichText::new(format!("{}", self.selected_recordings.len()))
@@ -1492,12 +1500,12 @@ impl ZoomDownloaderApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let deselect_btn =
-                            egui::Button::new("全解除").rounding(egui::Rounding::same(8.0));
+                            egui::Button::new("全解除").corner_radius(egui::CornerRadius::same(8));
                         if ui.add(deselect_btn).clicked() {
                             self.selected_recordings.clear();
                         }
                         let select_btn =
-                            egui::Button::new("全選択").rounding(egui::Rounding::same(8.0));
+                            egui::Button::new("全選択").corner_radius(egui::CornerRadius::same(8));
                         if ui.add(select_btn).clicked() {
                             for uuid in &meeting_uuids {
                                 self.selected_recordings.insert(uuid.clone());
@@ -1583,7 +1591,7 @@ impl ZoomDownloaderApp {
                         egui::RichText::new("ダウンロード").color(TEXT_ON_PRIMARY),
                     )
                     .fill(PRIMARY)
-                    .rounding(egui::Rounding::same(8.0));
+                    .corner_radius(egui::CornerRadius::same(8));
                     if ui
                         .add_enabled(
                             !self.selected_recordings.is_empty() && !self.is_downloading,
@@ -1633,7 +1641,7 @@ impl ZoomDownloaderApp {
             ui.add(
                 egui::ProgressBar::new(overall.fraction())
                     .fill(PROGRESS_FILL)
-                    .rounding(egui::Rounding::same(6.0))
+                    .corner_radius(egui::CornerRadius::same(6))
                     .desired_height(12.0)
                     .show_percentage(),
             );
@@ -1659,7 +1667,7 @@ impl ZoomDownloaderApp {
                 };
                 ui.add(
                     bar.fill(PROGRESS_FILL)
-                        .rounding(egui::Rounding::same(6.0))
+                        .corner_radius(egui::CornerRadius::same(6))
                         .desired_height(12.0),
                 );
             }
@@ -1673,7 +1681,7 @@ impl ZoomDownloaderApp {
                     let resume_button =
                         egui::Button::new(egui::RichText::new("再開").color(TEXT_ON_PRIMARY))
                             .fill(BTN_SAVE)
-                            .rounding(egui::Rounding::same(8.0));
+                            .corner_radius(egui::CornerRadius::same(8));
                     if ui
                         .add_enabled_ui(controls_enabled, |ui| {
                             ui.add_sized([120.0, 40.0], resume_button)
@@ -1687,7 +1695,7 @@ impl ZoomDownloaderApp {
                     let pause_button =
                         egui::Button::new(egui::RichText::new("一時停止").color(TEXT_ON_PRIMARY))
                             .fill(BTN_PAUSE)
-                            .rounding(egui::Rounding::same(8.0));
+                            .corner_radius(egui::CornerRadius::same(8));
                     if ui
                         .add_enabled_ui(controls_enabled, |ui| {
                             ui.add_sized([120.0, 40.0], pause_button)
@@ -1709,7 +1717,7 @@ impl ZoomDownloaderApp {
                 let cancel_button =
                     egui::Button::new(egui::RichText::new(cancel_label).color(TEXT_ON_PRIMARY))
                         .fill(BTN_CANCEL)
-                        .rounding(egui::Rounding::same(8.0));
+                        .corner_radius(egui::CornerRadius::same(8));
                 if ui
                     .add_enabled_ui(controls_enabled, |ui| {
                         ui.add_sized([120.0, 40.0], cancel_button)
@@ -1787,10 +1795,10 @@ impl ZoomDownloaderApp {
             // エラー詳細カード（赤枠）
             error_card_frame().show(ui, |ui| {
                 // エラー種別バッジ
-                egui::Frame::none()
+                egui::Frame::new()
                     .fill(ERROR)
-                    .rounding(egui::Rounding::same(12.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
                         ui.add(egui::Label::new(
                             egui::RichText::new(error_type)
@@ -1863,14 +1871,14 @@ impl ZoomDownloaderApp {
                     let retry_btn =
                         egui::Button::new(egui::RichText::new("リトライ").color(TEXT_ON_PRIMARY))
                             .fill(PRIMARY)
-                            .rounding(egui::Rounding::same(8.0));
+                            .corner_radius(egui::CornerRadius::same(8));
                     if ui.add_sized([120.0, 40.0], retry_btn).clicked() {
                         self.retry_last_operation();
                     }
                 }
 
                 let back_btn = egui::Button::new("設定に戻る")
-                    .rounding(egui::Rounding::same(8.0))
+                    .corner_radius(egui::CornerRadius::same(8))
                     .stroke(egui::Stroke::new(1.0, PRIMARY));
                 if ui.add_sized([120.0, 40.0], back_btn).clicked() {
                     self.error_message.clear();
@@ -1881,7 +1889,7 @@ impl ZoomDownloaderApp {
                 let log_button =
                     egui::Button::new(egui::RichText::new("ログ出力").color(TEXT_ON_PRIMARY))
                         .fill(BTN_LOAD)
-                        .rounding(egui::Rounding::same(8.0));
+                        .corner_radius(egui::CornerRadius::same(8));
                 if ui.add_sized([120.0, 40.0], log_button).clicked() {
                     let sender = self.ui_sender();
                     match self.export_logs() {

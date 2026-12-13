@@ -2,7 +2,7 @@
 name = "zoom_video_mover"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.87"
 build = "build.rs"
 
 [features]
@@ -15,28 +15,29 @@ path = "src/lib.rs"
 
 [dependencies]
 # Core dependencies aligned with design specifications
-oauth2 = "4.4"
-reqwest = { version = "0.11", features = ["json", "rustls-tls", "stream"], default-features = false }
+# reqwest連携はauth.rsで自前実装（oauth2同梱のreqwest 0.12を引き込まないため既定機能は無効）
+oauth2 = { version = "5.0", default-features = false }
+reqwest = { version = "0.13", features = ["json", "query", "stream", "rustls", "http2", "charset", "system-proxy"], default-features = false }
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 url = "2.4"
-base64 = "0.21"
-toml = "0.8"
-dirs = "5.0"
+base64 = "0.23"
+toml = "1.2"
+dirs = "7.0"
 
 # GUI dependencies (eGUI immediate-mode)
-eframe = "0.28"
-egui = "0.28"
+eframe = "0.32"
+egui = "0.32"
 
 # Error handling (thiserror policy compliance)
-thiserror = "1.0"
+thiserror = "2.0"
 
 # Date/time handling
 chrono = { version = "0.4", features = ["serde"] }
 
 # Logging
-env_logger = "0.10"
+env_logger = "0.11"
 log = "0.4"
 
 # Utilities
@@ -48,11 +49,11 @@ futures = { version = "0.3", features = ["std"] }
 async-trait = "0.1"
 
 # Cryptographic dependencies for AES-256-GCM
-aes-gcm = { version = "0.10", features = ["aes", "alloc"] }
-zeroize = { version = "1.7", features = ["derive"] }
+aes-gcm = { version = "0.11", features = ["aes", "alloc"] }
+zeroize = { version = "1.9", features = ["derive"] }
 
 # Mock library (optional, enabled by test-support feature)
-mockall = { version = "0.11", optional = true }
+mockall = { version = "0.15", optional = true }
 
 [dev-dependencies]
 # Property-based testing framework
@@ -60,11 +61,11 @@ proptest = "1.4"
 # Temporary file/directory for testing
 tempfile = "3.8"
 # Mock HTTP server for testing
-wiremock = "0.5"
+wiremock = "0.6"
 # Screenshot testing (headless wgpu rendering)
-egui-wgpu = "0.28"
-wgpu = "0.20"
-pollster = "0.3"
+egui-wgpu = "0.32"
+wgpu = "25.0"
+pollster = "1.0"
 image = "0.25"
 
 [[bin]]
@@ -77,4 +78,4 @@ path = "tests/gui_tests.rs"
 required-features = ["test-support"]
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography"] }
+windows = { version = "0.101", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography"] }

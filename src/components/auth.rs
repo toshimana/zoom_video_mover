@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use oauth2::{
     basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, Scope, TokenResponse, TokenUrl,
+    EndpointNotSet, EndpointSet, HttpClientError, HttpRequest, HttpResponse, PkceCodeChallenge,
+    PkceCodeVerifier, RedirectUrl, RefreshToken, Scope, TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -27,6 +28,47 @@ pub const ZOOM_TOKEN_URL: &str = "https://zoom.us/oauth/token";
 
 /// アクセストークンをこの秒数より前に期限切れとみなして更新する
 const REFRESH_MARGIN_SECONDS: i64 = 300;
+
+/// 認可エンドポイントとトークンエンドポイントが設定済みのOAuthクライアント型
+type ZoomOAuthClient =
+    BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+
+/// OAuthトークンエンドポイントへのHTTPリクエストを送信する（oauth2 の AsyncHttpClient として使用）
+///
+/// oauth2 4.x の `oauth2::reqwest::async_http_client` と同じ振る舞いを、
+/// アプリ本体と同じ reqwest で実装したもの。
+///
+/// # 副作用
+/// - HTTPリクエストの送信
+///
+/// # 事後条件
+/// - リダイレクトは追跡しない（SSRF対策。oauth2 クレートの推奨設定）
+/// - 呼び出しごとに新しいクライアントを作成する（従来どおり接続は共有しない）
+/// - 成功時: ステータス・ヘッダー・本文をそのまま写した `HttpResponse` を返す
+async fn oauth_http_client(
+    request: HttpRequest,
+) -> Result<HttpResponse, HttpClientError<reqwest::Error>> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(Box::new)?;
+
+    let response = client
+        .execute(request.try_into().map_err(Box::new)?)
+        .await
+        .map_err(Box::new)?;
+
+    let mut builder = oauth2::http::Response::builder()
+        .status(response.status())
+        .version(response.version());
+    for (name, value) in response.headers() {
+        builder = builder.header(name, value);
+    }
+
+    builder
+        .body(response.bytes().await.map_err(Box::new)?.to_vec())
+        .map_err(HttpClientError::Http)
+}
 
 /// Zoom OAuth設定
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,7 +255,7 @@ pub struct AuthComponent {
     /// OAuth設定
     config: OAuthConfig,
     /// OAuth クライアント
-    oauth_client: Option<BasicClient>,
+    oauth_client: Option<ZoomOAuthClient>,
     /// 現在のトークン（暗号化して保存）
     current_token: Option<AuthToken>,
     /// 進行中の認証フロー
@@ -306,13 +348,11 @@ impl AuthComponent {
             .map_err(|e| AppError::configuration("Invalid redirect URI", Some(e)))?;
 
         self.oauth_client = Some(
-            BasicClient::new(
-                ClientId::new(self.config.client_id.clone()),
-                Some(ClientSecret::new(self.config.client_secret.clone())),
-                auth_url,
-                Some(token_url),
-            )
-            .set_redirect_uri(redirect_url),
+            BasicClient::new(ClientId::new(self.config.client_id.clone()))
+                .set_client_secret(ClientSecret::new(self.config.client_secret.clone()))
+                .set_auth_uri(auth_url)
+                .set_token_uri(token_url)
+                .set_redirect_uri(redirect_url),
         );
 
         log::info!("OAuth client initialized successfully");
@@ -424,7 +464,7 @@ impl AuthComponent {
         let token_result = oauth_client
             .exchange_code(AuthorizationCode::new(auth_code.to_string()))
             .set_pkce_verifier(flow_state.pkce_verifier)
-            .request_async(oauth2::reqwest::async_http_client)
+            .request_async(&oauth_http_client)
             .await
             .map_err(|e| AppError::authentication("Token exchange failed", Some(e)))?;
 
@@ -491,7 +531,7 @@ impl AuthComponent {
 
         let token_result = oauth_client
             .exchange_refresh_token(&RefreshToken::new(refresh_token.clone()))
-            .request_async(oauth2::reqwest::async_http_client)
+            .request_async(&oauth_http_client)
             .await
             .map_err(|e| AppError::authentication("Token refresh failed", Some(e)))?;
 
