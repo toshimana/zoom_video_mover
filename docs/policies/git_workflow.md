@@ -17,8 +17,8 @@
 # 1. セキュリティ事前チェック
 git diff --cached | grep -E "(password|api[_-]?key|secret|token)" && echo "機密情報検知 - 手動確認必要"
 
-# 2. 変更されたファイルをステージング（検証後）
-git add .
+# 2. 変更されたファイルを個別にステージング（検証後。`git add .` は使わない）
+git add <変更したファイルのパス>...
 
 # 3. セキュリティ確認済みコミット実行
 git commit -m "[対話内容の要約]

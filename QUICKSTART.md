@@ -4,7 +4,7 @@
 
 ## 📋 前提条件
 
-- **Rust**: 1.70以上（[rustup.rs](https://rustup.rs/)からインストール）
+- **Rust**: 1.87以上（[rustup.rs](https://rustup.rs/)からインストール。`Cargo.toml` の `rust-version`）
 - **Git**: 最新版
 - **エディタ**: VSCode推奨（rust-analyzer拡張機能付き）
 
@@ -26,7 +26,7 @@ cargo build
 cargo run
 ```
 
-初回実行時に`config.toml`が自動生成されます。
+起動後、「設定」タブにClient IDとClient Secretを入力して「設定を保存」すると、設定ファイルが `%APPDATA%\ZoomVideoMover\config.toml` に作成されます（アプリのフォルダではありません）。
 
 ## ⚙️ Zoom OAuth設定（必須）
 
@@ -38,12 +38,15 @@ cargo run
    - `user:read`
    - `meeting:read`（AI要約使用時）
 
-### 2. config.tomlを編集
-```toml
-client_id = "YOUR_CLIENT_ID"
-client_secret = "YOUR_CLIENT_SECRET"
-redirect_uri = "http://localhost:8080/callback"
-```
+4. Redirect URL に `http://localhost:8080/callback` を設定（完全一致が必要）
+
+### 2. アプリに認証情報を入力
+1. 「設定」タブで Client ID と Client Secret を入力し「設定を保存」（Client Secretは暗号化されて保存されます）
+2. 「認証」タブで「認証開始」→「ブラウザで開く」でZoomにログイン・承認
+3. 承認後に移動する `http://localhost:8080/callback?code=...` のURL全体（または `code` の値のみ）を貼り付けて「認証完了」
+4. 次回以降は、起動後に「設定を読込」を押すと保存済みのサインイン状態が復元されます（トークンは自動更新されます）
+
+設定・鍵・トークンの保存場所とリセット方法は [README.md](README.md) の「設定・鍵・トークンの保存場所」を参照してください。旧バージョンの `./config.toml` は初回の読込時に新しい場所へコピーされ、コピー元は削除されません（移行後は手動で削除できます）。
 
 ## 🔧 必須コマンド チートシート
 
@@ -51,11 +54,10 @@ redirect_uri = "http://localhost:8080/callback"
 |---------|------|--------------|
 | `cargo run` | アプリケーション実行 | 開発・デバッグ時 |
 | `cargo build --release` | リリースビルド | 配布用バイナリ作成時 |
-| `cargo test` | 基本テスト実行（lib + integration） | コミット前 |
-| `cargo test --features test-support` | 全テスト実行（GUI含む） | コミット前 |
+| `cargo test --all-features` | 全テスト実行（GUI含む） | コミット前 |
 | `cargo test --test gui_tests --features test-support` | GUIテストのみ | GUI変更時 |
 | `cargo fmt` | コードフォーマット | コード変更後 |
-| `cargo clippy` | 静的解析 | コミット前 |
+| `cargo clippy --all-targets --all-features -- -D warnings` | 静的解析 | コミット前 |
 | `cargo check` | 型チェック | コンパイルエラー確認時 |
 
 ## 🐛 よくあるエラーと対処法
@@ -69,21 +71,11 @@ redirect_uri = "http://localhost:8080/callback"
 ```
 
 **エラー**: 日本語文字化け
-```bash
-# 解決方法: 環境変数を設定
-set RUST_LOG=debug
-```
+- 対処は [README.md](README.md) のトラブルシューティング（日本語の文字化け）を参照してください
 
 ### Mac/Linux環境
 
-**エラー**: OpenSSL関連のビルドエラー
-```bash
-# Mac
-brew install openssl pkg-config
-
-# Ubuntu/Debian
-sudo apt-get install libssl-dev pkg-config
-```
+Windows以外は動作未検証です（暗号化キーが永続化されないなどの制限があります）。TLSは rustls を使うためOpenSSLは不要です。
 
 ### 共通
 
@@ -94,7 +86,8 @@ PROPTEST_CASES=10 cargo test
 ```
 
 **エラー**: OAuth認証失敗
-- `config.toml`の設定を確認
+- 「設定」タブのClient ID/Client Secretを確認
+- 貼り付けたコードやURLが最新のものか確認（認証コードは一度しか使えず、「認証開始」ごとに作り直されます）
 - Zoom App Marketplaceでredirect_uriが一致しているか確認
 - クライアントID/シークレットが正しいか確認
 
@@ -122,7 +115,7 @@ PROPTEST_CASES=10 cargo test
 RUST_LOG=debug cargo run
 
 # 特定モジュールのみデバッグ
-RUST_LOG=zoom_video_mover::gui=debug cargo run
+RUST_LOG=zoom_video_mover_lib::gui=debug cargo run
 ```
 
 ### 高速ビルド
@@ -140,7 +133,7 @@ cargo build -j 4
 cargo test --lib
 
 # 特定テストのみ実行
-cargo test test_oauth_flow
+cargo test test_generate_file_path
 ```
 
 ## 🆘 ヘルプ・サポート
@@ -161,5 +154,5 @@ cargo test test_oauth_flow
 3. PRを作成して他の開発者からフィードバックを得る
 
 ---
-**最終更新**: 2025-08-06  
+**最終更新**: 2026-12-13  
 **所要時間**: 約30分（Zoom OAuth設定含む）

@@ -4,30 +4,41 @@
 ```
 src/
 ├── main.rs            # GUIアプリケーションのエントリーポイント
-├── lib.rs             # コアライブラリ
-├── gui.rs             # GUI実装
-├── errors.rs          # エラー型定義
+├── lib.rs             # コアライブラリ（Config、保存先パス、ファイル名生成）
+├── errors.rs          # エラー型定義（AppError / AppResult）
+├── messages.rs        # GUIとバックグラウンド処理の間のメッセージ型（AppMessage など）
 ├── services.rs        # サービスインターフェース（トレイト定義）
 ├── services_impl.rs   # サービス実装
 ├── windows_console.rs # Windows固有のコンソール処理
+├── gui/               # GUI実装（eframe/egui）
+│   ├── mod.rs         # ZoomDownloaderApp・タブ描画
+│   ├── state.rs       # メッセージ処理・状態更新
+│   ├── actions.rs     # ボタン操作に対応する処理（認証・検索・ダウンロード）
+│   ├── config_io.rs   # 設定の読込・保存
+│   ├── theme.rs       # テーマ・埋め込みフォント（assets/fonts）の設定
+│   ├── test_support.rs# GUIテスト用の公開口（test-support フィーチャ）
+│   └── screens/       # 画面ごとの描画（config / auth / recordings / progress / error）
 └── components/        # 機能別コンポーネント
     ├── mod.rs         # モジュール定義
-    ├── api.rs         # API通信
-    ├── auth.rs        # 認証処理
-    ├── config.rs      # 設定管理
-    ├── crypto.rs      # 暗号化処理
-    ├── download.rs    # ダウンロード処理
-    ├── integration.rs # 統合処理
-    ├── recording.rs   # 録画管理
-    └── ui.rs          # UIコンポーネント
+    ├── api.rs         # Zoom API通信
+    ├── auth.rs        # OAuth認証（PKCE・トークン更新・保存）
+    ├── crypto.rs      # 暗号化処理（AES-256-GCM、Windows DPAPI）
+    └── download.rs    # ダウンロード処理
+
+tests/                 # 結合テスト（gui_tests/ はGUIテスト、snapshots/ は生成物でGit管理外）
+assets/fonts/          # 埋め込み日本語フォント（Noto Sans JP）
 ```
 
 ## 主要依存関係
-- **HTTP/OAuth**: `reqwest`, `oauth2`, `url`
-- **GUI**: `eframe`, `egui`
-- **非同期処理**: `tokio`
-- **シリアライゼーション**: `serde`, `serde_json`
-- **Windows固有**: `windows` crate
+バージョンは `Cargo.toml` を参照（`rust-version = "1.87"`）。
+- **HTTP/OAuth**: `reqwest` 0.13（rustls）, `oauth2` 5, `url`
+- **GUI**: `eframe` / `egui` 0.32（0.33以降は rustc 1.88 が必要なため見送り）
+- **非同期処理**: `tokio`, `futures`, `async-trait`
+- **シリアライゼーション**: `serde`, `serde_json`, `toml`
+- **エラー**: `thiserror` 2
+- **暗号化**: `aes-gcm` 0.11, `zeroize`
+- **Windows固有**: `windows` 0.101
+- **開発用**: `proptest`, `tempfile`, `wiremock`, `mockall`（`test-support` フィーチャ）, スクリーンショットテスト用に `egui-wgpu` / `wgpu` / `image`
 
 ## ビルド・実行コマンド
 
@@ -39,26 +50,39 @@ cargo build --release  # リリースビルド
 ## テスト
 
 ```bash
-cargo test                    # 全テスト実行
-cargo test property_tests     # Property-basedテスト
-cargo test tests              # 通常テスト
+cargo test --all-features                 # 全テスト実行（GUIテストを含む）
+cargo test --lib --all-features           # ライブラリ内の単体テストのみ
+cargo test --all-features <テスト名の一部>   # 特定のテストのみ
+PROPTEST_CASES=100 cargo test --all-features   # Property-basedテストのケース数を指定
 ```
+
+`tests/gui_tests.rs` は `test-support` フィーチャが必要なため、`--all-features`（または `--features test-support`）を付けないと実行されません。
 
 ## リント・フォーマット・型チェック
 
 ```bash
 cargo fmt                     # コードフォーマット
-cargo clippy                  # 静的解析
+cargo clippy --all-targets --all-features -- -D warnings   # 静的解析（警告はエラー扱い）
 cargo check                   # 型チェック
 cargo check --all-targets     # 全ターゲットの型チェック
 ```
+
+## 依存クレートの更新（ロックファイル）
+
+`Cargo.lock` は rustc 1.87 でビルドできる版に固定しています。新しい版を選ぶと 1.87 でビルドできなくなることがあるため、更新は必ず次の形で行います。
+
+```bash
+CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update -p <crate>
+```
+
+（PowerShell では `$env:CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS = "fallback"` を設定してから `cargo update -p <crate>` を実行）
 
 ## コード変更時の品質チェック
 
 ビルドに影響するファイル（`*.rs`, `Cargo.toml`, `build.rs`）を変更した際は必ず実行：
 
 ```bash
-cargo check && cargo clippy && cargo fmt --check
+cargo check && cargo clippy --all-targets --all-features -- -D warnings && cargo fmt --check
 ```
 
 ## コーディング基本原則
@@ -80,22 +104,22 @@ cargo check && cargo clippy && cargo fmt --check
 4. **副作用**: 外部への影響（ファイル操作、ネットワーク通信等）
 
 ```rust
-/// ユーザー認証を行い、トークンをファイルに保存する
+/// 認可コードをトークンに交換する（記述例。実際の実装は `src/components/auth.rs` を参照）
 ///
 /// # 副作用
-/// - `config.toml`ファイルへの書き込み
 /// - HTTPリクエストの送信
+/// - 成功時、暗号化したトークンを `auth_token.encrypted` に保存する
 ///
 /// # 事前条件
-/// - `client_id`と`client_secret`が空でない
+/// - `code`が空でない
 ///
 /// # 事後条件
 /// - 成功時：有効なAuthTokenが返される
 ///
 /// # 不変条件
-/// - 認証プロセス中にclient_idとclient_secretは変更されない
-async fn authenticate_user(client_id: &str, client_secret: &str) -> Result<AuthToken, Error> {
-    assert!(!client_id.is_empty(), "client_id must not be empty");
+/// - 処理中にclient_idとclient_secretは変更されない
+async fn exchange_code(&mut self, code: &str) -> AppResult<AuthToken> {
+    assert!(!code.is_empty(), "code must not be empty");
     // ...
 }
 ```
@@ -108,19 +132,24 @@ async fn authenticate_user(client_id: &str, client_secret: &str) -> Result<AuthT
 
 ## エラー型設計
 
+アプリ共通のエラー型は `src/errors.rs` の `AppError`（thiserror 使用）で、結果型は `AppResult<T>` です。
+
 ```rust
-#[derive(Debug, thiserror::Error)]
-pub enum ZoomVideoMoverError {
-    #[error("認証エラー: {message}")]
-    Authentication { message: String },
-
-    #[error("ネットワークエラー: {source}")]
-    Network { #[from] source: reqwest::Error },
-
-    #[error("ファイルシステムエラー: {operation} failed for {path}: {source}")]
-    FileSystem { operation: String, path: PathBuf, #[source] source: std::io::Error },
+#[derive(Error, Debug)]
+pub enum AppError {
+    Network { message: String, source: Option<Box<dyn Error + Send + Sync>> },
+    Authentication { message: String, source: Option<Box<dyn Error + Send + Sync>> },
+    FileSystem { message: String, source: Option<Box<dyn Error + Send + Sync>> },
+    Configuration { message: String, source: Option<Box<dyn Error + Send + Sync>> },
+    RateLimit { message: String, retry_after: Option<u64> },
+    InvalidToken { message: String },
+    Api { code: u16, message: String, source: Option<Box<dyn Error + Send + Sync>> },
+    Validation { message: String, field: Option<String> },
+    Serialization { message: String, source: Option<Box<dyn Error + Send + Sync>> },
 }
 ```
+
+（各バリアントの `#[error("...")]` 属性は省略。新しいエラーは既存のバリアントとコンストラクタ `AppError::network(...)` などを使って表現します）
 
 ## 品質基準
 

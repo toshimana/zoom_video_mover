@@ -1,3 +1,9 @@
+> **注意（2026-12-13 時点）: このマトリックスの「実装」「テスト」「状況」列は保守されておらず、信頼できません。**
+> 旧構成（`auth_component/lib.rs`、`recording_component`、`authenticate_user()`、`DownloadSession`、`tests/oauth_tests.rs`、`tests/api_tests.rs`、`tests/cli_tests.rs`、`tests/property_tests.rs` など）を参照している行が多く、これらは存在しません。
+> 現在のコードと照合して確認できたのは「セクション1 要件→設計→実装」の実装・テスト・状況列のみです（確認済みの行に日付を付記）。
+> V字モデル表で参照先コードが存在しない行は「未実装/未検証」に変更しました。設計文書列（`ARCHITECTURE.md` 等）と、それ以外の ✅ は検証していません。
+
+
 # トレーサビリティマトリックス
 
 ---
@@ -266,7 +272,7 @@ impl RequirementsTraceabilityChecker {
 **作成日**: 2025-08-02  
   
 **バージョン**: 1.1  
-**最終更新**: 2025-08-03（コンポーネント要件整合性統一対応）  
+**最終更新**: 2026-12-13（実装・テスト列の信頼性に関する注意を追記。セクション1を現行コードと照合）  
 
 ## V字モデル全体トレーサビリティ概要
 
@@ -302,39 +308,39 @@ impl RequirementsTraceabilityChecker {
 | 要件ID | 要件定義 | 基本設計 | 詳細設計 | 実装 | 単体テスト | 統合テスト | システムテスト | 受入テスト | 状況 |
 |--------|----------|----------|----------|------|------------|-----------|-------------|-----------|------|
 | **FR001: OAuth認証機能** | **コンポーネント**: COMP-AUTH | | | | | | | | |
-| FR001-1 | UC-001: OAuth認証 | ARCH-AUTH-001: 認証アーキテクチャ | DES-AUTH-001: 認証詳細設計 | auth_component/lib.rs:authenticate_user() | UT-001: 認証単体テスト | IT-001: OAuth統合テスト | ST-001: 認証システムテスト | AT-001: 認証受入テスト | ✅ |
+| FR001-1 | UC-001: OAuth認証 | ARCH-AUTH-001: 認証アーキテクチャ | DES-AUTH-001: 認証詳細設計 | auth_component/lib.rs:authenticate_user() | UT-001: 認証単体テスト | IT-001: OAuth統合テスト | ST-001: 認証システムテスト | AT-001: 認証受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-AUTH-001: OAuth 2.0認証フロー | | | | | | | | |
-| FR001-2 | F1.2: Client設定管理 | ARCH-CONFIG-001: 設定アーキテクチャ | DES-CONFIG-001: 設定データ設計 | config_component/lib.rs:Config | UT-002: 設定単体テスト | IT-002: 設定統合テスト | ST-002: 設定システムテスト | AT-002: 設定受入テスト | ✅ |
+| FR001-2 | F1.2: Client設定管理 | ARCH-CONFIG-001: 設定アーキテクチャ | DES-CONFIG-001: 設定データ設計 | config_component/lib.rs:Config | UT-002: 設定単体テスト | IT-002: 設定統合テスト | ST-002: 設定システムテスト | AT-002: 設定受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-CFG-001: OAuth設定管理 | | | | | | | | |
-| FR001-3 | F1.3: トークン管理 | ARCH-TOKEN-001: トークンアーキテクチャ | DES-TOKEN-001: トークン管理設計 | auth_component/lib.rs:token_manager | UT-003: トークン単体テスト | IT-003: トークン統合テスト | ST-003: トークンシステムテスト | AT-003: トークン受入テスト | ✅ |
+| FR001-3 | F1.3: トークン管理 | ARCH-TOKEN-001: トークンアーキテクチャ | DES-TOKEN-001: トークン管理設計 | auth_component/lib.rs:token_manager | UT-003: トークン単体テスト | IT-003: トークン統合テスト | ST-003: トークンシステムテスト | AT-003: トークン受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-AUTH-002: トークンライフサイクル管理 | | | | | | | | |
 | **FR002: 録画検索機能** | **コンポーネント**: COMP-API, COMP-REC | | | | | | | | |
-| FR002-1 | F2.1: API呼び出し管理 | ARCH-API-001: APIアーキテクチャ | DES-API-001: API クライアント設計 | api_component/lib.rs:get_recordings() | UT-004: API単体テスト | IT-004: API統合テスト | ST-004: 検索システムテスト | AT-004: 検索受入テスト | ✅ |
+| FR002-1 | F2.1: API呼び出し管理 | ARCH-API-001: APIアーキテクチャ | DES-API-001: API クライアント設計 | api_component/lib.rs:get_recordings() | UT-004: API単体テスト | IT-004: API統合テスト | ST-004: 検索システムテスト | AT-004: 検索受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-API-001: Zoom Cloud API連携 | | | | | | | | |
-| FR002-2 | F2.2: 録画リスト管理 | ARCH-UI-001: UIアーキテクチャ | DES-UI-001: リスト表示設計 | recording_component/lib.rs:manage_recordings() | UT-005: リスト単体テスト | IT-005: リスト統合テスト | ST-005: リストシステムテスト | AT-005: リスト受入テスト | ✅ |
+| FR002-2 | F2.2: 録画リスト管理 | ARCH-UI-001: UIアーキテクチャ | DES-UI-001: リスト表示設計 | recording_component/lib.rs:manage_recordings() | UT-005: リスト単体テスト | IT-005: リスト統合テスト | ST-005: リストシステムテスト | AT-005: リスト受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-REC-001: 録画メタデータ管理 | | | | | | | | |
-| FR002-3 | UC-003: 録画検索・選択 | ARCH-FILTER-001: フィルタアーキテクチャ | DES-FILTER-001: フィルタ設計 | recording_component/lib.rs:filter_recordings() | UT-006: フィルタ単体テスト | IT-006: フィルタ統合テスト | ST-006: フィルタシステムテスト | AT-006: フィルタ受入テスト | ✅ |
+| FR002-3 | UC-003: 録画検索・選択 | ARCH-FILTER-001: フィルタアーキテクチャ | DES-FILTER-001: フィルタ設計 | recording_component/lib.rs:filter_recordings() | UT-006: フィルタ単体テスト | IT-006: フィルタ統合テスト | ST-006: フィルタシステムテスト | AT-006: フィルタ受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-REC-002: フィルタリング機能 | | | | | | | | |
 | **FR003: ダウンロード機能** | **コンポーネント**: COMP-DL, COMP-REC | | | | | | | | |
-| FR003-1 | F3.1: 並列ダウンロード | ARCH-DOWNLOAD-001: ダウンロードアーキテクチャ | DES-DOWNLOAD-001: 並列処理設計 | download_component/lib.rs:download_recording() | UT-007: ダウンロード単体テスト | IT-007: 並列統合テスト | ST-007: ダウンロードシステムテスト | AT-007: ダウンロード受入テスト | ✅ |
+| FR003-1 | F3.1: 並列ダウンロード | ARCH-DOWNLOAD-001: ダウンロードアーキテクチャ | DES-DOWNLOAD-001: 並列処理設計 | download_component/lib.rs:download_recording() | UT-007: ダウンロード単体テスト | IT-007: 並列統合テスト | ST-007: ダウンロードシステムテスト | AT-007: ダウンロード受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-DL-001: 並列ダウンロード制御 | | | | | | | | |
-| FR003-2 | F3.3: 進捗管理 | ARCH-PROGRESS-001: 進捗アーキテクチャ | DES-PROGRESS-001: 進捗表示設計 | download_component/lib.rs:progress_monitor() | UT-008: 進捗単体テスト | IT-008: 進捗統合テスト | ST-008: 進捗システムテスト | AT-008: 進捗受入テスト | ✅ |
+| FR003-2 | F3.3: 進捗管理 | ARCH-PROGRESS-001: 進捗アーキテクチャ | DES-PROGRESS-001: 進捗表示設計 | download_component/lib.rs:progress_monitor() | UT-008: 進捗単体テスト | IT-008: 進捗統合テスト | ST-008: 進捗システムテスト | AT-008: 進捗受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-DL-002: 進捗監視・通知 | | | | | | | | |
-| FR003-3 | F3.2: ファイル管理 | ARCH-FILE-001: ファイルアーキテクチャ | DES-FILE-001: ファイル処理設計 | recording_component/lib.rs:file_analysis() | UT-009: ファイル単体テスト | IT-009: ファイル統合テスト | ST-009: ファイルシステムテスト | AT-009: ファイル受入テスト | ✅ |
+| FR003-3 | F3.2: ファイル管理 | ARCH-FILE-001: ファイルアーキテクチャ | DES-FILE-001: ファイル処理設計 | recording_component/lib.rs:file_analysis() | UT-009: ファイル単体テスト | IT-009: ファイル統合テスト | ST-009: ファイルシステムテスト | AT-009: ファイル受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-REC-003: ファイル種別分析 | | | | | | | | |
-| FR003-4 | F3.4: ファイル名管理 | ARCH-FILE-002: ファイル名アーキテクチャ | DES-FILE-002: ファイル名設計 | download_component/lib.rs:file_manager() | UT-010: ファイル名単体テスト | IT-010: ファイル名統合テスト | ST-010: ファイル名システムテスト | AT-010: ファイル名受入テスト | ✅ |
+| FR003-4 | F3.4: ファイル名管理 | ARCH-FILE-002: ファイル名アーキテクチャ | DES-FILE-002: ファイル名設計 | download_component/lib.rs:file_manager() | UT-010: ファイル名単体テスト | IT-010: ファイル名統合テスト | ST-010: ファイル名システムテスト | AT-010: ファイル名受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-DL-003: ファイル管理 | | | | | | | | |
 | **FR004: AI要約機能** | **コンポーネント**: COMP-API, COMP-REC | | | | | | | | |
-| FR004-1 | F4.1: AI要約API連携 | ARCH-AI-001: AI統合アーキテクチャ | DES-AI-001: AI統合設計 | api_component/lib.rs:get_ai_summary() | UT-011: AI単体テスト | IT-011: AI統合テスト | ST-011: AIシステムテスト | AT-011: AI受入テスト | ✅ |
+| FR004-1 | F4.1: AI要約API連携 | ARCH-AI-001: AI統合アーキテクチャ | DES-AI-001: AI統合設計 | api_component/lib.rs:get_ai_summary() | UT-011: AI単体テスト | IT-011: AI統合テスト | ST-011: AIシステムテスト | AT-011: AI受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-API-001: Zoom Cloud API連携（AI要約） | | | | | | | | |
-| FR004-2 | F4.2: 要約データ構造 | ARCH-AI-002: AI要約アーキテクチャ | DES-AI-002: 要約データ設計 | recording_component/lib.rs:ai_summary_integration() | UT-012: 要約データ単体テスト | IT-012: 要約統合テスト | ST-012: 要約システムテスト | AT-012: 要約受入テスト | ✅ |
+| FR004-2 | F4.2: 要約データ構造 | ARCH-AI-002: AI要約アーキテクチャ | DES-AI-002: 要約データ設計 | recording_component/lib.rs:ai_summary_integration() | UT-012: 要約データ単体テスト | IT-012: 要約統合テスト | ST-012: 要約システムテスト | AT-012: 要約受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-REC-004: AI要約統合 | | | | | | | | |
 | **FR005: GUI機能** | **コンポーネント**: COMP-UI | | | | | | | | |
-| FR005-1 | SC-001-006: 画面設計 | ARCH-GUI-001: GUIアーキテクチャ | DES-GUI-001: GUI詳細設計 | ui_component/gui.rs:ZoomDownloaderApp | UT-013: GUI単体テスト | IT-013: GUI統合テスト | ST-013: GUIシステムテスト | AT-013: GUI受入テスト | ✅ |
+| FR005-1 | SC-001-006: 画面設計 | ARCH-GUI-001: GUIアーキテクチャ | DES-GUI-001: GUI詳細設計 | ui_component/gui.rs:ZoomDownloaderApp | UT-013: GUI単体テスト | IT-013: GUI統合テスト | ST-013: GUIシステムテスト | AT-013: GUI受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-UI-001: メインGUI制御 | | | | | | | | |
-| FR005-2 | SC-002: 設定画面 | ARCH-CONFIG-002: 設定画面アーキテクチャ | DES-GUI-002: 設定画面設計 | ui_component/gui.rs:render_config() | UT-014: 設定画面単体テスト | IT-014: 設定画面統合テスト | ST-014: 設定画面システムテスト | AT-014: 設定画面受入テスト | ✅ |
+| FR005-2 | SC-002: 設定画面 | ARCH-CONFIG-002: 設定画面アーキテクチャ | DES-GUI-002: 設定画面設計 | ui_component/gui.rs:render_config() | UT-014: 設定画面単体テスト | IT-014: 設定画面統合テスト | ST-014: 設定画面システムテスト | AT-014: 設定画面受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-UI-002: 設定画面制御 | | | | | | | | |
-| FR005-3 | SC-004: 録画リスト画面 | ARCH-SELECTION-001: 選択アーキテクチャ | DES-GUI-003: 選択UI設計 | ui_component/gui.rs:file_selection() | UT-015: ファイル選択単体テスト | IT-015: ファイル選択統合テスト | ST-015: ファイル選択システムテスト | AT-015: ファイル選択受入テスト | ✅ |
+| FR005-3 | SC-004: 録画リスト画面 | ARCH-SELECTION-001: 選択アーキテクチャ | DES-GUI-003: 選択UI設計 | ui_component/gui.rs:file_selection() | UT-015: ファイル選択単体テスト | IT-015: ファイル選択統合テスト | ST-015: ファイル選択システムテスト | AT-015: ファイル選択受入テスト | 未実装/未検証（参照先 `*_component/` は存在しない） |
 | | → FR-UI-003: ファイル選択制御 | | | | | | | | |
 
 ### V字モデル非機能要件トレーサビリティ
@@ -621,45 +627,47 @@ impl CrossProcessImpactAnalyzer {
 | 要件ID | 要件名 | 設計文書 | 実装ファイル | 実装関数/クラス | テストファイル | 画面仕様 | 操作仕様 | 機能仕様 | ステータス |
 |--------|--------|----------|-------------|---------------|------------|----------|----------|----------|----------|
 | **FR001** | **OAuth認証** | | | | | | | | |
-| FR001-1 | OAuth 2.0認証フロー | ARCHITECTURE.md:OAuth認証フロー図 | src/lib.rs:542-618 | `exchange_code()` | tests/property_tests.rs | SC003:認証画面 | OP003:OAuth認証実行 | FN002:OAuth認証機能 | ✅ 実装完了 |
-| FR001-2 | Client ID/Secret設定 | requirements.md:認証機能 | src/lib.rs:23-134 | `Config::load_from_file()`, `Config::save_to_file()` | tests/property_tests.rs | SC002:設定画面 | OP002:設定入力・保存 | FN001:設定管理機能 | ✅ 実装完了 |
-| FR001-3 | トークン取得・更新 | ARCHITECTURE.md:OAuth認証フロー図 | src/lib.rs:256-294 | `AuthToken::is_valid()`, `AuthToken::has_scope()` | tests/property_tests.rs | SC003:認証画面 | OP003:OAuth認証実行 | FN002:OAuth認証機能 | ✅ 実装完了 |
-| FR001-4 | 認証URL生成 | zoom_api_specifications.md:OAuth仕様 | src/lib.rs:519-541 | `generate_auth_url()` | tests/property_tests.rs | SC003:認証画面 | OP003:OAuth認証実行 | FN002:OAuth認証機能 | ✅ 実装完了 |
+| FR001-1 | OAuth 2.0認証フロー | ARCHITECTURE.md:OAuth認証フロー図 | src/components/auth.rs | `AuthComponent::exchange_code_for_token()`（PKCE・state検証） | src/components/auth.rs `test_exchange_rejects_state_mismatch` | SC003:認証画面 | OP003:OAuth認証実行 | FN002:OAuth認証機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR001-2 | Client ID/Secret設定 | requirements.md:認証機能 | src/lib.rs | `Config::load_from_file()`, `Config::save_to_file()` | src/lib.rs `test_config_roundtrip_does_not_store_plain_secret` | SC002:設定画面 | OP002:設定入力・保存 | FN001:設定管理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR001-3 | トークン取得・更新 | ARCHITECTURE.md:OAuth認証フロー図 | src/components/auth.rs | `AuthComponent::refresh_token()`, `get_valid_token()`, `AuthToken::is_valid()` | src/components/auth.rs `test_expired_token_triggers_exactly_one_refresh_and_rotates_refresh_token` | SC003:認証画面 | OP003:OAuth認証実行 | FN002:OAuth認証機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR001-4 | 認証URL生成 | zoom_api_specifications.md:OAuth仕様 | src/components/auth.rs | `AuthComponent::generate_auth_url()` | src/components/auth.rs `test_auth_component_lifecycle` | SC003:認証画面 | OP003:OAuth認証実行 | FN002:OAuth認証機能 | ✅ 実装・テスト確認済み(2026-12-13) |
 | **FR002** | **録画一覧取得** | | | | | | | | |
-| FR002-1 | Zoom API呼び出し | ARCHITECTURE.md:データフロー図 | src/lib.rs:644-787 | `get_recordings()` | tests/property_tests.rs | SC004:録画リスト画面 | OP004:録画検索・一覧表示 | FN003:録画検索機能 | ✅ 実装完了 |
-| FR002-2 | 録画リスト表示 | rdra_models.md:ビジネスフロー図 | src/gui.rs:render_recordings | `render_recordings()` | tests/gui_tests.rs | SC004:録画リスト画面 | OP004:録画検索・一覧表示 | FN003:録画検索機能 | ✅ 実装完了 |
-| FR002-3 | 期間フィルタリング | requirements.md:ダウンロード機能 | src/lib.rs:650-654 | `get_recordings()` パラメータ処理 | tests/property_tests.rs | SC004:録画リスト画面 | OP004:録画検索・一覧表示 | FN003:録画検索機能 | ✅ 実装完了 |
-| FR002-4 | ページネーション | zoom_api_specifications.md:録画取得API | src/lib.rs:653 | `page_size` パラメータ処理 | tests/property_tests.rs | SC004:録画リスト画面 | OP004:録画検索・一覧表示 | FN003:録画検索機能 | ✅ 実装完了 |
+| FR002-1 | Zoom API呼び出し | ARCHITECTURE.md:データフロー図 | src/components/api.rs | `ApiComponent::search_recordings()`, `get_all_recordings()` | src/components/api.rs `test_search_recordings_refreshes_token_once_on_401`, tests/api_client_tests.rs | SC004:録画リスト画面 | OP004:録画検索・一覧表示 | FN003:録画検索機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR002-2 | 録画リスト表示 | rdra_models.md:ビジネスフロー図 | src/gui/screens/recordings.rs | `ZoomDownloaderApp::render_recordings()` | tests/gui_tests/screen_tests.rs `ui004_recordings_screen_renders` | SC004:録画リスト画面 | OP004:録画検索・一覧表示 | FN003:録画検索機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR002-3 | 期間フィルタリング | requirements.md:ダウンロード機能 | src/services_impl.rs | `split_into_monthly_chunks()`（月単位の分割取得）, `RecordingSearchRequest` | src/components/api.rs `test_recording_search_request_validation` | SC004:録画リスト画面 | OP004:録画検索・一覧表示 | FN003:録画検索機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR002-4 | ページネーション | zoom_api_specifications.md:録画取得API | src/components/api.rs | `get_all_recordings()`（`page_size`, `max_pages`） | tests/api_client_tests.rs `pagination_follows_tokens_and_stops_on_empty_token` | SC004:録画リスト画面 | OP004:録画検索・一覧表示 | FN003:録画検索機能 | ✅ 実装・テスト確認済み(2026-12-13) |
 | **FR003** | **ファイルダウンロード** | | | | | | | | |
-| FR003-1 | 並列ダウンロード | ARCHITECTURE.md:システム構成図 | src/lib.rs:789-831 | `download_file()` | tests/download_tests.rs | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN004:ファイルダウンロード機能 | ✅ 実装完了 |
-| FR003-2 | 進捗表示 | rdra_models.md:GUI状態遷移図 | src/gui.rs:render_progress | `render_progress()` | tests/progress_tests.rs | SC005:ダウンロード進捗画面 | OP007:進捗監視・制御 | FN006:進捗管理機能 | ✅ 実装完了 |
-| FR003-3 | ファイル種別対応 | requirements.md:対象ファイル | src/lib.rs:163-214 | `RecordingFile`, `MeetingRecording` | tests/file_type_tests.rs | SC004:録画リスト画面 | OP005:ファイル選択 | FN004:ファイルダウンロード機能 | ✅ 実装完了 |
-| FR003-4 | ファイル名生成・サニタイズ | zoom_api_specifications.md:ファイル管理 | src/lib.rs:61-86 | `sanitize_filename()` | tests/property_tests.rs | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN008:ファイル管理機能 | ✅ 実装完了 |
+| FR003-1 | 並列ダウンロード | ARCHITECTURE.md:システム構成図 | src/components/download.rs | `DownloadComponent::start_downloads()`（同時3ワーカー固定） | src/components/download.rs `test_download_writes_part_then_renames` | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN004:ファイルダウンロード機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR003-2 | 進捗表示 | rdra_models.md:GUI状態遷移図 | src/gui/screens/progress.rs | `ZoomDownloaderApp::render_progress()` | tests/gui_tests/state_tests.rs `st016_typed_progress_updates_percentages_and_current_file` | SC005:ダウンロード進捗画面 | OP007:進捗監視・制御 | FN006:進捗管理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR003-3 | ファイル種別対応 | requirements.md:対象ファイル | src/components/api.rs | `RecordingFileType`, `RecordingFile`, `MeetingRecording` | src/components/api.rs `test_recording_file_type_deserialization` | SC004:録画リスト画面 | OP005:ファイル選択 | FN004:ファイルダウンロード機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR003-4 | ファイル名生成・サニタイズ | zoom_api_specifications.md:ファイル管理 | src/lib.rs | `sanitize_filename()`, `generate_file_path()`, `generate_unique_file_paths()` | src/lib.rs `test_generate_file_path_*`, `test_unique_paths_*`, tests/integration_tests.rs `test_filename_sanitization` | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN008:ファイル管理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
 | **FR004** | **AI要約取得** | | | | | | | | |
-| FR004-1 | AI要約API呼び出し | zoom_api_specifications.md:AI要約API | - | 実装予定（API仕様未確定） | - | SC004:録画リスト画面 | OP005:ファイル選択 | FN005:AI要約取得機能 | ⏳ 実装待ち |
-| FR004-2 | 要約データ構造 | requirements.md:対象ファイル | src/lib.rs:220-255 | `AISummaryResponse` | tests/ai_summary_tests.rs | SC004:録画リスト画面 | OP005:ファイル選択 | FN005:AI要約取得機能 | ✅ 構造体定義完了 |
+| FR004-1 | AI要約API呼び出し | zoom_api_specifications.md:AI要約API | src/components/api.rs, src/services_impl.rs | `ApiComponent::get_meeting_summary()`（Meeting Summary API） | src/components/api.rs `test_summary_retries_on_429_honouring_retry_after`, `test_summary_distinguishes_404_from_403` | SC004:録画リスト画面 | OP005:ファイル選択 | FN005:AI要約取得機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR004-2 | 要約データ構造 | requirements.md:対象ファイル | src/components/api.rs | `MeetingSummaryResponse` | src/components/api.rs `test_meeting_summary_response_deserialization` | SC004:録画リスト画面 | OP005:ファイル選択 | FN005:AI要約取得機能 | ✅ 実装・テスト確認済み(2026-12-13) |
 | **FR005** | **GUI操作** | | | | | | | | |
-| FR005-1 | egui/eframe UI | ARCHITECTURE.md:GUI状態遷移図 | src/gui.rs, src/main.rs | `ZoomDownloaderApp` | tests/gui_integration.rs | SC001:メイン画面 | OP001:アプリケーション起動 | - | ✅ 実装完了 |
-| FR005-2 | 設定画面 | rdra_models.md:システムコンテキスト図 | src/gui.rs:render_config | `render_config()` | tests/config_ui_tests.rs | SC002:設定画面 | OP002:設定入力・保存 | FN001:設定管理機能 | ✅ 実装完了 |
-| FR005-3 | ファイル選択 | requirements.md:ユーザーインターフェース | src/gui.rs:render_recordings | `render_file_selection()` | tests/selection_tests.rs | SC004:録画リスト画面 | OP005:ファイル選択 | - | ✅ 実装完了 |
+| FR005-1 | egui/eframe UI | ARCHITECTURE.md:GUI状態遷移図 | src/gui/mod.rs, src/main.rs | `ZoomDownloaderApp` | tests/gui_tests/screen_tests.rs `ui001_initial_state_renders_without_panic` | SC001:メイン画面 | OP001:アプリケーション起動 | - | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR005-2 | 設定画面 | rdra_models.md:システムコンテキスト図 | src/gui/screens/config.rs | `ZoomDownloaderApp::render_config()` | tests/gui_tests/screen_tests.rs `ui002_config_screen_renders` | SC002:設定画面 | OP002:設定入力・保存 | FN001:設定管理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| FR005-3 | ファイル選択 | requirements.md:ユーザーインターフェース | src/gui/screens/recordings.rs | `render_recordings()` 内のチェックボックス選択（`render_file_selection()` は存在しない） | - | SC004:録画リスト画面 | OP005:ファイル選択 | - | ✅ 実装確認済み・専用テストなし(2026-12-13) |
 | **FR006** | **CLI操作** | | | | | | | | |
-| FR006-1 | CLI実行 | requirements.md:ユーザーインターフェース | src/main.rs | `main()` | tests/cli_tests.rs | - | OP009:CLI実行 | - | ✅ 実装完了 |
+| FR006-1 | CLI実行 | requirements.md:ユーザーインターフェース | - | CLI は存在しない（`src/main.rs` は GUI 起動のみ） | - | - | OP009:CLI実行 | - | ❌ 未実装(2026-12-13) |
 | **NFR001** | **性能要件** | | | | | | | | |
-| NFR001-1 | レート制限対応 | zoom_api_specifications.md:レート制限 | src/lib.rs:364-403 | `rate_limit_check()`, `handle_rate_limit_response()` | tests/rate_limit_tests.rs | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN004:ファイルダウンロード機能 | ✅ 実装完了 |
-| NFR001-2 | 指数バックオフリトライ | zoom_api_specifications.md:エラーハンドリング | src/lib.rs:450-483 | `retry_with_exponential_backoff()` | tests/retry_tests.rs | SC006:エラー表示画面 | OP008:エラー処理・回復 | FN007:エラー処理機能 | ✅ 実装完了 |
-| NFR001-3 | 同時ダウンロード数制限 | requirements.md:パフォーマンス | - | 実装予定 | tests/performance_tests.rs | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN004:ファイルダウンロード機能 | ⏳ 実装待ち |
+| NFR001-1 | レート制限対応 | zoom_api_specifications.md:レート制限 | src/components/api.rs | `RateLimitConfig`, `TokenBucket`（APIレート制御）、429 の `Retry-After` 対応 | src/components/api.rs `test_token_bucket`, `test_search_recordings_retries_on_429` | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN004:ファイルダウンロード機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| NFR001-2 | 指数バックオフリトライ | zoom_api_specifications.md:エラーハンドリング | src/components/download.rs, src/components/api.rs | `DownloadComponent::retry_backoff_delay()`, `ApiComponent::send_with_retry()` | src/components/download.rs `test_retry_policy_and_backoff` | SC006:エラー表示画面 | OP008:エラー処理・回復 | FN007:エラー処理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| NFR001-3 | 同時ダウンロード数制限 | requirements.md:パフォーマンス | src/components/download.rs | `DownloadConfig::concurrent_downloads`（既定3、設定項目なし） | - | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN004:ファイルダウンロード機能 | ✅ 実装確認済み・専用テストなし(2026-12-13) |
 | **NFR002** | **信頼性要件** | | | | | | | | |
-| NFR002-1 | エラーハンドリング | ARCHITECTURE.md:エラー処理戦略 | src/lib.rs:9-17 | `ZoomVideoMoverError` | tests/error_handling_tests.rs | SC006:エラー表示画面 | OP008:エラー処理・回復 | FN007:エラー処理機能 | ✅ 実装完了 |
-| NFR002-2 | 詳細エラー分類 | zoom_api_specifications.md:エラーハンドリング | src/lib.rs:139-151 | `Display` impl for `ZoomVideoMoverError` | tests/error_handling_tests.rs | SC006:エラー表示画面 | OP008:エラー処理・回復 | FN007:エラー処理機能 | ✅ 実装完了 |
-| NFR002-3 | ログ出力 | requirements.md:信頼性 | - | 実装予定 | tests/logging_tests.rs | - | - | FN009:ログ出力機能 | ⏳ 実装待ち |
+| NFR002-1 | エラーハンドリング | ARCHITECTURE.md:エラー処理戦略 | src/errors.rs | `AppError`, `AppResult` | src/errors.rs `test_error_creation` | SC006:エラー表示画面 | OP008:エラー処理・回復 | FN007:エラー処理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| NFR002-2 | 詳細エラー分類 | zoom_api_specifications.md:エラーハンドリング | src/messages.rs | `ErrorKind::classify()` | tests/gui_tests/state_tests.rs `st021_error_kind_uses_typed_error` | SC006:エラー表示画面 | OP008:エラー処理・回復 | FN007:エラー処理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| NFR002-3 | ログ出力 | requirements.md:信頼性 | src/gui/actions.rs | `log` / `env_logger`、GUIログの `export_logs()` | tests/gui_tests/state_tests.rs `st010_log_exported_updates_status` | - | - | FN009:ログ出力機能 | ✅ 実装・テスト確認済み(2026-12-13) |
 | **NFR003** | **セキュリティ要件** | | | | | | | | |
-| NFR003-1 | OAuth情報保護 | requirements.md:セキュリティ | src/lib.rs:115-133 | `Config::save_to_file()` | tests/security_tests.rs | SC002:設定画面 | OP002:設定入力・保存 | FN001:設定管理機能 | ✅ 実装完了 |
-| NFR003-2 | HTTPS通信強制 | ARCHITECTURE.md:技術選定 | src/lib.rs:557, src/lib.rs:662 | HTTPクライアント設定 | tests/https_tests.rs | - | - | FN002:OAuth認証機能 | ✅ 実装完了 |
+| NFR003-1 | OAuth情報保護 | requirements.md:セキュリティ | src/lib.rs, src/components/crypto.rs | `Config::save_to_file()`（`client_secret_encrypted`）, `CryptoComponent` | src/lib.rs `test_config_roundtrip_does_not_store_plain_secret`, src/components/crypto.rs `test_encryption_roundtrip` | SC002:設定画面 | OP002:設定入力・保存 | FN001:設定管理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| NFR003-2 | HTTPS通信強制 | ARCHITECTURE.md:技術選定 | - | HTTPS接続の強制を行う専用コードは確認できない（API/OAuthのURLがHTTPSの固定値） | - | - | - | FN002:OAuth認証機能 | 未検証(2026-12-13) |
 | **NFR004** | **国際化要件** | | | | | | | | |
-| NFR004-1 | Windows日本語対応 | requirements.md:国際化 | src/windows_console.rs | `setup_console_encoding()` | tests/encoding_tests.rs | - | OP001:アプリケーション起動 | FN010:Windows対応機能 | ✅ 実装完了 |
-| NFR004-2 | 日本語ファイル名 | ARCHITECTURE.md:データフロー | src/lib.rs:61-86 | `sanitize_filename()` | tests/filename_tests.rs | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN008:ファイル管理機能 | ✅ 実装完了 |
+| NFR004-1 | Windows日本語対応 | requirements.md:国際化 | src/windows_console.rs | `setup_console_encoding()` | -（対応するテストなし） | - | OP001:アプリケーション起動 | FN010:Windows対応機能 | ✅ 実装確認済み・専用テストなし(2026-12-13) |
+| NFR004-2 | 日本語ファイル名 | ARCHITECTURE.md:データフロー | src/lib.rs | `sanitize_filename()` | src/lib.rs `test_sanitize_filename`, `test_truncate_at_char_boundary_japanese_mid_character` | SC005:ダウンロード進捗画面 | OP006:ダウンロード実行 | FN008:ファイル管理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
 
 ## 2. 逆トレーサビリティマトリックス（実装→要件）
+
+> **注意（2026-12-13）**: 行番号・関数名は旧 `src/lib.rs`（単一ファイル構成）時点のもので、現在のコードとは対応しません（`ZoomRecordingDownloader`、`ZoomVideoMoverError`、`parse_datetime()` 等は存在しません）。セクション1の実装列を参照してください。
 
 | 実装ファイル | 主要クラス/関数 | 行番号 | 対応要件ID | 設計根拠 | テストファイル |
 |-------------|----------------|--------|------------|----------|------------|
@@ -698,28 +706,32 @@ impl CrossProcessImpactAnalyzer {
 
 ## 3. テストトレーサビリティマトリックス
 
-| テストファイル | テスト関数 | 検証要件 | テスト種別 | 合格基準 | 対応実装 |
-|---------------|------------|----------|------------|----------|----------|
-| **tests/property_tests.rs** | | | | | |
-| config_roundtrip_property | - | FR001-2 | Property-based | TOML保存・読込一致 | Config::save_to_file(), Config::load_from_file() |
-| oauth_token_validation_property | - | FR001-3 | Property-based | トークン有効性検証 | AuthToken::is_valid() |
-| filename_sanitization_property | - | FR003-4, NFR004-2 | Property-based | 日本語文字正常処理 | sanitize_filename() |
-| date_range_validation_property | - | FR002-3 | Property-based | 有効日付のみ生成 | parse_datetime() |
-| recording_response_structure_property | - | FR002-1 | Property-based | API レスポンス構造 | RecordingResponse |
-| **tests/unit_tests.rs（予定）** | | | | | |
-| test_oauth_flow | - | FR001-1 | 統合テスト | 認証完了まで正常 | exchange_code() |
-| test_token_refresh | - | FR001-3 | 単体テスト | リフレッシュ成功 | AuthToken |
-| test_parallel_download | - | FR003-1, NFR001-1 | 統合テスト | 制限内同時実行 | download_file() |
-| test_download_progress | - | FR003-2 | 単体テスト | 進捗イベント発火 | download_file() |
-| test_rate_limit_handling | - | NFR001-1 | 単体テスト | 429エラー適切処理 | handle_rate_limit_response() |
-| test_exponential_backoff | - | NFR001-2 | 単体テスト | リトライ間隔正常 | retry_with_exponential_backoff() |
-| test_error_classification | - | NFR002-1, NFR002-2 | 単体テスト | エラー種別正確 | ZoomVideoMoverError |
-| **tests/integration_tests.rs（予定）** | | | | | |
-| test_end_to_end_download | - | FR001+FR002+FR003 | E2Eテスト | 全工程正常完了 | 全モジュール |
-| test_gui_workflow | - | FR005-1, FR005-2, FR005-3 | GUI統合テスト | UI操作正常 | src/gui.rs |
-| test_cli_workflow | - | FR006-1 | CLI統合テスト | コマンド実行正常 | src/main.rs |
+> **注意（2026-12-13）**: 下表のテストファイル・テスト関数（`tests/property_tests.rs`、`tests/unit_tests.rs`、`test_oauth_flow` 等）は存在しません。実在するテストはセクション1のテスト列を参照してください。
+
+| テストファイル | テスト関数 | 検証要件 | テスト種別 | 合格基準 | 対応実装 | 状況 |
+|---------------|------------|----------|------------|----------|----------|------|
+| **tests/property_tests.rs** | | | | | | |
+| config_roundtrip_property | - | FR001-2 | Property-based | TOML保存・読込一致 | Config::save_to_file(), Config::load_from_file() | 未実装/未検証（該当テストは存在しない） |
+| oauth_token_validation_property | - | FR001-3 | Property-based | トークン有効性検証 | AuthToken::is_valid() | 未実装/未検証（該当テストは存在しない） |
+| filename_sanitization_property | - | FR003-4, NFR004-2 | Property-based | 日本語文字正常処理 | sanitize_filename() | 未実装/未検証（該当テストは存在しない） |
+| date_range_validation_property | - | FR002-3 | Property-based | 有効日付のみ生成 | parse_datetime() | 未実装/未検証（該当テストは存在しない） |
+| recording_response_structure_property | - | FR002-1 | Property-based | API レスポンス構造 | RecordingResponse | 未実装/未検証（該当テストは存在しない） |
+| **tests/unit_tests.rs（予定）** | | | | | | |
+| test_oauth_flow | - | FR001-1 | 統合テスト | 認証完了まで正常 | exchange_code() | 未実装/未検証（該当テストは存在しない） |
+| test_token_refresh | - | FR001-3 | 単体テスト | リフレッシュ成功 | AuthToken | 未実装/未検証（該当テストは存在しない） |
+| test_parallel_download | - | FR003-1, NFR001-1 | 統合テスト | 制限内同時実行 | download_file() | 未実装/未検証（該当テストは存在しない） |
+| test_download_progress | - | FR003-2 | 単体テスト | 進捗イベント発火 | download_file() | 未実装/未検証（該当テストは存在しない） |
+| test_rate_limit_handling | - | NFR001-1 | 単体テスト | 429エラー適切処理 | handle_rate_limit_response() | 未実装/未検証（該当テストは存在しない） |
+| test_exponential_backoff | - | NFR001-2 | 単体テスト | リトライ間隔正常 | retry_with_exponential_backoff() | 未実装/未検証（該当テストは存在しない） |
+| test_error_classification | - | NFR002-1, NFR002-2 | 単体テスト | エラー種別正確 | ZoomVideoMoverError | 未実装/未検証（該当テストは存在しない） |
+| **tests/integration_tests.rs（予定）** | | | | | | |
+| test_end_to_end_download | - | FR001+FR002+FR003 | E2Eテスト | 全工程正常完了 | 全モジュール | 未実装/未検証（該当テストは存在しない） |
+| test_gui_workflow | - | FR005-1, FR005-2, FR005-3 | GUI統合テスト | UI操作正常 | src/gui.rs | 未実装/未検証（該当テストは存在しない） |
+| test_cli_workflow | - | FR006-1 | CLI統合テスト | コマンド実行正常 | src/main.rs | 未実装/未検証（該当テストは存在しない） |
 
 ## 4. 品質保証トレーサビリティマトリックス
+
+> **注意（2026-12-13）**: コマンドは `cargo fmt --check` / `cargo clippy --all-targets --all-features -- -D warnings` / `cargo test --all-features` が現行です。`--test property_tests`、`--test integration`、`--test performance`、`--test security` のターゲットは存在しません。
 
 | 品質活動 | 対象 | 実行コマンド | 検証内容 | 成功基準 | 対応要件 |
 |----------|------|-------------|----------|----------|----------|
@@ -749,6 +761,8 @@ impl CrossProcessImpactAnalyzer {
 | **実装仕様** | CLAUDE.md | コーディング規約 | src/*.rs | 規約→実装 | 実装ガイドラインの適用 |
 
 ## 6. 実装進捗マトリックス
+
+> **注意（2026-12-13）**: セクション6〜8の数値（要件数・完了率・カバレッジ・clippy警告数）は集計根拠がなく、信頼できません。
 
 | カテゴリ | 総要件数 | 実装完了 | 実装進行中 | 実装待ち | 完了率 |
 |----------|----------|----------|------------|----------|--------|
@@ -781,7 +795,7 @@ impl CrossProcessImpactAnalyzer {
 
 ---
 
-**最終更新**: 2025年1月31日  
+**最終更新**: 2026-12-13  
 **バージョン**: v1.0  
 **プロジェクト**: Zoom Video Mover  
 **作成者**: Claude Code Assistant

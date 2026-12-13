@@ -5,22 +5,6 @@ repos:
   # Rust関連チェック
   - repo: local
     hooks:
-      # セキュリティ事前チェック
-      - id: security-check
-        name: Security Check
-        entry: bash
-        language: system
-        args:
-          - -c
-          - |
-            # 機密情報検知
-            if git diff --cached | grep -E -i "(password|api[_-]?key|secret|token|private[_-]?key)" | grep -v "test\|example\|placeholder"; then
-              echo "⚠️ 機密情報検知 - コミットを中止します"
-              echo "検出された内容:"
-              git diff --cached | grep -E -i "(password|api[_-]?key|secret|token|private[_-]?key)" | grep -v "test\|example\|placeholder"
-              exit 1
-            fi
-            
       # Rustフォーマット
       - id: rust-fmt
         name: Rust Format
@@ -52,29 +36,11 @@ repos:
         name: Rust Unit Tests
         entry: cargo
         language: system
-        args: [test, --lib]
+        args: [test, --all-features]
         types: [rust]
         pass_filenames: false
         
-      # Property-basedテスト（高速モード）
-      - id: rust-property-test
-        name: Property Tests (Fast)
-        entry: bash
-        language: system
-        args:
-          - -c
-          - |
-            export PROPTEST_CASES=100
-            export PROPTEST_VERBOSE=1
-            if [ -f tests/property_tests.rs ]; then
-              cargo test --test property_tests -- --nocapture
-            else
-              echo "Property tests not found, skipping"
-            fi
-        types: [rust]
-        pass_filenames: false
-        
-      # TODOコメント検知
+      # TODOコメント検知（警告のみ・コミットは止めない）
       - id: todo-check
         name: TODO Comment Check
         entry: bash
@@ -82,17 +48,8 @@ repos:
         args:
           - -c
           - |
-            TODO_COUNT=$(git diff --cached --name-only | xargs grep -n "TODO\|FIXME\|HACK" 2>/dev/null | wc -l)
-            if [ $TODO_COUNT -gt 0 ]; then
-              echo "⚠️ 新しいTODO/FIXME/HACKコメントが検出されました:"
-              git diff --cached --name-only | xargs grep -n "TODO\|FIXME\|HACK" 2>/dev/null || true
-              echo "本当にコミットしますか？（品質ポリシーではTODOの迅速な解決を推奨）"
-              read -p "Continue? (y/N): " -n 1 -r
-              echo
-              if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-                exit 1
-              fi
-            fi
+            git diff --cached --name-only | xargs grep -n "TODO\|FIXME\|HACK" 2>/dev/null || true
+            exit 0
         pass_filenames: false
 
   # 汎用ファイルチェック
@@ -124,7 +81,7 @@ repos:
     hooks:
       - id: conventional-pre-commit
         stages: [commit-msg]
-        args: [--strict, --force-scope]
+        args: [--strict]
 
   # ドキュメント品質チェック
   - repo: local

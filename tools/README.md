@@ -1,44 +1,29 @@
 # 開発ツール
 
-## 📁 フォルダ構成
+## フォルダ構成
 
 ### plantuml/
-PlantUML図生成ツール一式
-- `plantuml.jar` - PlantUML実行ファイル
-- `package.json` - Node.js依存関係設定
-- `node_modules/` - Node.js依存関係
+PlantUML図を生成するための作業ディレクトリ。
 
-#### 使用方法
-```bash
-# PlantUML図の生成
-cd tools/plantuml
-java -jar plantuml.jar ../../docs/artifacts/design/diagrams/source/*.puml
-```
+- `package.json` / `package-lock.json` - Node.js依存関係設定（内容は `@anthropic-ai/claude-code` のみで、PlantUMLとは無関係）
+- `plantuml.jar` - **Gitでは管理していません**。使う場合は [PlantUML公式サイト](https://plantuml.com/ja/download) から別途ダウンロードして、このフォルダに置いてください（`.gitignore` で除外済み）
+- `node_modules/` - `npm install` で生成されるもの（Git管理外）
 
-### workspace/  
-開発作業領域
-- `drafts/` - 草稿・アイデア
-- `experiments/` - 実験的コード
-- `notes/` - 開発メモ
-- `references/` - 参考資料
-- `test_data/` - テストデータ
-- `test_output/` - テスト出力結果
-- `tests/` - 実験的テストコード
+リポジトリには `.puml` ソースが存在しないため、図の生成コマンドは用意していません。
+PlantUML図が必要な場合は、任意の `.puml` ファイルを用意して次のように実行します。
 
-#### 使用方法
-自由に作業ファイルを配置してください。
-`.gitignore`で除外される一時ファイルの置き場としても利用可能です。
-
-## 🚀 セットアップ
-
-### PlantUML環境
 ```bash
 cd tools/plantuml
-npm install
+java -jar plantuml.jar <path/to/diagram.puml>
 ```
 
-### 図生成の自動化
-```bash
-# 監視モードで自動生成（要実装）
-npm run watch
+### notify_completion.ps1
+Claude Code の作業完了をトースト通知するPowerShellスクリプト。
+
+```powershell
+powershell -File tools/notify_completion.ps1 -Title "Claude Code" -Message "作業が完了しました"
 ```
+
+### workspace/（Git管理外）
+手元で自由に使うための作業用フォルダ。`.gitignore` で除外しているため、
+ファイルはコミットされません。リポジトリのテストは `tests/` と `src/` 内の `#[cfg(test)]` にあります。
