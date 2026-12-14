@@ -5,6 +5,7 @@
 #   other-os       … 参考。Linux / macOS でのビルドとテスト（未検証のため失敗してもワークフローは失敗にしない）
 #   security-audit … cargo audit（脆弱性があれば失敗。除外なし）
 #   cargo-deny     … cargo deny check（advisories / bans / licenses / sources の全項目。重複バージョンは警告のみ）
+#   lean           … formal/ の Lean モデル。証明のビルド（警告も失敗）、公理の監査、照合用の表が最新であること。版は formal/lean-toolchain
 #   release        … v* タグの push 時のみ。Windows x86_64 バイナリを GitHub Release に添付する
 #
 # ツールチェーン: 版は rust-toolchain.toml だけで決まる（channel = "1.100.1", rustfmt, clippy, rust-src）。
@@ -133,6 +134,62 @@ jobs:
       # advisories / bans / licenses / sources の全項目を実行する。除外している勧告の理由は deny.toml の [advisories] ignore を参照。
       - name: cargo deny check
         run: cargo deny check
+
+  lean:
+    name: Lean (proofs, axiom audit, vectors)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        # bash を明示すると `-eo pipefail` で実行される（パイプの左側の失敗でもステップが失敗する）
+        shell: bash
+        working-directory: formal
+    steps:
+      - uses: actions/checkout@v7
+
+      # elan（Lean のツールチェーン管理）だけを導入する。Lean の版は formal/lean-toolchain が決め、
+      # 最初に lean や lake を実行したとき（次のステップ）に elan がその版を取得する。
+      - name: Install elan
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Show versions
+        run: |
+          lean --version
+          lake --version
+
+      # モデルと証明をビルドする（公理の監査 ZvmSpec/Audit.lean を含む）。警告も失敗にする。
+      - name: Build proofs (warnings are errors)
+        run: lake build --wfail
+
+      # 監査の結果（対象のモジュール数・定数の数・依存している公理）をログに残す。
+      # Lake は変更のないファイルを作り直さないので、今後 .lake をキャッシュしても毎回実行されるように、じかに実行する。
+      - name: Audit axioms
+        run: lake env lean ZvmSpec/Audit.lean
+
+      # 監査が見ない Vectors.lean も含めて、未完成の証明・計算結果を信頼する証明・独自の公理・unsafe・partial がないこと
+      - name: Forbidden words
+        run: |
+          if grep -nE '\bsorry\b|native_decide|^\s*(private |protected )?axiom\b|\bunsafe\b|^\s*(private |protected )?partial\b' ZvmSpec.lean ZvmSpec/*.lean Vectors.lean; then
+            echo "::error::Lean のソースに禁止語（sorry / native_decide / axiom / unsafe / partial）があります"
+            exit 1
+          fi
+
+      # コミット済みの表が、モデルから作り直したものと一致すること（モデルを変えて表を更新し忘れた場合を検出する）。
+      # 先に消すのは、モデルが書き出さなくなった表が残っている場合も検出するため。
+      - name: Regenerate vectors and compare with the committed ones
+        run: |
+          lake build --wfail vectors
+          rm -f vectors/*.tsv
+          lake exe vectors
+          git diff --stat --exit-code -- vectors
+          changed="$(git status --porcelain -- vectors)"
+          if [ -n "$changed" ]; then
+            echo "$changed"
+            echo "::error::formal/vectors が最新ではありません。cd formal && lake exe vectors を実行してコミットしてください"
+            exit 1
+          fi
 
   release:
     name: Release (Windows x86_64)
