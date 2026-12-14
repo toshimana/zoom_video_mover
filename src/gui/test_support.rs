@@ -8,6 +8,7 @@ use crate::components::api::RecordingSearchResponse;
 use crate::components::auth::TokenProvider;
 use crate::components::download::ControlState;
 use crate::messages::{AppMessage, ErrorKind, RetryAction};
+use crate::services::Selection;
 use std::sync::{mpsc, Arc};
 
 impl ZoomDownloaderApp {
@@ -150,8 +151,9 @@ impl ZoomDownloaderApp {
         self.recordings = recordings;
     }
 
-    pub fn select_recording(&mut self, id: &str) {
-        self.selected_recordings.insert(id.to_string());
+    /// 録画リストの画面での選択を 1 件足す（チェックボックスを入れたのと同じ）
+    pub fn select_recording(&mut self, selection: Selection) {
+        self.selected_recordings.insert(selection);
     }
 
     /// 認証コード入力欄の内容を設定する

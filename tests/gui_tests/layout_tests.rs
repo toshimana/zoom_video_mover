@@ -30,7 +30,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zoom_video_mover_lib::gui::{AppMessage, AppScreen, LogLevel, ZoomDownloaderApp};
-use zoom_video_mover_lib::services::{DownloadOutcome, MockAuthService, MockDownloadService};
+use zoom_video_mover_lib::services::{
+    DownloadOutcome, MockAuthService, MockDownloadService, Selection,
+};
 
 /// 状態ごとに回すフレーム数
 ///
@@ -436,7 +438,9 @@ fn ui018_download_button_is_clickable() {
     let mut services = mock_services();
     services.download_service = Arc::new(download);
     let mut app = recordings_app_with(services);
-    app.select_recording("diagUuid1==");
+    app.select_recording(Selection::Meeting {
+        uuid: "diagUuid1==".to_string(),
+    });
     app.set_output_dir("unused-by-mock");
 
     let (mut probe, m) = measure(&mut app);

@@ -19,7 +19,8 @@ use crate::components::download::{
 use crate::components::{ComponentLifecycle, Configurable};
 use crate::messages::{AppMessage, DownloadProgressEvent, OverallProgressSnapshot, UiSender};
 use crate::services::{
-    AuthService, BrowserLauncher, ConfigService, DownloadOutcome, DownloadService, RecordingService,
+    AuthService, BrowserLauncher, ConfigService, DownloadOutcome, DownloadService,
+    RecordingService, Selection,
 };
 use crate::Config;
 use chrono::{Datelike, NaiveDate};
@@ -569,71 +570,109 @@ impl RealDownloadService {
         self
     }
 
-    /// 選択IDから対象ファイルを解決する
+    /// 画面での選択から、ダウンロードの対象のファイルを解決する
     ///
-    /// - "uuid-fileid" 形式 → 特定ファイルを直接マッチ
-    /// - "uuid" 形式 → そのミーティングの全ファイルをダウンロード
+    /// 録画リストを会議の順に、会議の中のファイルを順に見て、選ばれているものを残す。
+    /// ファイルが選ばれているとは、その会議全体（`Selection::Meeting`）が選ばれているか、
+    /// (その会議の UUID, そのファイルの `stable_id()`) の `Selection::File` が選ばれていること。
+    ///
+    /// # 事後条件
+    /// - 結果は、録画リストの全ファイルを会議の順・ファイルの順に並べた列の部分列
+    /// - 同じ (UUID, `stable_id()`) は 1 回だけ現れる（同じ会議が 2 回現れるリストや、
+    ///   同じ会議の中の同じ `stable_id()` でも、最初の 1 件だけを残す）
+    /// - 結果は、選択の並び順と重複に依らない
+    /// - 選択が指す会議・ファイルがリストになければ、その選択は何も選ばない
+    ///
+    /// 対応する Lean のモデル: `formal/ZvmSpec/Selection.lean` の `resolve`
     fn resolve_selected_files<'a>(
         recordings: &'a RecordingSearchResponse,
-        selected_recordings: &[String],
+        selected_recordings: &[Selection],
     ) -> Vec<(&'a MeetingRecording, &'a RecordingFile)> {
-        let mut result = Vec::new();
         log::info!(
             "[DL-DIAG] resolve_selected_files: {} selections, {} meetings",
             selected_recordings.len(),
             recordings.meetings.len()
         );
 
+        let mut selected_meetings: HashSet<&str> = HashSet::new();
+        let mut selected_files: HashSet<(&str, &str)> = HashSet::new();
         for selection in selected_recordings {
-            for meeting in &recordings.meetings {
-                if *selection == meeting.uuid {
-                    // ミーティング全体が選択されている
-                    log::info!(
-                        "[DL-DIAG] Meeting-level selection: uuid={}, {} files",
-                        meeting.uuid,
-                        meeting.recording_files.len()
-                    );
-                    for file in &meeting.recording_files {
-                        log::info!(
-                            "[DL-DIAG]   file: type={}, stable_id={}, download_url_len={}",
-                            file.file_type,
-                            file.stable_id(),
-                            file.download_url.len()
-                        );
-                        result.push((meeting, file));
-                    }
-                } else if let Some(file_id) = selection.strip_prefix(&format!("{}-", meeting.uuid))
-                {
-                    // 個別ファイルが選択されている
-                    for file in &meeting.recording_files {
-                        if file.stable_id() == file_id {
-                            log::info!(
-                                "[DL-DIAG] Individual file matched: selection={}, stable_id={}",
-                                selection,
-                                file.stable_id()
-                            );
-                            result.push((meeting, file));
-                        }
-                    }
+            match selection {
+                Selection::Meeting { uuid } => {
+                    selected_meetings.insert(uuid.as_str());
+                }
+                Selection::File {
+                    meeting_uuid,
+                    file_id,
+                } => {
+                    selected_files.insert((meeting_uuid.as_str(), file_id.as_str()));
                 }
             }
         }
 
+        let mut result = Vec::new();
+        // 重複除去のキー。stable_id は会議の間で重複し得る（例: "auto_summary"）ので、UUID を含める
+        let mut seen: HashSet<(&str, String)> = HashSet::new();
+        let mut duplicates = 0usize;
+        for meeting in &recordings.meetings {
+            let whole_meeting = selected_meetings.contains(meeting.uuid.as_str());
+            if whole_meeting {
+                log::info!(
+                    "[DL-DIAG] Meeting-level selection: uuid={}, {} files",
+                    meeting.uuid,
+                    meeting.recording_files.len()
+                );
+            }
+            for file in &meeting.recording_files {
+                let stable_id = file.stable_id();
+                let individually =
+                    selected_files.contains(&(meeting.uuid.as_str(), stable_id.as_str()));
+                if !whole_meeting && !individually {
+                    continue;
+                }
+                if !seen.insert((meeting.uuid.as_str(), stable_id.clone())) {
+                    duplicates += 1;
+                    continue;
+                }
+                if whole_meeting {
+                    log::info!(
+                        "[DL-DIAG]   file: type={}, stable_id={}, download_url_len={}",
+                        file.file_type,
+                        stable_id,
+                        file.download_url.len()
+                    );
+                } else {
+                    log::info!(
+                        "[DL-DIAG] Individual file matched: uuid={}, stable_id={}",
+                        meeting.uuid,
+                        stable_id
+                    );
+                }
+                result.push((meeting, file));
+            }
+        }
+
         log::info!(
-            "[DL-DIAG] resolve result: {} files before dedup",
-            result.len()
-        );
-        // 重複除去（同じミーティング内で同じ stable_id を持つものは1つだけ、順序は保持）
-        // ミーティング全体選択と個別ファイル選択の併用等で同じファイルが複数回現れうる。
-        // stable_id はミーティング間で重複しうる（例: "auto_summary"）ため、キーにUUIDを含める。
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        result.retain(|(m, f)| seen.insert((m.uuid.clone(), f.stable_id())));
-        log::info!(
-            "[DL-DIAG] resolve result: {} files after dedup",
-            result.len()
+            "[DL-DIAG] resolve result: {} files ({} duplicates skipped)",
+            result.len(),
+            duplicates
         );
         result
     }
+}
+
+/// ダウンロードのタスク ID（対象のファイルの `index` 番目。0 始まり）
+///
+/// 形式は `{index}:{UUID}-{stable_id}`。先頭の通し番号で、1 回のバッチの中では必ず一意になる
+/// （UUID や識別子にどんな文字が含まれても衝突しない）。タスク ID は、ダウンロードの部品と
+/// 進捗の集計で、ファイルを見分けるキーとしてだけ使う（中身を分解して使うコードはない）。
+///
+/// # 事後条件
+/// - `index` が異なれば、結果は異なる（10 進の通し番号の後に、数字でない `:` が続くため）
+///
+/// 対応する Lean のモデル: `formal/ZvmSpec/Selection.lean` の `taskId`
+fn task_id(index: usize, meeting: &MeetingRecording, file: &RecordingFile) -> String {
+    format!("{index}:{}-{}", meeting.uuid, file.stable_id())
 }
 
 /// ダウンロードバッチ内の1ファイルの集計状態
@@ -768,7 +807,7 @@ impl DownloadService for RealDownloadService {
         &self,
         token_provider: Arc<dyn TokenProvider>,
         recordings: &RecordingSearchResponse,
-        selected_recordings: &[String],
+        selected_recordings: &[Selection],
         output_dir: &str,
         sender: UiSender,
         control: DownloadControl,
@@ -794,8 +833,10 @@ impl DownloadService for RealDownloadService {
         // バッチ内の全ファイル（SUMMARYフォールバック含む）で保存パスが衝突しないよう一括生成
         let file_paths = crate::generate_unique_file_paths(&files_to_download);
 
-        for ((meeting, file), file_name) in files_to_download.iter().zip(file_paths) {
-            let task_id = format!("{}-{}", meeting.uuid, file.stable_id());
+        for (index, ((meeting, file), file_name)) in
+            files_to_download.iter().zip(file_paths).enumerate()
+        {
+            let task_id = task_id(index, meeting, file);
             if file.download_url.is_empty() {
                 if file.file_type == RecordingFileType::Summary {
                     // SUMMARYファイルはMeeting Summary APIでフォールバック取得（サイズ不明）
@@ -1139,6 +1180,21 @@ mod tests {
         }
     }
 
+    /// 会議全体の選択
+    fn meeting_sel(uuid: &str) -> Selection {
+        Selection::Meeting {
+            uuid: uuid.to_string(),
+        }
+    }
+
+    /// 個別ファイルの選択
+    fn file_sel(uuid: &str, file_id: &str) -> Selection {
+        Selection::File {
+            meeting_uuid: uuid.to_string(),
+            file_id: file_id.to_string(),
+        }
+    }
+
     fn make_file(id: &str, file_type: RecordingFileType, download_url: &str) -> RecordingFile {
         RecordingFile {
             id: id.to_string(),
@@ -1251,7 +1307,7 @@ mod tests {
             meetings: vec![meeting],
         };
 
-        let selected = vec!["uuid-1".to_string()];
+        let selected = vec![meeting_sel("uuid-1")];
         let result = RealDownloadService::resolve_selected_files(&recordings, &selected);
 
         // ミーティング全体選択ではSUMMARYファイルも含まれる
@@ -1281,8 +1337,8 @@ mod tests {
             meetings: vec![meeting],
         };
 
-        // "uuid-auto_summary" でSUMMARYファイルを個別選択
-        let selected = vec!["uuid-1-auto_summary".to_string()];
+        // (uuid-1, auto_summary) でSUMMARYファイルを個別選択
+        let selected = vec![file_sel("uuid-1", "auto_summary")];
         let result = RealDownloadService::resolve_selected_files(&recordings, &selected);
 
         assert_eq!(result.len(), 1);
@@ -1290,7 +1346,8 @@ mod tests {
         assert_eq!(result[0].1.stable_id(), "auto_summary");
     }
 
-    /// 回帰テスト: 重複選択は1件に集約され、別ミーティングの同一stable_idは両方残ること
+    /// 回帰テスト: 重複選択は1件に集約され、別ミーティングの同一stable_idは両方残ること。
+    /// 結果は録画リストの順（会議の順・ファイルの順）で、選択の並び順によらないこと
     #[test]
     fn test_resolve_selected_files_dedup_keyed_by_meeting_and_stable_id() {
         let mp4_a = make_file(
@@ -1314,26 +1371,26 @@ mod tests {
         };
 
         // ミーティング全体選択と個別選択を非隣接に混在させる（HashSet由来の任意順を模擬）
-        let selected = vec![
-            "uuid-a-file-a".to_string(),
-            "uuid-b-auto_summary".to_string(),
-            "uuid-a".to_string(),
-            "uuid-a-auto_summary".to_string(),
+        let mut selected = vec![
+            file_sel("uuid-a", "file-a"),
+            file_sel("uuid-b", "auto_summary"),
+            meeting_sel("uuid-a"),
+            file_sel("uuid-a", "auto_summary"),
         ];
-        let result = RealDownloadService::resolve_selected_files(&recordings, &selected);
-
-        let keys: Vec<(String, String)> = result
-            .iter()
-            .map(|(m, f)| (m.uuid.clone(), f.stable_id()))
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                ("uuid-a".to_string(), "file-a".to_string()),
-                ("uuid-b".to_string(), "auto_summary".to_string()),
-                ("uuid-a".to_string(), "auto_summary".to_string()),
-            ]
-        );
+        let keys = |selected: &[Selection]| -> Vec<(String, String)> {
+            RealDownloadService::resolve_selected_files(&recordings, selected)
+                .iter()
+                .map(|(m, f)| (m.uuid.clone(), f.stable_id()))
+                .collect()
+        };
+        let expected = vec![
+            ("uuid-a".to_string(), "file-a".to_string()),
+            ("uuid-a".to_string(), "auto_summary".to_string()),
+            ("uuid-b".to_string(), "auto_summary".to_string()),
+        ];
+        assert_eq!(keys(&selected), expected);
+        selected.reverse();
+        assert_eq!(keys(&selected), expected);
     }
 
     /// AI要約の保存は .part 経由で行い、既存ファイルを置き換え、一時ファイルを残さない
@@ -1549,7 +1606,9 @@ mod tests {
                 .download_files(
                     Arc::new(StaticTokenProvider::new("secret-token")),
                     &recordings,
-                    &["uuid-1".to_string()],
+                    &[Selection::Meeting {
+                        uuid: "uuid-1".to_string(),
+                    }],
                     out.path().to_str().unwrap(),
                     UiSender::new(tx),
                     DownloadControl::new(),
@@ -1617,7 +1676,9 @@ mod tests {
                 let result = service.download_files(
                     Arc::new(PanickingTokenProvider),
                     &recordings,
-                    &["uuid-1".to_string()],
+                    &[Selection::Meeting {
+                        uuid: "uuid-1".to_string(),
+                    }],
                     &out_path,
                     UiSender::new(tx),
                     DownloadControl::new(),
@@ -1709,12 +1770,13 @@ mod tests {
         assert!(checked >= 2700, "照合したケースが少なすぎます: {checked}");
     }
 
-    /// Lean のモデル（`ZvmSpec.Selection.resolve`）が計算した表との照合
+    /// Lean のモデル（`ZvmSpec.Selection.resolve`、`ZvmSpec.Selection.taskIds`）が計算した表との照合
     ///
     /// 表: `formal/vectors/selection_resolve.tsv`（`cd formal && lake exe vectors` で再生成。手で編集しない）
     ///
-    /// 結果は、順序と重複除去を含めて比べる。ファイルの識別子は空でないものだけを使う
-    /// （`id` が空でなければ `stable_id()` は `id` をそのまま返す）。
+    /// 結果は、順序と重複除去を含めて比べる。タスク ID は、解決した i 番目のファイルに `task_id(i, …)` を
+    /// 適用した結果と比べる。会議のファイルの識別子は空でないものだけを使う
+    /// （`id` が空でなければ `stable_id()` は `id` をそのまま返す。空の識別子は、選択の側にだけ現れる）。
     #[test]
     fn resolve_selected_files_matches_lean_model() {
         const TSV: &str = include_str!(concat!(
@@ -1724,13 +1786,13 @@ mod tests {
         let mut checked = 0usize;
         let mut non_empty = 0usize;
         for (i, line) in TSV.lines().enumerate() {
-            // 空の UUID や空の選択も入力にあるので、行は切り詰めない
+            // 空の UUID や空の識別子も入力にあるので、行は切り詰めない
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let line_no = i + 1;
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 3, "{line_no} 行目: 列数が不正です: {cols:?}");
+            assert_eq!(cols.len(), 4, "{line_no} 行目: 列数が不正です: {cols:?}");
             // 会議のリスト: `;` 区切り（空のリストは `_`）。1 会議は `UUID=識別子,識別子,…`
             let meetings: Vec<MeetingRecording> = if cols[0] == "_" {
                 Vec::new()
@@ -1756,11 +1818,24 @@ mod tests {
                     })
                     .collect()
             };
-            // 選択のリスト: `,` 区切り（空のリストは `_`）
-            let selected: Vec<String> = if cols[1] == "_" {
+            // 選択のリスト: `,` 区切り（空のリストは `_`）。会議全体は `M:UUID`、個別ファイルは `F:UUID=識別子`
+            let selected: Vec<Selection> = if cols[1] == "_" {
                 Vec::new()
             } else {
-                cols[1].split(',').map(str::to_string).collect()
+                cols[1]
+                    .split(',')
+                    .map(|sel| {
+                        if let Some(uuid) = sel.strip_prefix("M:") {
+                            meeting_sel(uuid)
+                        } else if let Some((uuid, file_id)) =
+                            sel.strip_prefix("F:").and_then(|rest| rest.split_once('='))
+                        {
+                            file_sel(uuid, file_id)
+                        } else {
+                            panic!("{line_no} 行目: 選択の書式が不正です: {sel:?}")
+                        }
+                    })
+                    .collect()
             };
             let recordings = RecordingSearchResponse {
                 from: "2025-01-01".to_string(),
@@ -1771,21 +1846,37 @@ mod tests {
                 next_page_token: None,
                 meetings,
             };
-            // 実装の結果を表と同じ書式（`UUID=識別子` を `;` で連結、空なら `_`）にして比べる
+            // 実装の結果を表と同じ書式（`;` で連結、空なら `_`）にして比べる
+            let join = |items: Vec<String>| {
+                if items.is_empty() {
+                    "_".to_string()
+                } else {
+                    items.join(";")
+                }
+            };
             let resolved = RealDownloadService::resolve_selected_files(&recordings, &selected);
-            let actual = if resolved.is_empty() {
-                "_".to_string()
-            } else {
+            let actual = join(
                 resolved
                     .iter()
                     .map(|(m, f)| format!("{}={}", m.uuid, f.stable_id()))
-                    .collect::<Vec<_>>()
-                    .join(";")
-            };
+                    .collect(),
+            );
             assert_eq!(
                 actual, cols[2],
                 "{line_no} 行目: 会議={:?} 選択={:?}\n  実装: {actual}\n  表  : {}",
                 cols[0], cols[1], cols[2]
+            );
+            let actual_ids = join(
+                resolved
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (m, f))| task_id(index, m, f))
+                    .collect(),
+            );
+            assert_eq!(
+                actual_ids, cols[3],
+                "{line_no} 行目（タスク ID）: 会議={:?} 選択={:?}\n  実装: {actual_ids}\n  表  : {}",
+                cols[0], cols[1], cols[3]
             );
             checked += 1;
             if cols[2] != "_" {
@@ -1799,29 +1890,31 @@ mod tests {
         );
     }
 
-    /// 項目 11: 選択キーのあいまいさ。会議の UUID に `-` が含まれると、
-    /// 選んでいない会議のファイルも解決結果に含まれる。
+    /// 項目 11（修正済み）: 選択キーのあいまいさ。同じ入力で、直した後の挙動を確かめる回帰テスト。
     ///
-    /// - Lean: `formal/ZvmSpec/Selection.lean` の `fileKey_ambiguous`・`meetingKey_ambiguous`・`resolve_not_exact`。
-    ///   UUID に `-` がなければ起きないこと（選んだものだけが対象になる）は `resolve_exact` で証明している。
-    ///   同じ入力で、2 つのファイルのタスク ID（`download_files` の `format!("{}-{}", uuid, stable_id)`）も
-    ///   同じ `a-b-c` になる（`taskIds_collide`。`add_download_task` の事前条件「task_id は一意」が破れる）。
-    /// - Rust: `resolve_selected_files`（`src/services_impl.rs:576` 付近）は、選択 `S` を会議 `m` ごとに
-    ///   「`S == m.uuid` なら全ファイル」「`S` が `m.uuid + "-"` で始まれば、残りが `stable_id()` と一致するファイル」
-    ///   と解釈する。GUI は個別ファイルのキーを `format!("{}-{}", meeting.uuid, file.stable_id())` で作る
-    ///   （`src/gui/screens/recordings.rs:215`）。区切りの `-` が UUID の中にも現れ得るので、キーから (会議, ファイル) が一意に決まらない。
-    /// - 起きること（(1)）: 会議 A（uuid `a`、ファイル id `b-c`）と会議 B（uuid `a-b`、ファイル id `c`）で、
-    ///   B のファイル `c` のキー `a-b-c` を選ぶと、A のファイル `b-c` も返る。
-    ///   （2）会議 B 全体のキー `a-b` を選ぶと、A（uuid `a`）のファイル id `b` も返る。
-    ///   関数の後半の重複除去は、キーが (uuid, stable_id) なので、別会議のファイルは取り除かれない。
-    /// - 現実に起きるか: Zoom の会議 UUID は Base64 文字列で、通常 `-` を含まないと考えられる。
-    ///   ただし、コード上その前提はどこにも書かれておらず、実際の UUID が `-` を含まないことは確かめていない。
-    ///   （含む UUID があり、その接頭辞が別の UUID と一致する場合にだけ起きる。）
-    ///
-    /// この挙動を直したら、このテストは「選んだ会議のファイルだけが返る」を期待する形に書き換える。
+    /// - 元の反例: 選択を文字列のキー（会議全体は `meeting.uuid`、個別ファイルは
+    ///   `format!("{}-{}", meeting.uuid, file.stable_id())`）で持っていて、`resolve_selected_files` は、
+    ///   キーが `UUID-` で始まれば残りを識別子として探していた。区切りの `-` が UUID の中にも現れ得るので、
+    ///   会議 A（uuid `a`、ファイル id `b-c` と `b`）と会議 B（uuid `a-b`、ファイル id `c`）で、
+    ///   B のファイル `c` だけを選ぶ（キー `a-b-c`）と A の `b-c` も対象に入り、B 全体を選ぶ（キー `a-b`）と
+    ///   A の `b` も対象に入った。同じ入力で、2 つのファイルのタスク ID（`format!("{}-{}", uuid, stable_id)`）も
+    ///   同じ `a-b-c` になった（`add_download_task` の事前条件「task_id は一意」が破れる）。
+    /// - 直した箇所: 選択を型 `Selection`（`src/services.rs`）にした（GUI の `selected_recordings`、
+    ///   `DownloadService::download_files` の引数）。`resolve_selected_files` は、録画リストを順に見て、
+    ///   会議全体の選択か、(UUID, `stable_id()`) の組の選択と一致するファイルを残す。
+    ///   タスク ID は通し番号を含む `task_id`（`{index}:{UUID}-{stable_id}`）にした。
+    /// - Lean（`formal/ZvmSpec/Selection.lean`）: 仮定なしで、対象は選んだものとちょうど一致する（`resolve_exact`）、
+    ///   タスク ID は互いに異なる（`taskIds_nodup`）。同じ入力での結果は `ex_file_only`・`ex_meeting_only`・
+    ///   `ex_taskIds_differ`。直す前の定理（削除した）: `fileKey_ambiguous`・`meetingKey_ambiguous`・
+    ///   `resolve_not_exact`・`taskIds_collide`。
     #[test]
-    fn finding_selection_key_ambiguous_reproduces() {
-        let response = |meetings: Vec<MeetingRecording>| RecordingSearchResponse {
+    fn fixed_selection_key_unambiguous() {
+        let file = |id: &str| make_file(id, RecordingFileType::MP4, "https://example.com/x");
+        let meetings = vec![
+            make_meeting("a", vec![file("b-c"), file("b")]),
+            make_meeting("a-b", vec![file("c")]),
+        ];
+        let recordings = RecordingSearchResponse {
             from: "2025-01-01".to_string(),
             to: "2025-01-31".to_string(),
             page_count: 1,
@@ -1830,38 +1923,38 @@ mod tests {
             next_page_token: None,
             meetings,
         };
-        let keys = |recordings: &RecordingSearchResponse, selected: &[&str]| {
-            let selected: Vec<String> = selected.iter().map(|s| s.to_string()).collect();
-            RealDownloadService::resolve_selected_files(recordings, &selected)
+        let keys = |selected: &[Selection]| {
+            RealDownloadService::resolve_selected_files(&recordings, selected)
                 .iter()
                 .map(|(m, f)| (m.uuid.clone(), f.stable_id()))
                 .collect::<Vec<_>>()
         };
         let pair = |u: &str, f: &str| (u.to_string(), f.to_string());
-        let file = |id: &str| make_file(id, RecordingFileType::MP4, "https://example.com/x");
 
-        // (1) 会議 B のファイル `c` を選んだキー `a-b-c` が、会議 A のファイル `b-c` にも一致する
-        let ambiguous = response(vec![
-            make_meeting("a", vec![file("b-c"), file("b")]),
-            make_meeting("a-b", vec![file("c")]),
-        ]);
-        assert_eq!(
-            keys(&ambiguous, &["a-b-c"]),
-            vec![pair("a", "b-c"), pair("a-b", "c")]
-        );
+        // (1) 会議 B のファイル `c` だけを選ぶと、対象はそのファイルだけ
+        assert_eq!(keys(&[file_sel("a-b", "c")]), vec![pair("a-b", "c")]);
 
-        // (2) 会議 B 全体を選んだキー `a-b` が、会議 A のファイル `b` にも一致する
-        assert_eq!(
-            keys(&ambiguous, &["a-b"]),
-            vec![pair("a", "b"), pair("a-b", "c")]
-        );
+        // (2) 会議 B 全体を選ぶと、対象は会議 B のファイルだけ
+        assert_eq!(keys(&[meeting_sel("a-b")]), vec![pair("a-b", "c")]);
 
-        // 対照: UUID に `-` が無ければ、選んだものだけが返る
-        let plain = response(vec![
-            make_meeting("abc", vec![file("x")]),
-            make_meeting("abd", vec![file("y")]),
-        ]);
-        assert_eq!(keys(&plain, &["abc-x"]), vec![pair("abc", "x")]);
-        assert_eq!(keys(&plain, &["abd"]), vec![pair("abd", "y")]);
+        // 個別ファイルの選択は (UUID, 識別子) の組で一致する。別の会議にある識別子を指しても、何も選ばない
+        assert_eq!(keys(&[file_sel("a", "c")]), vec![]);
+        assert_eq!(keys(&[file_sel("a-b", "b-c")]), vec![]);
+
+        // (3) A の `b-c` と B の `c` を両方選ぶと、対象は 2 つで、タスク ID は異なる
+        let both = [file_sel("a-b", "c"), file_sel("a", "b-c")];
+        let resolved = RealDownloadService::resolve_selected_files(&recordings, &both);
+        let resolved_keys: Vec<_> = resolved
+            .iter()
+            .map(|(m, f)| (m.uuid.clone(), f.stable_id()))
+            .collect();
+        assert_eq!(resolved_keys, vec![pair("a", "b-c"), pair("a-b", "c")]);
+        let ids: Vec<String> = resolved
+            .iter()
+            .enumerate()
+            .map(|(index, (m, f))| task_id(index, m, f))
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1], "タスク ID が衝突しています: {ids:?}");
     }
 }

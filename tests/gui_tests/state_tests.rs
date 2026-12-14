@@ -14,7 +14,7 @@ use zoom_video_mover_lib::gui::{
     RetryAction, UiSender, ZoomDownloaderApp, DOWNLOAD_LOG_CAPACITY,
 };
 use zoom_video_mover_lib::services::{
-    DownloadOutcome, DownloadService, MockDownloadService, RecordingService,
+    DownloadOutcome, DownloadService, MockDownloadService, RecordingService, Selection,
 };
 use zoom_video_mover_lib::RecordingSearchResponse;
 
@@ -80,7 +80,9 @@ fn app_ready_to_download(download: MockDownloadService) -> ZoomDownloaderApp {
     let mut app = ZoomDownloaderApp::new_with_services(services);
     app.set_auth_session(Some(test_session("token")));
     app.set_recordings(Some(one_recording()));
-    app.select_recording("uuid-1");
+    app.select_recording(Selection::Meeting {
+        uuid: "uuid-1".to_string(),
+    });
     app.set_output_dir("unused-by-mock");
     app.set_current_screen(AppScreen::Recordings);
     app
@@ -676,7 +678,7 @@ impl DownloadService for PanickingDownloadService {
         &self,
         _token_provider: Arc<dyn TokenProvider>,
         _recordings: &RecordingSearchResponse,
-        _selected_recordings: &[String],
+        _selected_recordings: &[Selection],
         _output_dir: &str,
         sender: UiSender,
         _control: DownloadControl,
@@ -713,7 +715,9 @@ fn st025_download_panic_reports_error_and_leaves_downloading() {
     let mut app = ZoomDownloaderApp::new_with_services(services);
     app.set_auth_session(Some(test_session("token")));
     app.set_recordings(Some(one_recording()));
-    app.select_recording("uuid-1");
+    app.select_recording(Selection::Meeting {
+        uuid: "uuid-1".to_string(),
+    });
     app.set_output_dir("unused-by-mock");
 
     app.start_download();

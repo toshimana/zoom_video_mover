@@ -1,21 +1,32 @@
 /-
-H. 選択キーの解決
+H. 選択の解決とタスク ID
 
 対象（Rust）:
-- `src/services_impl.rs` の `resolve_selected_files`
-- `src/gui/screens/recordings.rs` の選択キーの作り方
-  （会議全体 = `meeting.uuid`、個別ファイル = `format!("{}-{}", meeting.uuid, file.stable_id())`）
+- `src/services.rs` の `Selection`（録画リストの画面での選択 1 件。会議全体か、会議の中の 1 ファイル）
+- `src/services_impl.rs` の `resolve_selected_files`（選択から、ダウンロードの対象のファイルを決める）
+- `src/services_impl.rs` の `task_id`（`format!("{index}:{}-{}", meeting.uuid, file.stable_id())`）
 
 モデル化の方針:
 - 文字列は文字のリスト（`List Char`）で表す。
 - 会議は、UUID と、ファイルの識別子（`RecordingFile::stable_id()` の結果）の列で表す。
+- 選択は `Sel`（Rust の `Selection` と同じ 2 通り）で表し、そのまま `resolve` の入力にする。
+  Rust は `HashSet` に入れて引くが、引いた結果は「選択のどれかが、そのファイルを選んでいるか」なので、
+  モデルでは選択のリストに対する `any` で表す。
 - 結果は (UUID, 識別子) の列で表す。Rust は (会議, ファイル) の参照の組を返すが、重複除去のキーが
   この組なので、Rust の結果を 1 件ずつ (UUID, 識別子) に写した列と、モデルの結果が一致する。
+- 手順は Rust と同じ: 会議の順・ファイルの順に見て、選ばれているものを集め、すでに出た (UUID, 識別子) を捨てる。
+- タスク ID は、対象の列の i 番目（0 始まり）について、`i` の 10 進表記、`:`、UUID、`-`、識別子をつないだ文字列。
 
-分かったこと:
-- 会議の UUID に `-` が含まれなければ、ダウンロードの対象は、画面で選んだものとちょうど一致する（`resolve_exact`）。
-- UUID に `-` が含まれると、選んでいない会議のファイルが対象に入ることがある（`fileKey_ambiguous`、`meetingKey_ambiguous`）。
-  区切りの `-` が UUID の中にも現れ得るので、キーから (会議, ファイル) が一意に決まらない。
+分かったこと（どれも UUID や識別子についての仮定なし）:
+- ダウンロードの対象は、画面で選んだものとちょうど一致する（`resolve_exact`）。
+- 対象に同じ (UUID, 識別子) は 2 回現れない（`resolve_nodup`）。
+- 対象は、選択の並び順や重複によらない（`resolve_congr`）。
+- 対象の順序は、録画リストの順（会議の順・ファイルの順）（`resolve_sublist`）。
+- タスク ID は互いに異なる（`taskIds_nodup`）。
+
+直す前は、選択を文字列のキー（会議全体は UUID、個別ファイルは `UUID-識別子`）で持っていて、
+区切りの `-` が UUID の中にも現れ得るので、選んでいない会議のファイルが対象に入り、タスク ID も衝突した。
+同じ入力（`exMeetings`）で直った結果を、末尾の定理で確かめている。
 -/
 
 namespace ZvmSpec.Selection
@@ -29,109 +40,68 @@ structure Meeting where
   files : List Str
   deriving Repr, DecidableEq, Inhabited
 
-/-! ## 選択キー（GUI が作るもの） -/
+/-! ## 選択（Rust の `Selection`） -/
 
-/-- 会議全体の選択キー（`meeting.uuid.clone()`） -/
-def meetingKey (uuid : Str) : Str := uuid
+/-- 画面での選択 1 件: 会議全体のチェックか、個別ファイルのチェック -/
+inductive Sel where
+  /-- 会議全体（`Selection::Meeting { uuid }`） -/
+  | meeting (uuid : Str)
+  /-- 会議の中の 1 ファイル（`Selection::File { meeting_uuid, file_id }`） -/
+  | file (uuid fileId : Str)
+  deriving Repr, DecidableEq
 
-/-- 個別ファイルの選択キー（`format!("{}-{}", meeting.uuid, file.stable_id())`） -/
-def fileKey (uuid fileId : Str) : Str := uuid ++ '-' :: fileId
+/-- 1 つの選択が、会議 `u` のファイル `f` を選んでいるか（計算する版） -/
+def Sel.picks : Sel → Str → Str → Bool
+  | .meeting u', u, _ => u == u'
+  | .file u' f', u, f => u == u' && f == f'
+
+/-- 選択が意図している対象: 会議全体ならその会議の全ファイル、個別ファイルならそのファイル -/
+def Sel.wants : Sel → Str → Str → Prop
+  | .meeting u', u, _ => u = u'
+  | .file u' f', u, f => u = u' ∧ f = f'
+
+theorem Sel.picks_iff {s : Sel} {u f : Str} : s.picks u f = true ↔ s.wants u f := by
+  cases s <;> simp [Sel.picks, Sel.wants]
 
 /-! ## 解決（`resolve_selected_files`） -/
 
-/-- `str::strip_prefix`: `s` が `p` で始まれば、残りを返す -/
-def stripPrefix? : Str → Str → Option Str
-  | s, [] => some s
-  | [], _ :: _ => none
-  | c :: s, p :: ps => if c = p then stripPrefix? s ps else none
+/-- 録画リストの全ファイルを、会議の順・ファイルの順に並べた列 -/
+def allFiles (ms : List Meeting) : List (Str × Str) :=
+  ms.flatMap fun m => m.files.map fun f => (m.uuid, f)
+
+/-- 選択のどれかが、会議 `u` のファイル `f` を選んでいるか（会議全体の選択か、(u, f) の個別の選択がある） -/
+def selected (sels : List Sel) (u f : Str) : Bool :=
+  sels.any fun s => s.picks u f
 
 /--
-1 つの選択が、1 つの会議から選ぶファイル（`resolve_selected_files` の内側のループの本体）。
-選択が UUID と等しければ全ファイル、そうでなく `UUID-` で始まれば、残りが識別子と等しいファイル。
--/
-def matchesOf (sel : Str) (m : Meeting) : List (Str × Str) :=
-  if sel = m.uuid then
-    m.files.map fun f => (m.uuid, f)
-  else
-    match stripPrefix? sel (m.uuid ++ ['-']) with
-    | some rest => (m.files.filter fun f => f == rest).map fun f => (m.uuid, f)
-    | none => []
-
-/-- 重複除去の前の結果: 選択ごと、会議ごとに、順に集める -/
-def resolveRaw (ms : List Meeting) (sels : List Str) : List (Str × Str) :=
-  sels.flatMap fun sel => ms.flatMap fun m => matchesOf sel m
-
-/--
-重複除去（`result.retain(|x| seen.insert(key(x)))`）: すでに見たキーを捨て、初めてのキーを残す。
+重複除去: すでに見たキーを捨て、初めてのキーを残す（Rust の `seen.insert(...)` が false なら飛ばす）。
 `seen` はそれまでに見たキー。
 -/
 def dedupFrom (seen : List (Str × Str)) : List (Str × Str) → List (Str × Str)
   | [] => []
   | x :: xs => if seen.contains x then dedupFrom seen xs else x :: dedupFrom (x :: seen) xs
 
-/-- `resolve_selected_files`: 対象のファイルを、(UUID, 識別子) の列で返す -/
-def resolve (ms : List Meeting) (sels : List Str) : List (Str × Str) :=
-  dedupFrom [] (resolveRaw ms sels)
+/--
+`resolve_selected_files`: 会議の順・ファイルの順に見て、選ばれているものを集め、すでに出たものを捨てる。
+対象のファイルを (UUID, 識別子) の列で返す。
+-/
+def resolve (ms : List Meeting) (sels : List Sel) : List (Str × Str) :=
+  dedupFrom [] ((allFiles ms).filter fun p => selected sels p.1 p.2)
 
-/-- 1 つの選択が、会議 `uuid` のファイル `fileId` を選ぶ条件 -/
-def selects (sel uuid fileId : Str) : Prop := sel = meetingKey uuid ∨ sel = fileKey uuid fileId
+/-! ## 解決の結果の性質 -/
 
-/-! ## 解決の結果の特徴づけ（前提なし） -/
-
-theorem stripPrefix?_eq_some {s p r : Str} : stripPrefix? s p = some r ↔ s = p ++ r := by
-  induction p generalizing s with
-  | nil => simp [stripPrefix?]
-  | cons q ps ih =>
-    cases s with
-    | nil => simp [stripPrefix?]
-    | cons c s =>
-      simp only [stripPrefix?]
-      by_cases hc : c = q
-      · simp [hc, ih]
-      · simp [hc]
-
-/-- 1 つの選択と 1 つの会議について: 選ばれるのは、その会議のファイルのうち `selects` を満たすもの -/
-theorem mem_matchesOf {sel : Str} {m : Meeting} {u f : Str} :
-    (u, f) ∈ matchesOf sel m ↔ u = m.uuid ∧ f ∈ m.files ∧ selects sel m.uuid f := by
-  unfold matchesOf selects meetingKey fileKey
-  by_cases h : sel = m.uuid
-  · simp only [h, ↓reduceIte, List.mem_map, Prod.mk.injEq, true_or, and_true]
-    constructor
-    · rintro ⟨f', hf', hu, rfl⟩
-      exact ⟨hu.symm, hf'⟩
-    · rintro ⟨hu, hf⟩
-      exact ⟨f, hf, hu.symm, rfl⟩
-  · simp only [h, ↓reduceIte, false_or]
-    cases hs : stripPrefix? sel (m.uuid ++ ['-']) with
-    | none =>
-      simp only [List.not_mem_nil, false_iff]
-      rintro ⟨_, _, hsel⟩
-      have : stripPrefix? sel (m.uuid ++ ['-']) = some f := by
-        rw [stripPrefix?_eq_some, hsel]; simp
-      simp [hs] at this
-    | some rest =>
-      have hrest : sel = m.uuid ++ '-' :: rest := by
-        have := stripPrefix?_eq_some.mp hs
-        simpa using this
-      simp only [List.mem_map, List.mem_filter, beq_iff_eq, Prod.mk.injEq]
-      constructor
-      · rintro ⟨f', ⟨hf', rfl⟩, hu, rfl⟩
-        exact ⟨hu.symm, hf', hrest⟩
-      · rintro ⟨hu, hf, hsel⟩
-        have : f = rest := by
-          have := hrest.symm.trans hsel
-          simpa using this.symm
-        exact ⟨f, ⟨hf, this⟩, hu.symm, rfl⟩
-
-theorem mem_resolveRaw {ms : List Meeting} {sels : List Str} {u f : Str} :
-    (u, f) ∈ resolveRaw ms sels ↔
-      ∃ sel ∈ sels, ∃ m ∈ ms, m.uuid = u ∧ f ∈ m.files ∧ selects sel u f := by
-  simp only [resolveRaw, List.mem_flatMap, mem_matchesOf]
+theorem mem_allFiles {ms : List Meeting} {u f : Str} :
+    (u, f) ∈ allFiles ms ↔ ∃ m ∈ ms, m.uuid = u ∧ f ∈ m.files := by
+  simp only [allFiles, List.mem_flatMap, List.mem_map, Prod.mk.injEq]
   constructor
-  · rintro ⟨sel, hsel, m, hm, rfl, hf, hs⟩
-    exact ⟨sel, hsel, m, hm, rfl, hf, hs⟩
-  · rintro ⟨sel, hsel, m, hm, rfl, hf, hs⟩
-    exact ⟨sel, hsel, m, hm, rfl, hf, hs⟩
+  · rintro ⟨m, hm, f', hf', hu, rfl⟩
+    exact ⟨m, hm, hu, hf'⟩
+  · rintro ⟨m, hm, hu, hf⟩
+    exact ⟨m, hm, f, hf, hu, rfl⟩
+
+theorem selected_iff {sels : List Sel} {u f : Str} :
+    selected sels u f = true ↔ ∃ s ∈ sels, s.wants u f := by
+  simp only [selected, List.any_eq_true, Sel.picks_iff]
 
 theorem mem_dedupFrom {seen xs : List (Str × Str)} {x : Str × Str} :
     x ∈ dedupFrom seen xs ↔ x ∈ xs ∧ x ∉ seen := by
@@ -168,164 +138,197 @@ theorem dedupFrom_nodup (seen xs : List (Str × Str)) : (dedupFrom seen xs).Nodu
     · simp only [hy, ↓reduceIte, List.nodup_cons]
       exact ⟨by simp [mem_dedupFrom], ih (y :: seen)⟩
 
-/-- 結果に同じ (UUID, 識別子) は 2 回現れない -/
-theorem resolve_nodup (ms : List Meeting) (sels : List Str) : (resolve ms sels).Nodup :=
+theorem dedupFrom_sublist (seen xs : List (Str × Str)) : (dedupFrom seen xs).Sublist xs := by
+  induction xs generalizing seen with
+  | nil => simp [dedupFrom]
+  | cons y ys ih =>
+    simp only [dedupFrom]
+    split
+    · exact (ih seen).cons y
+    · exact (ih (y :: seen)).cons_cons y
+
+/-- 結果に同じ (UUID, 識別子) は 2 回現れない（仮定なし） -/
+theorem resolve_nodup (ms : List Meeting) (sels : List Sel) : (resolve ms sels).Nodup :=
   dedupFrom_nodup [] _
 
+/-- 結果の特徴づけ: (u, f) が対象になるのは、リストにあって、選ばれているとき -/
+theorem mem_resolve {ms : List Meeting} {sels : List Sel} {u f : Str} :
+    (u, f) ∈ resolve ms sels ↔ (u, f) ∈ allFiles ms ∧ selected sels u f = true := by
+  simp [resolve, mem_dedupFrom, List.mem_filter]
+
 /--
-結果の特徴づけ（前提なし）: (UUID `u`, 識別子 `f`) が対象になるのは、`u` の会議にファイル `f` があり、
-どれかの選択が `u` と等しいか、`u-f` と等しいとき。
+ダウンロードの対象は、画面で選んだものとちょうど一致する（UUID や識別子についての仮定なし）:
+(UUID `u`, 識別子 `f`) が対象になるのは、`u` の会議にファイル `f` があり、選択のどれかがそれを意図しているとき。
 -/
-theorem mem_resolve {ms : List Meeting} {sels : List Str} {u f : Str} :
+theorem resolve_exact (ms : List Meeting) (sels : List Sel) (u f : Str) :
     (u, f) ∈ resolve ms sels ↔
-      ∃ sel ∈ sels, ∃ m ∈ ms, m.uuid = u ∧ f ∈ m.files ∧ selects sel u f := by
-  simp [resolve, mem_dedupFrom, mem_resolveRaw]
+      (∃ m ∈ ms, m.uuid = u ∧ f ∈ m.files) ∧ ∃ s ∈ sels, s.wants u f := by
+  rw [mem_resolve, mem_allFiles, selected_iff]
 
-/-! ## UUID に `-` がなければ、選んだものだけが対象になる -/
+/-- `selected` は、選択のリストの要素だけで決まる -/
+theorem selected_congr {sels sels' : List Sel} (h : ∀ s, s ∈ sels ↔ s ∈ sels') (u f : Str) :
+    selected sels u f = selected sels' u f := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [selected_iff, h]
 
-/-- `-` を含まない 2 つの文字列の後ろに `-` と続きをつないだものが等しければ、前も後ろも等しい -/
-theorem split_unique {a a' b b' : Str} (ha : '-' ∉ a) (ha' : '-' ∉ a')
-    (h : a ++ '-' :: b = a' ++ '-' :: b') : a = a' ∧ b = b' := by
+/--
+対象は、選択の並び順や重複によらない: 選択のリストが要素として同じなら、結果（順序を含む）は同じ。
+Rust では、`HashSet` から作った選択の並び順が実行ごとに変わっても、対象とその順序は変わらない。
+-/
+theorem resolve_congr (ms : List Meeting) {sels sels' : List Sel}
+    (h : ∀ s, s ∈ sels ↔ s ∈ sels') : resolve ms sels = resolve ms sels' := by
+  unfold resolve
+  congr 1
+  apply List.filter_congr
+  intro p _
+  exact selected_congr h p.1 p.2
+
+/-- 対象の順序は録画リストの順: 結果は、全ファイルを会議の順・ファイルの順に並べた列の部分列 -/
+theorem resolve_sublist (ms : List Meeting) (sels : List Sel) :
+    (resolve ms sels).Sublist (allFiles ms) :=
+  (dedupFrom_sublist [] _).trans List.filter_sublist
+
+/-- すべての会議を選べば、同じ (UUID, 識別子) が 2 回ない限り、対象は全ファイル（全選択） -/
+theorem resolve_all_meetings (ms : List Meeting) (h : (allFiles ms).Nodup) :
+    resolve ms (ms.map fun m => .meeting m.uuid) = allFiles ms := by
+  have hsel : ∀ p ∈ allFiles ms, selected (ms.map fun m => .meeting m.uuid) p.1 p.2 = true := by
+    rintro ⟨u, f⟩ hp
+    obtain ⟨m, hm, rfl, _⟩ := mem_allFiles.mp hp
+    exact selected_iff.mpr ⟨.meeting m.uuid, List.mem_map.mpr ⟨m, hm, rfl⟩, rfl⟩
+  unfold resolve
+  rw [List.filter_eq_self.mpr hsel]
+  exact dedupFrom_of_nodup h (by simp)
+where
+  /-- 重複がなく、見たキーと交わらなければ、重複除去は何もしない -/
+  dedupFrom_of_nodup {seen xs : List (Str × Str)} (h : xs.Nodup) (hs : ∀ x ∈ xs, x ∉ seen) :
+      dedupFrom seen xs = xs := by
+    induction xs generalizing seen with
+    | nil => rfl
+    | cons y ys ih =>
+      rw [List.nodup_cons] at h
+      have hy : ¬ seen.contains y = true := by
+        simpa using hs y List.mem_cons_self
+      simp only [dedupFrom, hy, Bool.false_eq_true, ↓reduceIte]
+      congr 1
+      apply ih h.2
+      intro x hx hx'
+      rcases List.mem_cons.mp hx' with rfl | hx'
+      · exact h.1 hx
+      · exact hs x (List.mem_cons_of_mem _ hx) hx'
+
+/-! ## タスク ID -/
+
+/--
+タスク ID（`task_id(index, meeting, file)` = `format!("{index}:{}-{}", meeting.uuid, file.stable_id())`）。
+対象の列の `i` 番目（0 始まり）のファイル `p` = (UUID, 識別子) について作る。
+-/
+def taskId (i : Nat) (p : Str × Str) : Str :=
+  Nat.toDigits 10 i ++ ':' :: (p.1 ++ '-' :: p.2)
+
+/-- 列の先頭を `i` 番目として、順にタスク ID を作る（Rust の `enumerate()` で番号を付けるのと同じ） -/
+def taskIdsFrom : Nat → List (Str × Str) → List Str
+  | _, [] => []
+  | i, p :: ps => taskId i p :: taskIdsFrom (i + 1) ps
+
+/-- 対象の列のタスク ID（番号は 0 から） -/
+def taskIds (ps : List (Str × Str)) : List Str := taskIdsFrom 0 ps
+
+/-- 区切り文字 `c` を含まない 2 つの文字列の後ろに `c` と続きをつないだものが等しければ、前も後ろも等しい -/
+theorem split_unique {c : Char} {a a' b b' : Str} (ha : c ∉ a) (ha' : c ∉ a')
+    (h : a ++ c :: b = a' ++ c :: b') : a = a' ∧ b = b' := by
   induction a generalizing a' with
   | nil =>
     cases a' with
     | nil => simpa using h
-    | cons c t =>
+    | cons d t =>
       simp only [List.nil_append, List.cons_append, List.cons.injEq] at h
       exact absurd (by simp [← h.1]) ha'
-  | cons c t ih =>
+  | cons d t ih =>
     cases a' with
     | nil =>
       simp only [List.nil_append, List.cons_append, List.cons.injEq] at h
       exact absurd (by simp [h.1]) ha
-    | cons c' t' =>
+    | cons d' t' =>
       simp only [List.cons_append, List.cons.injEq] at h
       simp only [List.mem_cons, not_or] at ha ha'
       obtain ⟨rfl, hb⟩ := ih ha.2 ha'.2 h.2
       exact ⟨by rw [h.1], hb⟩
 
-/-- 個別ファイルのキーは、UUID に `-` がなければ、そのファイルだけを選ぶ -/
-theorem fileKey_selects_iff {u f u' f' : Str} (hu : '-' ∉ u) (hu' : '-' ∉ u') :
-    selects (fileKey u f) u' f' ↔ u' = u ∧ f' = f := by
-  unfold selects meetingKey fileKey
-  constructor
-  · rintro (h | h)
-    · exact absurd (by simp [← h]) hu'
-    · obtain ⟨h1, h2⟩ := split_unique hu hu' h
-      exact ⟨h1.symm, h2.symm⟩
-  · rintro ⟨rfl, rfl⟩
-    exact Or.inr rfl
+/-- 10 進表記は `:` を含まない（数字だけからなる） -/
+theorem colon_not_mem_toDigits (n : Nat) : ':' ∉ Nat.toDigits 10 n := by
+  intro h
+  have := Nat.isDigit_of_mem_toDigits (by decide) (by decide) h
+  revert this
+  decide
 
-/-- 会議全体のキーは、UUID に `-` がなければ、その会議のファイルだけを選ぶ -/
-theorem meetingKey_selects_iff {u u' f' : Str} (hu : '-' ∉ u) :
-    selects (meetingKey u) u' f' ↔ u' = u := by
-  unfold selects meetingKey fileKey
-  constructor
-  · rintro (h | h)
-    · exact h.symm
-    · exact absurd (by simp [h]) hu
-  · rintro rfl
-    exact Or.inl rfl
+/-- 番号が異なれば、タスク ID は異なる（UUID や識別子の中身によらない） -/
+theorem taskId_index_inj {i j : Nat} {p q : Str × Str} (h : taskId i p = taskId j q) : i = j := by
+  unfold taskId at h
+  obtain ⟨hd, _⟩ := split_unique (colon_not_mem_toDigits i) (colon_not_mem_toDigits j) h
+  have := congrArg (fun l => Nat.ofDigitChars 10 l 0) hd
+  simpa [Nat.ofDigitChars_ten_toDigits] using this
 
-/-- 画面での選択 1 件: 会議全体のチェックか、個別ファイルのチェック -/
-inductive Intent where
-  | meeting (uuid : Str)
-  | file (uuid fileId : Str)
-  deriving Repr, DecidableEq
+/-- `taskIdsFrom i ps` の要素は、どれも `i` 以上の番号で作ったもの -/
+theorem mem_taskIdsFrom {i : Nat} {ps : List (Str × Str)} {x : Str} (hx : x ∈ taskIdsFrom i ps) :
+    ∃ j p, i ≤ j ∧ x = taskId j p := by
+  induction ps generalizing i with
+  | nil => simp [taskIdsFrom] at hx
+  | cons q qs ih =>
+    simp only [taskIdsFrom, List.mem_cons] at hx
+    rcases hx with rfl | hx
+    · exact ⟨i, q, Nat.le_refl i, rfl⟩
+    · obtain ⟨j, p, hj, rfl⟩ := ih hx
+      exact ⟨j, p, Nat.le_of_succ_le hj, rfl⟩
 
-/-- 選択が指す会議の UUID -/
-def Intent.uuid : Intent → Str
-  | .meeting u => u
-  | .file u _ => u
+theorem taskIdsFrom_nodup (i : Nat) (ps : List (Str × Str)) : (taskIdsFrom i ps).Nodup := by
+  induction ps generalizing i with
+  | nil => simp [taskIdsFrom]
+  | cons q qs ih =>
+    simp only [taskIdsFrom, List.nodup_cons]
+    refine ⟨fun hmem => ?_, ih (i + 1)⟩
+    obtain ⟨j, p, hj, heq⟩ := mem_taskIdsFrom hmem
+    have := taskId_index_inj heq
+    omega
 
-/-- 選択から作るキー -/
-def Intent.key : Intent → Str
-  | .meeting u => meetingKey u
-  | .file u f => fileKey u f
-
-/-- 選択が意図している対象: 会議全体ならその会議の全ファイル、個別ファイルならそのファイル -/
-def Intent.wants : Intent → Str → Str → Prop
-  | .meeting u', u, _ => u = u'
-  | .file u' f', u, f => u = u' ∧ f = f'
-
-theorem key_selects_iff {i : Intent} {u f : Str} (hi : '-' ∉ i.uuid) (hu : '-' ∉ u) :
-    selects i.key u f ↔ i.wants u f := by
-  cases i with
-  | meeting u' => exact meetingKey_selects_iff hi
-  | file u' f' => exact fileKey_selects_iff hi hu
+theorem length_taskIdsFrom (i : Nat) (ps : List (Str × Str)) :
+    (taskIdsFrom i ps).length = ps.length := by
+  induction ps generalizing i with
+  | nil => rfl
+  | cons q qs ih => simp [taskIdsFrom, ih]
 
 /--
-会議の UUID がどれも `-` を含まなければ、ダウンロードの対象は、画面で選んだものとちょうど一致する:
-(UUID `u`, 識別子 `f`) が対象になるのは、`u` の会議にファイル `f` があり、選択のどれかがそれを意図しているとき。
--/
-theorem resolve_exact (ms : List Meeting) (intents : List Intent)
-    (hms : ∀ m ∈ ms, '-' ∉ m.uuid) (hin : ∀ i ∈ intents, '-' ∉ i.uuid) (u f : Str) :
-    (u, f) ∈ resolve ms (intents.map Intent.key) ↔
-      (∃ m ∈ ms, m.uuid = u ∧ f ∈ m.files) ∧ ∃ i ∈ intents, i.wants u f := by
-  rw [mem_resolve]
-  constructor
-  · rintro ⟨sel, hsel, m, hm, rfl, hf, hs⟩
-    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hsel
-    exact ⟨⟨m, hm, rfl, hf⟩, i, hi, (key_selects_iff (hin i hi) (hms m hm)).mp hs⟩
-  · rintro ⟨⟨m, hm, rfl, hf⟩, i, hi, hw⟩
-    exact ⟨i.key, List.mem_map.mpr ⟨i, hi, rfl⟩, m, hm, rfl, hf,
-      (key_selects_iff (hin i hi) (hms m hm)).mpr hw⟩
-
-/-! ## タスク ID の一意性 -/
-
-/--
-ダウンロードのタスク ID（`download_files` の `format!("{}-{}", meeting.uuid, file.stable_id())`）。
-個別ファイルの選択キーと同じ形。
--/
-def taskId (p : Str × Str) : Str := fileKey p.1 p.2
-
-/--
-会議の UUID がどれも `-` を含まなければ、対象のファイルのタスク ID は互いに異なる。
+対象のファイルのタスク ID は互いに異なる（UUID や識別子についての仮定なし）。
 `DownloadComponent::add_download_task` の事前条件「task_id は一意である」と、
-`BatchTracker` がタスク ID をキーにして集計することの前提にあたる。選択の中身には依らない。
+`BatchTracker` がタスク ID をキーにして集計することの前提にあたる。
 -/
-theorem taskIds_nodup (ms : List Meeting) (sels : List Str) (hms : ∀ m ∈ ms, '-' ∉ m.uuid) :
-    ((resolve ms sels).map taskId).Nodup := by
-  have hdash : ∀ p ∈ resolve ms sels, '-' ∉ p.1 := by
-    rintro ⟨u, f⟩ hp
-    obtain ⟨_, _, m, hm, rfl, _, _⟩ := mem_resolve.mp hp
-    exact hms m hm
-  rw [List.Nodup, List.pairwise_map]
-  refine List.Pairwise.imp_of_mem ?_ (resolve_nodup ms sels)
-  rintro ⟨u, f⟩ ⟨u', f'⟩ hp hp' hne heq
-  obtain ⟨rfl, rfl⟩ := split_unique (hdash _ hp) (hdash _ hp') heq
-  exact hne rfl
+theorem taskIds_nodup (ms : List Meeting) (sels : List Sel) : (taskIds (resolve ms sels)).Nodup :=
+  taskIdsFrom_nodup 0 _
 
-/-! ## 反例: UUID に `-` が含まれる場合 -/
+/-- タスク ID は、対象のファイル 1 件に 1 つ -/
+theorem length_taskIds (ps : List (Str × Str)) : (taskIds ps).length = ps.length :=
+  length_taskIdsFrom 0 ps
+
+/-! ## 直す前の反例の入力で、直った結果 -/
 
 /-- 会議 A（UUID `a`、ファイル `b-c` と `b`）と、会議 B（UUID `a-b`、ファイル `c`） -/
 def exMeetings : List Meeting :=
   [ { uuid := ['a'], files := [['b', '-', 'c'], ['b']] },
     { uuid := ['a', '-', 'b'], files := [['c']] } ]
 
-/-- 会議 B のファイル `c` だけを選ぶと（キーは `a-b-c`）、会議 A のファイル `b-c` も対象になる -/
-theorem fileKey_ambiguous :
-    resolve exMeetings [(Intent.file ['a', '-', 'b'] ['c']).key] =
-      [(['a'], ['b', '-', 'c']), (['a', '-', 'b'], ['c'])] := by
+/-- 会議 B のファイル `c` だけを選ぶと、対象はそのファイルだけ（直す前は、会議 A の `b-c` も入った） -/
+theorem ex_file_only :
+    resolve exMeetings [.file ['a', '-', 'b'] ['c']] = [(['a', '-', 'b'], ['c'])] := by
   decide
 
-/-- 会議 B 全体を選ぶと（キーは `a-b`）、会議 A のファイル `b` も対象になる -/
-theorem meetingKey_ambiguous :
-    resolve exMeetings [(Intent.meeting ['a', '-', 'b']).key] =
-      [(['a'], ['b']), (['a', '-', 'b'], ['c'])] := by
+/-- 会議 B 全体を選ぶと、対象は会議 B のファイルだけ（直す前は、会議 A の `b` も入った） -/
+theorem ex_meeting_only :
+    resolve exMeetings [.meeting ['a', '-', 'b']] = [(['a', '-', 'b'], ['c'])] := by
   decide
 
-/-- したがって、`resolve_exact` の前提（UUID に `-` がない）は外せない -/
-theorem resolve_not_exact :
-    ∃ (ms : List Meeting) (intents : List Intent) (u f : Str),
-      (u, f) ∈ resolve ms (intents.map Intent.key) ∧ ¬ ∃ i ∈ intents, i.wants u f := by
-  refine ⟨exMeetings, [.file ['a', '-', 'b'] ['c']], ['a'], ['b', '-', 'c'], by decide, ?_⟩
-  simp [Intent.wants]
-
-/-- 同じ入力で、対象の 2 つのファイルのタスク ID が同じ（`a-b-c`）になる。`taskIds_nodup` の前提も外せない -/
-theorem taskIds_collide :
-    (resolve exMeetings [(Intent.file ['a', '-', 'b'] ['c']).key]).map taskId =
-      [['a', '-', 'b', '-', 'c'], ['a', '-', 'b', '-', 'c']] := by
+/-- 会議 A の `b-c` と会議 B の `c` を両方選ぶと、2 つのタスク ID は異なる（直す前は、どちらも `a-b-c` だった） -/
+theorem ex_taskIds_differ :
+    taskIds (resolve exMeetings [.file ['a', '-', 'b'] ['c'], .file ['a'] ['b', '-', 'c']]) =
+      [['0', ':', 'a', '-', 'b', '-', 'c'], ['1', ':', 'a', '-', 'b', '-', 'c']] := by
   decide
 
 end ZvmSpec.Selection

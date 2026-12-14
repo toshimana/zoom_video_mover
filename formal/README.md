@@ -16,7 +16,7 @@
 ### 確かめられること
 
 - モデルについての定理は、Lean が検査した証明。未完成の証明（`sorry`）、コンパイラの計算結果を信頼する証明（`native_decide`）、独自の公理は使っていない（「公理の監査」を参照）。
-- モデルと実装の一致は、照合テストが調べた入力（11 表、計 63,251 行）の範囲で確かめている。
+- モデルと実装の一致は、照合テストが調べた入力（11 表、計 63,292 行）の範囲で確かめている。
 - 実装が満たしていない性質は、Lean の定理（反例）と、同じ入力で実装でも起きることを確かめる Rust のテストの両方で記録している（「見つかった反例」を参照）。
 
 ### 確かめられないこと（限界）
@@ -28,7 +28,6 @@
   - `run_task` のリトライループ（`Control.runTask`）と、`send_with_retry` の試行回数（`Control.sendWithRetry`）
   - `get_valid_token` の更新判定（`Auth.shouldRefresh`）
   - `exchange_code_for_token` の state の扱い（`Auth.exchange`）。項目 5 の回帰テストが、「交換の失敗 → 同じフローでやり直し → 成功 → もう一度は失敗」の経路だけを確かめている
-  - タスク ID の作り方（`Selection.taskId`）
 - 時刻: 実装（`AuthToken::is_valid` など）は現在時刻を内部で読む。そのため `auth_time.tsv` の入力は、結果が変わる境目から 500 ミリ秒離した値と、時間が経っても結果が変わらない側の境目（トークンの残り秒数が同じになる区間の右端と、その 1 ミリ秒手前。0 と -1 を含む）だけにしてある。境目のすぐ上（1・1001 ミリ秒など）は表では確かめられない。時刻の単位は、モデルがミリ秒、実装がナノ秒で、1 ミリ秒未満の差はモデルにない。
 - 浮動小数点: 進捗率は、Lean では (分子, 分母) の整数の組で表す。照合テストは、表の分子 ÷ 分母を f64 で計算して f32 にした値と、実装の戻り値を比べる。
 - 数の範囲: u64 / usize の溢れ（D）と、chrono が表せる日付の範囲の端（C）は扱わない。
@@ -71,7 +70,7 @@ formal/
 │   ├── Findings.lean     # E   反例（現状の実装で破れる性質）
 │   ├── Paths.lean        # F   ファイル名とパス
 │   ├── Auth.lean         # G   トークンの有効性と認証フロー
-│   ├── Selection.lean    # H   選択キーの解決
+│   ├── Selection.lean    # H   選択の解決とタスク ID
 │   └── Audit.lean        # 公理の監査（ビルドのときに実行される）
 ├── Vectors.lean          # 表を書き出す実行ファイル（lake exe vectors）
 └── vectors/*.tsv         # 書き出した表（コミットする。改行は LF 固定。手で編集しない）
@@ -258,20 +257,23 @@ formal/
 
 「見つかった反例」の 4・5 は直した。反例の定理は削除し、上の `valid_iff_remaining_pos`・`retry_after_failed_exchange_succeeds` などに置き換えた。
 
-### H. 選択キーの解決（`Selection.lean`）
+### H. 選択の解決とタスク ID（`Selection.lean`）
 
-- 実装: `src/services_impl.rs` の `resolve_selected_files` と、`download_files` のタスク ID（`format!("{}-{}", meeting.uuid, file.stable_id())`）。`src/gui/screens/recordings.rs` の選択キーの作り方（会議全体は UUID、個別ファイルは `UUID-識別子`）
-- モデル: `resolve`、`meetingKey`、`fileKey`、`taskId`。会議は、UUID と、ファイルの識別子の列で表す
-- 表と照合テスト: `selection_resolve.tsv` ↔ `src/services_impl.rs` の `resolve_selected_files_matches_lean_model`
+- 実装: `src/services.rs` の `Selection`（録画リストの画面での選択 1 件。会議全体か、会議の中の 1 ファイル）、`src/services_impl.rs` の `resolve_selected_files` と `task_id`（`format!("{index}:{}-{}", meeting.uuid, file.stable_id())`）
+- モデル: `Sel`、`resolve`、`taskId`、`taskIds`。会議は、UUID と、ファイルの識別子の列で表す。手順は実装と同じ（会議の順・ファイルの順に見て、選ばれているものを集め、すでに出た (UUID, 識別子) を捨てる）
+- 表と照合テスト: `selection_resolve.tsv` ↔ `src/services_impl.rs` の `resolve_selected_files_matches_lean_model`（対象の列と、タスク ID の列）
 
 | 定理 | 内容 | 仮定 |
 |---|---|---|
 | `resolve_nodup` | 結果に同じ (UUID, 識別子) は 2 回現れない | なし |
-| `mem_resolve` | (UUID `u`, 識別子 `f`) が対象になるのは、`u` の会議にファイル `f` があり、どれかの選択が `u` と等しいか `u-f` と等しいとき、かつそのときに限る | なし |
-| `resolve_exact` | ダウンロードの対象は、画面で選んだものとちょうど一致する | 会議の UUID がどれも `-` を含まない |
-| `taskIds_nodup` | 対象のファイルのタスク ID は互いに異なる（`add_download_task` の事前条件「task_id は一意」） | 会議の UUID がどれも `-` を含まない |
+| `resolve_exact` | ダウンロードの対象は、画面で選んだものとちょうど一致する（(UUID `u`, 識別子 `f`) が対象になるのは、`u` の会議にファイル `f` があり、選択のどれかがそれを意図しているとき、かつそのときに限る） | なし |
+| `resolve_congr` | 対象は、選択の並び順や重複によらない（選択のリストが要素として同じなら、結果は順序を含めて同じ） | なし |
+| `resolve_sublist` | 対象の順序は録画リストの順（全ファイルを会議の順・ファイルの順に並べた列の部分列） | なし |
+| `resolve_all_meetings` | すべての会議を選べば、対象は全ファイル | リストに同じ (UUID, 識別子) が 2 回ない |
+| `taskId_index_inj` | タスク ID が等しければ、通し番号も等しい（UUID や識別子の中身によらない） | なし |
+| `taskIds_nodup` | 対象のファイルのタスク ID は互いに異なる（`add_download_task` の事前条件「task_id は一意」） | なし |
 
-反例は `fileKey_ambiguous`、`meetingKey_ambiguous`、`resolve_not_exact`、`taskIds_collide`（「見つかった反例」の 11）。
+「見つかった反例」の 11 は直した。反例の定理は削除し、同じ入力で直った結果を示す定理（`ex_file_only`、`ex_meeting_only`、`ex_taskIds_differ`）に置き換えた。
 
 ## 照合用の表と照合テスト
 
@@ -289,7 +291,7 @@ formal/
 | `sanitize_filename.tsv` | 18,203 | 短い文字列の全列挙、予約名とその変形、200 バイトの境界付近、擬似乱数（禁止文字・Unicode の空白と制御文字・アクセント付き文字を含む） | `tests/lean_conformance.rs` の `sanitize_filename_matches_lean_model` |
 | `unique_file_paths.tsv` | 1,388 | 反例の入力の全順列、同じ基本パスになる組、大文字・小文字だけが違う組、ファイル種別と拡張子の全種類、擬似乱数 | `tests/lean_conformance.rs` の `generate_unique_file_paths_matches_lean_model` |
 | `auth_time.tsv` | 58 | 期限・作成時刻と現在時刻の差（境目から 500 ミリ秒離した値と、トークンの残り秒数が同じになる区間の右端・その 1 ミリ秒手前） | `tests/lean_conformance.rs` の `auth_time_checks_match_lean_model` |
-| `selection_resolve.tsv` | 3,039 | 手で選んだ 39 件（反例、重複、空、`-` を含む識別子）と、擬似乱数 3,000 件 | `src/services_impl.rs` の `resolve_selected_files_matches_lean_model` |
+| `selection_resolve.tsv` | 3,066 | 手で選んだ 66 件（直す前の反例の入力、選択の重複と順序だけが違う組、同じ会議が 2 回出るリスト、空の UUID・識別子、`-` を含む UUID と識別子、存在しない会議・ファイルを指す選択）と、擬似乱数 3,000 件。対象の列と、タスク ID の列を持つ | `src/services_impl.rs` の `resolve_selected_files_matches_lean_model` |
 
 `tests/gui_tests/` のテストは `test-support` フィーチャが必要なので、`--all-features` を付けて実行する。
 
@@ -339,7 +341,7 @@ formal/
 | 8 | Client Secret が空の設定を読み込むと、資格情報が揃っていないのに `config_loaded = true` になる | `Findings.config_loaded_without_credentials` | `src/gui/config_io.rs` の `finding_config_loaded_without_credentials_reproduces` |
 | 9 | 認証していないのに、リトライで録画リストの画面になる | `Findings.recordings_without_session_reachable` | `tests/lean_findings.rs` の `finding_retry_fetch_without_session_shows_recordings_reproduces` |
 | 10 | 【修正済み】設定値の前提の欠落: (a) `requests_per_second = 0` でパニックする、(b) `concurrent_downloads = 0` でワーカーが 0 になり、何も処理されない。どちらも、設定の作り方の上では到達しなかった。直し方: `requests_per_second`・`burst_size` を `NonZeroU32`、`concurrent_downloads` を `NonZeroUsize` にする（0 を値として作れない） | なし（コードを読んで見つけたもの） | なし（0 を入れる再現テスト 2 件は、コンパイルできなくなるので削除した） |
-| 11 | 選択キー `UUID-識別子` があいまい。会議の UUID に `-` が含まれると、選んでいない会議のファイルが対象に入り、タスク ID も衝突する。Zoom の UUID が `-` を含まないかどうかは未確認 | `Selection.fileKey_ambiguous`、`Selection.meetingKey_ambiguous`、`Selection.taskIds_collide` | `src/services_impl.rs` の `finding_selection_key_ambiguous_reproduces` |
+| 11 | 【修正済み】選択キー `UUID-識別子` があいまい。会議の UUID に `-` が含まれると、選んでいない会議のファイルが対象に入り、タスク ID も衝突する。Zoom の UUID が `-` を含まないかどうかは未確認。直し方: 選択を型（`Selection`）で持ち、録画リストの順に走査して選ばれているものを残す。タスク ID に通し番号を含める | `Selection.resolve_exact`、`Selection.taskIds_nodup`（どちらも仮定なし）、`Selection.ex_file_only`、`Selection.ex_meeting_only`、`Selection.ex_taskIds_differ` | `src/services_impl.rs` の `fixed_selection_key_unambiguous` |
 
 このほかに、「認証開始」は結果が届くまで何度でも押せて、認証 URL の生成が同時に 2 つ動く（`Findings.double_auth_url_reachable`）。専用の再現テストはないが、`app_trace.tsv` の 3 本目の列がこの操作で、照合テストが実物のボタンで再生している。6・7・8・9 の操作の列も、`app_trace.tsv` の先頭の 6 本に入っている。
 

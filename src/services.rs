@@ -86,12 +86,33 @@ pub enum DownloadOutcome {
     Cancelled(Vec<String>),
 }
 
+/// 録画リストの画面での選択 1 件
+///
+/// 選択は (会議, ファイル) を区切り文字でつないだ文字列ではなく、この型で持つ。
+/// 文字列のキーは、区切りの `-` が UUID の中にも現れ得るので、(会議, ファイル) が一意に決まらなかった
+/// （`formal/ZvmSpec/Selection.lean`）。
+///
+/// # 不変条件
+/// - 会議の UUID と、ファイルの識別子は、別々の値として持つ（どちらにどんな文字が含まれても、指す対象は一意）
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Selection {
+    /// 会議全体（その会議の全ファイル）
+    Meeting { uuid: String },
+    /// 会議の中の 1 ファイル（`file_id` は `RecordingFile::stable_id()`）
+    File {
+        meeting_uuid: String,
+        file_id: String,
+    },
+}
+
 /// ファイルダウンロードを担当するサービス
 #[cfg_attr(feature = "test-support", automock)]
 pub trait DownloadService: Send + Sync + 'static {
     /// 選択された録画をダウンロードする（呼び出し元スレッドをブロックする）
     ///
     /// # 事後条件
+    /// - 対象は、recordings の会議の順・会議の中のファイルの順に、選ばれているファイルを並べたもの
+    ///   （同じ (UUID, `stable_id()`) は 1 回だけ）。selected_recordings の並び順と重複には依らない
     /// - 進捗は sender に `AppMessage::DownloadProgress` として送られる
     /// - control.pause()/resume()/cancel() に従う。キャンセル時は Ok(Cancelled) を返す
     /// - バッチ終了メッセージ（DownloadComplete 等）は送らない（呼び出し側が戻り値から送る）
@@ -99,7 +120,7 @@ pub trait DownloadService: Send + Sync + 'static {
         &self,
         token_provider: Arc<dyn TokenProvider>,
         recordings: &RecordingSearchResponse,
-        selected_recordings: &[String],
+        selected_recordings: &[Selection],
         output_dir: &str,
         sender: UiSender,
         control: DownloadControl,

@@ -19,7 +19,9 @@ use zoom_video_mover_lib::components::auth::TokenProvider;
 use zoom_video_mover_lib::components::download::DownloadControl;
 use zoom_video_mover_lib::errors::AppResult;
 use zoom_video_mover_lib::messages::{AppMessage, DownloadProgressEvent, UiSender};
-use zoom_video_mover_lib::services::{DownloadOutcome, DownloadService, RecordingService};
+use zoom_video_mover_lib::services::{
+    DownloadOutcome, DownloadService, RecordingService, Selection,
+};
 use zoom_video_mover_lib::services_impl::{
     RealDownloadService, RealRecordingService, ServiceRuntime,
 };
@@ -369,7 +371,9 @@ fn download_fetches_ai_summary_via_meeting_summary_api() {
         .download_files(
             Arc::new(FixedToken),
             &summary_only_recordings(),
-            &["sum-uuid".to_string()],
+            &[Selection::Meeting {
+                uuid: "sum-uuid".to_string(),
+            }],
             out.path().to_str().unwrap(),
             UiSender::new(tx),
             DownloadControl::new(),
@@ -412,7 +416,9 @@ fn download_reports_missing_scope_for_ai_summary_fallback() {
         .download_files(
             Arc::new(FixedToken),
             &summary_only_recordings(),
-            &["sum-uuid".to_string()],
+            &[Selection::Meeting {
+                uuid: "sum-uuid".to_string(),
+            }],
             out.path().to_str().unwrap(),
             UiSender::new(tx),
             DownloadControl::new(),

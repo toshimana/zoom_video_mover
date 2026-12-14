@@ -560,7 +560,14 @@
   - 表 `auth_time.tsv` に、時間が経っても結果が変わらない側の境目（-1・0・999・1000・299000・299999・300000 ミリ秒）を足した（44 行 → 58 行）。境目のすぐ上（1・1001 ミリ秒など）は、実装が現在時刻を自分で読むので表に入れられない
   - 確認: `lake build --wfail`、監査（公理は 3 つだけ）、禁止語 0 件、表の再生成で変わったのは `auth_time.tsv` だけ。`cargo fmt`・`clippy`（全機能と機能なし）、`cargo test`（全機能 277、機能なし 167、失敗 0）。修正を外すと、項目 4 は照合テストと回帰テストが、項目 5 は回帰テスト 2 件が失敗する
   - Property 6（`tests/property_tests_extended.rs`）は、期限切れと秒未満の端数を含むように広げたが、実時計を読むので期限の前後 5 秒は生成しない。元の反例（期限まで 1 秒未満）は検出しない（回帰テストと Lean の定理で扱う）
-- [ ] Phase 2: H（項目 11。`Selection` 型、`Selection.lean`、表）と、項目 10（`NonZero`）
+- [x] Phase 2: H（項目 11。`Selection` 型、`Selection.lean`、表）と、項目 10（`NonZero`）
+  - 10: `requests_per_second`・`burst_size` を `NonZeroU32`、`concurrent_downloads` を `NonZeroUsize` にした。0 を入れる再現テスト 2 件は、コンパイルできなくなるので削除した（`087f5b3`）
+  - 11: 選択を型（`services::Selection`）にし、`resolve_selected_files` を「録画リストの順に走査して、選ばれているものを残す」形にした。タスク ID は `{通し番号}:{UUID}-{stable_id}`（`task_id`）。Lean は、UUID についての仮定なしで `resolve_exact`・`taskIds_nodup`、選択の順序によらないこと（`resolve_congr`）、順序は録画リストの順（`resolve_sublist`）
+  - 表 `selection_resolve.tsv`: 選択を型つきの表記（`M:UUID`、`F:UUID=識別子`）にし、タスク ID の列を足した（3,039 行 → 3,066 行）。照合テストはタスク ID も比べる（タスク ID は「表のないモデル」ではなくなった）
+  - 利用者から見える変化: ダウンロードの順序が、選択の内部的な列挙順から、録画リストの表示順になる
+  - 確認: `lake build --wfail`、監査（公理は 3 つだけ）、禁止語 0 件、表の再生成で変わったのは `selection_resolve.tsv` だけ。`cargo fmt`・`clippy`（全機能と機能なし）、`cargo test`（全機能 275、機能なし 166、失敗 0。項目 10 の再現テスト 2 件を削除した分だけ減った）。タスク ID から通し番号を外すと、回帰テストと照合テストが失敗する
+  - 計画との差: タスク ID の形式に依存するコードがないことを検索で確かめたうえで、計画どおり通し番号を含める形にした（保存先のパスをタスク ID にする案は採らなかった。タスクを見分けるものと、保存先を、別のものとして保つため）
+  - 気づいた点（対象外）: 選択数の表示（「Selected: N items」）は選択の件数で、会議全体とその中のファイルを両方選ぶと、同じファイルを重ねて数える（前からの挙動）
 - [ ] Phase 3: F（項目 1・2・3。`lib.rs`、`Paths.lean`、表 `sanitize`・`unique_file_paths`）
 - [ ] Phase 4: E（項目 6〜9 と 2 回押し。Lean のモデルの作り直し、`src/gui/` の作り替え、テストの修正）
 - [ ] Phase 5: 文書（`formal/README.md`、テスト戦略、開発ガイド、トレーサビリティ、要件文書の該当箇所）

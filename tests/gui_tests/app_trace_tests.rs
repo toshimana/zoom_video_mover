@@ -29,7 +29,8 @@ use zoom_video_mover_lib::gui::{
     AppMessage, AppScreen, DownloadProgressEvent, RetryAction, UiSender, ZoomDownloaderApp,
 };
 use zoom_video_mover_lib::services::{
-    AuthService, BrowserLauncher, ConfigService, DownloadOutcome, DownloadService, RecordingService,
+    AuthService, BrowserLauncher, ConfigService, DownloadOutcome, DownloadService,
+    RecordingService, Selection,
 };
 use zoom_video_mover_lib::services_impl::AppServices;
 use zoom_video_mover_lib::Config;
@@ -784,7 +785,7 @@ impl DownloadService for TraceDownload {
         &self,
         _token_provider: Arc<dyn TokenProvider>,
         _recordings: &RecordingSearchResponse,
-        _selected_recordings: &[String],
+        _selected_recordings: &[Selection],
         _output_dir: &str,
         sender: UiSender,
         control: DownloadControl,

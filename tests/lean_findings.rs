@@ -6,7 +6,7 @@
 //!   名前を `fixed_...` にする（直した後の回帰テスト）。
 //! - 非公開の関数に触れる項目（11・8）は、該当モジュールの `#[cfg(test)]` 内にある
 //!   （`src/services_impl.rs`、`src/gui/config_io.rs`）。
-//! - 直した項目: 4・5（回帰テストは `fixed_...`）、10（型で直したので、テストはない）
+//! - 直した項目: 4・5・11（回帰テストは `fixed_...`）、10（型で直したので、テストはない）
 //!
 //! # 項目と置き場所
 //! 1〜4: このファイル（`sanitize_filename`・`generate_unique_file_paths`・`AuthToken`）
@@ -15,9 +15,9 @@
 //! 8: `src/gui/config_io.rs`（`finding_config_loaded_without_credentials_reproduces`）
 //! 10: テストなし。`requests_per_second`・`burst_size` を `NonZeroU32`、`concurrent_downloads` を `NonZeroUsize` に
 //!     したので、0 の値を作れない（0 を入れる再現テスト 2 件は、コンパイルできなくなるので削除した）
-//! 11: `src/services_impl.rs`（`finding_selection_key_ambiguous_reproduces`）
+//! 11: `src/services_impl.rs`（`fixed_selection_key_unambiguous`）
 //!
-//! 再現しなかった項目はない。直した項目（4・5・10）以外は、現在の挙動の assert が成功する。
+//! 再現しなかった項目はない。直した項目（4・5・10・11）以外は、現在の挙動の assert が成功する。
 
 use chrono::{Duration as ChronoDuration, Utc};
 use zoom_video_mover_lib::components::api::{MeetingRecording, RecordingFile, RecordingFileType};
@@ -398,7 +398,7 @@ mod gui {
     };
     use zoom_video_mover_lib::services::{
         DownloadOutcome, DownloadService, MockAuthService, MockBrowserLauncher, MockConfigService,
-        MockRecordingService,
+        MockRecordingService, Selection,
     };
     use zoom_video_mover_lib::services_impl::AppServices;
     use zoom_video_mover_lib::RecordingSearchResponse;
@@ -417,7 +417,7 @@ mod gui {
             &self,
             _token_provider: Arc<dyn TokenProvider>,
             _recordings: &RecordingSearchResponse,
-            _selected_recordings: &[String],
+            _selected_recordings: &[Selection],
             _output_dir: &str,
             _sender: UiSender,
             _control: DownloadControl,
@@ -535,7 +535,9 @@ mod gui {
         let mut app = ZoomDownloaderApp::new_with_services(services_with(download));
         app.set_auth_session(Some(session()));
         app.set_recordings(Some(one_recording()));
-        app.select_recording("uuid-1");
+        app.select_recording(Selection::Meeting {
+            uuid: "uuid-1".to_string(),
+        });
         app.set_output_dir("unused-by-mock");
         app.set_current_screen(AppScreen::Recordings);
 

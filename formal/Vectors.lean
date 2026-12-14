@@ -623,49 +623,74 @@ def joinOr (sep : String) (xs : List String) : String :=
 def meetingStr (m : Meeting) : String :=
   String.ofList m.uuid ++ "=" ++ ",".intercalate (m.files.map String.ofList)
 
-/-- 1 回の呼び出し: 会議のリスト、選択のリスト、期待する結果（`resolve`） -/
-def selectionLine (c : List Meeting × List (List Char)) : String :=
-  tab [joinOr ";" (c.1.map meetingStr), joinOr "," (c.2.map String.ofList),
-       joinOr ";" ((resolve c.1 c.2).map fun (u, f) => String.ofList u ++ "=" ++ String.ofList f)]
+/-- 選択 1 件: 会議全体は `M:UUID`、個別ファイルは `F:UUID=識別子` -/
+def selStr : Sel → String
+  | .meeting u => "M:" ++ String.ofList u
+  | .file u f => "F:" ++ String.ofList u ++ "=" ++ String.ofList f
 
-/-- (a) 手で選んだ入力: Lean の反例、重複除去、空の入力、`-` を含む識別子 -/
-def selectionFixed : List (List Meeting × List (List Char)) :=
-  let sels (xs : List String) : List (List Char) := xs.map String.toList
+/-- 1 回の呼び出し: 会議のリスト、選択のリスト、期待する結果（`resolve`）、期待するタスク ID（`taskIds`） -/
+def selectionLine (c : List Meeting × List Sel) : String :=
+  let r := resolve c.1 c.2
+  tab [joinOr ";" (c.1.map meetingStr), joinOr "," (c.2.map selStr),
+       joinOr ";" (r.map fun (u, f) => String.ofList u ++ "=" ++ String.ofList f),
+       joinOr ";" ((taskIds r).map String.ofList)]
+
+/-- (a) 手で選んだ入力: 直す前の反例の入力、重複と順序、存在しない対象、空の UUID・識別子、`-` を含む UUID と識別子 -/
+def selectionFixed : List (List Meeting × List Sel) :=
+  let M (u : String) : Sel := .meeting u.toList
+  let F (u f : String) : Sel := .file u.toList f.toList
   let plain := [mkMeeting "abc" ["x"], mkMeeting "abd" ["y"]]
   let one := [mkMeeting "m" ["x", "y", "z"]]
   let summaries := [mkMeeting "m" ["auto_summary"], mkMeeting "n" ["auto_summary"]]
-  [ -- `Selection.exMeetings`（UUID に `-` がある）
-    (exMeetings, sels ["a-b-c"]), (exMeetings, sels ["a-b"]), (exMeetings, sels ["a"]),
-    (exMeetings, sels ["a-b-c", "a-b"]), (exMeetings, sels ["a-b", "a-b-c"]),
-    (exMeetings, sels ["a", "a-b"]), (exMeetings, sels ["a-b", "a"]),
-    (exMeetings, sels ["a-b-c", "a-b-c"]), (exMeetings, sels ["a-"]), (exMeetings, sels ["a-b-"]),
-    (exMeetings, sels ["a-c"]), (exMeetings, sels []), ([], sels ["a"]), ([], sels []),
+  [ -- `Selection.exMeetings`（直す前の反例の入力。UUID に `-` がある）
+    (exMeetings, [F "a-b" "c"]), (exMeetings, [M "a-b"]), (exMeetings, [M "a"]),
+    (exMeetings, [F "a" "b-c"]), (exMeetings, [F "a" "b"]),
+    (exMeetings, [F "a-b" "c", F "a" "b-c"]), (exMeetings, [F "a" "b-c", F "a-b" "c"]),
+    (exMeetings, [F "a-b" "c", M "a-b"]), (exMeetings, [M "a-b", F "a-b" "c"]),
+    (exMeetings, [M "a", M "a-b"]), (exMeetings, [M "a-b", M "a"]),
+    (exMeetings, [F "a-b" "c", F "a-b" "c"]), (exMeetings, [M "a-b", M "a-b", M "a-b"]),
+    (exMeetings, [F "a" "b", M "a", F "a" "b-c"]), (exMeetings, [F "a" "b-c", M "a", F "a" "b"]),
+    -- 存在しない会議・ファイルを指す選択
+    (exMeetings, [F "a-b" "b-c"]), (exMeetings, [F "a" "c"]), (exMeetings, [M "a-"]),
+    (exMeetings, [F "a-" "b-c"]), (exMeetings, [F "a-b-c" ""]), (exMeetings, [M "z", F "z" "c"]),
+    (exMeetings, [M "z", F "a-b" "c"]),
+    (exMeetings, []), ([], [M "a"]), ([], [F "a" "b"]), ([], []),
     -- 対照: UUID に `-` がない
-    (plain, sels ["abc-x"]), (plain, sels ["abd"]), (plain, sels ["abc-y"]), (plain, sels ["ab"]),
+    (plain, [F "abc" "x"]), (plain, [M "abd"]), (plain, [F "abc" "y"]), (plain, [M "ab"]),
+    (plain, [M "abd", M "abc"]), (plain, [M "abc", M "abd"]),
     -- 会議全体と個別ファイルの併用、同じ選択の繰り返し（重複除去と順序）
-    (one, sels ["m-y", "m"]), (one, sels ["m", "m-y"]), (one, sels ["m-z", "m-x", "m-z"]),
-    -- 同じ会議の中に同じ識別子が 2 つ／同じ UUID の会議が 2 つ
-    ([mkMeeting "m" ["x", "x", "y"]], sels ["m"]), ([mkMeeting "m" ["x", "x"]], sels ["m-x"]),
-    ([mkMeeting "m" ["x"], mkMeeting "m" ["x", "y"]], sels ["m"]),
-    ([mkMeeting "m" ["x"], mkMeeting "m" ["y"]], sels ["m-y", "m-x"]),
+    (one, [F "m" "y", M "m"]), (one, [M "m", F "m" "y"]), (one, [F "m" "z", F "m" "x", F "m" "z"]),
+    (one, [F "m" "x", F "m" "z"]), (one, [F "m" "z", F "m" "x"]),
+    -- 同じ会議の中に同じ識別子が 2 つ／同じ会議がリストに 2 回
+    ([mkMeeting "m" ["x", "x", "y"]], [M "m"]), ([mkMeeting "m" ["x", "x"]], [F "m" "x"]),
+    ([mkMeeting "m" ["x"], mkMeeting "m" ["x", "y"]], [M "m"]),
+    ([mkMeeting "m" ["x"], mkMeeting "m" ["y"]], [F "m" "y", F "m" "x"]),
+    ([mkMeeting "m" ["x", "y"], mkMeeting "n" ["z"], mkMeeting "m" ["x", "y"]], [F "m" "y", M "n"]),
     -- 別の会議に同じ識別子（重複除去のキーは UUID を含む）
-    (summaries, sels ["m", "n"]), (summaries, sels ["n-auto_summary", "m-auto_summary"]),
-    -- 空の UUID、空の選択、ファイルのない会議
-    ([mkMeeting "" ["x"]], sels [""]), ([mkMeeting "" ["x"]], sels ["-x"]),
-    ([mkMeeting "" ["-x", "x"]], sels ["-x"]), ([mkMeeting "" ["-x", "x"]], sels ["--x"]),
-    ([mkMeeting "m" []], sels ["m"]), ([mkMeeting "m" []], sels ["m-"]),
-    ([mkMeeting "m" ["x"]], sels [""]), ([mkMeeting "m" ["x"]], sels ["", ""]),
+    (summaries, [M "m", M "n"]), (summaries, [F "n" "auto_summary", F "m" "auto_summary"]),
+    (summaries, [F "n" "auto_summary"]),
+    -- 空の UUID、空の識別子、ファイルのない会議
+    ([mkMeeting "" ["x"]], [M ""]), ([mkMeeting "" ["x"]], [F "" "x"]),
+    ([mkMeeting "" ["x"]], [F "" ""]), ([mkMeeting "" ["x"]], [M "x"]),
+    ([mkMeeting "" ["-x", "x"]], [F "" "-x"]), ([mkMeeting "" ["-x", "x"]], [F "-" "x"]),
+    ([mkMeeting "" ["x"], mkMeeting "m" ["x"]], [M ""]),
+    ([mkMeeting "m" []], [M "m"]), ([mkMeeting "m" []], [F "m" ""]),
+    ([mkMeeting "m" ["x"]], [M ""]), ([mkMeeting "m" ["x"]], [M "", M ""]),
+    ([mkMeeting "m" ["x"]], [F "m" ""]), ([mkMeeting "m" ["x"]], [F "" "x"]),
     -- 識別子に `-` が含まれる（Zoom のファイル ID は `-` 区切りの形式）
-    ([mkMeeting "m" ["a-b", "a"]], sels ["m-a-b"]), ([mkMeeting "m" ["a-b", "a"]], sels ["m-a"]),
-    ([mkMeeting "m" ["-"]], sels ["m--"]),
-    ([mkMeeting "m-" ["x"], mkMeeting "m" ["-x"]], sels ["m--x"]) ]
+    ([mkMeeting "m" ["a-b", "a"]], [F "m" "a-b"]), ([mkMeeting "m" ["a-b", "a"]], [F "m" "a"]),
+    ([mkMeeting "m" ["a-b", "a"]], [F "m-a" "b"]), ([mkMeeting "m" ["-"]], [F "m" "-"]),
+    ([mkMeeting "m-" ["x"], mkMeeting "m" ["-x"]], [F "m-" "x"]),
+    ([mkMeeting "m-" ["x"], mkMeeting "m" ["-x"]], [F "m" "-x"]),
+    ([mkMeeting "m-" ["x"], mkMeeting "m" ["-x"]], [M "m"]),
+    ([mkMeeting "m-" ["x"], mkMeeting "m" ["-x"]], [M "m-"]) ]
 
-/-- (b) 固定の種の擬似乱数: 会議 1〜3 件（各 0〜3 ファイル）と選択 1〜3 件を `n` 回。
-選択は、その回の会議から作るキー（会議全体・個別ファイル）、別の UUID から作るキー、どちらでもない文字列を混ぜる -/
-def selectionRandom (n : Nat) : List (List Meeting × List (List Char)) := Id.run do
+/-- (b) 固定の種の擬似乱数: 会議 1〜3 件（各 0〜3 ファイル）と選択 1〜4 件を `n` 回。
+選択は、その回の会議の全体・ファイル、その回の会議の UUID と別の識別子（空を含む）、別の UUID の全体・ファイルを混ぜる -/
+def selectionRandom (n : Nat) : List (List Meeting × List Sel) := Id.run do
   let uuids := ["a", "a-b", "b", "ab", "a-", "-a", "a-b-c", ""].map String.toList
   let fids := ["b", "c", "b-c", "-", "-b", "c-", "a", "x"].map String.toList
-  let junk := ["", "-", "a-", "x", "a-x", "b-", "a--b", "a-b-c-", "c"].map String.toList
+  let selFids := fids ++ [[]]
   let mut s := 13579
   let mut acc := []
   for _ in [0:n] do
@@ -683,8 +708,8 @@ def selectionRandom (n : Nat) : List (List Meeting × List (List Char)) := Id.ru
         fs := fs ++ [pickOf fids s]
       ms := ms ++ [{ uuid := u, files := fs }]
     s := lcgNext s
-    let scount := 1 + (lcgOut s 3).toNat
-    let mut sels : List (List Char) := []
+    let scount := 1 + (lcgOut s 4).toNat
+    let mut sels : List Sel := []
     for _ in [0:scount] do
       s := lcgNext s
       let kind := (lcgOut s 6).toNat
@@ -695,15 +720,13 @@ def selectionRandom (n : Nat) : List (List Meeting × List (List Char)) := Id.ru
       s := lcgNext s
       let u := pickOf uuids s
       s := lcgNext s
-      let g := pickOf fids s
-      s := lcgNext s
-      let j := pickOf junk s
-      let sel :=
-        if kind == 0 then meetingKey m.uuid
-        else if kind == 1 || kind == 2 then fileKey m.uuid f
-        else if kind == 3 then meetingKey u
-        else if kind == 4 then fileKey u g
-        else j
+      let g := pickOf selFids s
+      let sel : Sel :=
+        if kind == 0 then .meeting m.uuid
+        else if kind == 1 || kind == 2 then .file m.uuid f
+        else if kind == 3 then .file m.uuid g
+        else if kind == 4 then .meeting u
+        else .file u g
       sels := sels ++ [sel]
     acc := (ms, sels) :: acc
   return acc.reverse
@@ -711,8 +734,8 @@ def selectionRandom (n : Nat) : List (List Meeting × List (List Char)) := Id.ru
 def selectionResolveTable : Table :=
   { file := "selection_resolve.tsv"
     lines :=
-      [ "# 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.Selection.resolve。手で編集しない。",
-        "# 列: 会議のリスト（`;` 区切り。空のリストは _。1 会議は `UUID=識別子,識別子,…`）, 選択のリスト（`,` 区切り。空のリストは _）, 期待する結果（`;` 区切りの `UUID=識別子`。空なら _）" ] ++
+      [ "# 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.Selection.resolve、ZvmSpec.Selection.taskIds。手で編集しない。",
+        "# 列: 会議のリスト（`;` 区切り。空のリストは _。1 会議は `UUID=識別子,識別子,…`）, 選択のリスト（`,` 区切り。空のリストは _。会議全体は `M:UUID`、個別ファイルは `F:UUID=識別子`）, 期待する結果（`;` 区切りの `UUID=識別子`。空なら _）, 期待するタスク ID（期待する結果の順。`;` 区切り。空なら _）" ] ++
       (selectionFixed ++ selectionRandom 3000).map selectionLine }
 
 end SelectionTable

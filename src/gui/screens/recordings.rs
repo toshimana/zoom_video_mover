@@ -6,6 +6,7 @@ use crate::gui::theme::{
     WARNING_BG, WARNING_TEXT,
 };
 use crate::gui::ZoomDownloaderApp;
+use crate::services::Selection;
 use eframe::egui;
 
 /// 録画一覧の見える範囲の最小の高さ（ウィンドウが低いときは、画面全体をスクロールして見る）
@@ -174,7 +175,8 @@ impl ZoomDownloaderApp {
                             egui::Button::new("全選択").corner_radius(egui::CornerRadius::same(8));
                         if ui.add(select_btn).clicked() {
                             for uuid in &meeting_uuids {
-                                self.selected_recordings.insert(uuid.clone());
+                                self.selected_recordings
+                                    .insert(Selection::Meeting { uuid: uuid.clone() });
                             }
                         }
                     });
@@ -193,8 +195,11 @@ impl ZoomDownloaderApp {
                         for meeting in &recordings.meetings {
                             // 会議名は長さが決まっていないので、横並びの行に入れず、一覧の幅で折り返す
                             // （横並びの行の中では折り返されず、一覧がカードの外まで広がる）
+                            let meeting_selection = Selection::Meeting {
+                                uuid: meeting.uuid.clone(),
+                            };
                             let mut meeting_selected =
-                                self.selected_recordings.contains(&meeting.uuid);
+                                self.selected_recordings.contains(&meeting_selection);
                             if ui
                                 .checkbox(
                                     &mut meeting_selected,
@@ -203,18 +208,21 @@ impl ZoomDownloaderApp {
                                 .changed()
                             {
                                 if meeting_selected {
-                                    self.selected_recordings.insert(meeting.uuid.clone());
+                                    self.selected_recordings.insert(meeting_selection);
                                 } else {
-                                    self.selected_recordings.remove(&meeting.uuid);
+                                    self.selected_recordings.remove(&meeting_selection);
                                 }
                             }
 
                             for file in &meeting.recording_files {
                                 ui.horizontal(|ui| {
                                     ui.add_space(20.0);
-                                    let file_id = format!("{}-{}", meeting.uuid, file.stable_id());
+                                    let file_selection = Selection::File {
+                                        meeting_uuid: meeting.uuid.clone(),
+                                        file_id: file.stable_id(),
+                                    };
                                     let mut file_selected =
-                                        self.selected_recordings.contains(&file_id);
+                                        self.selected_recordings.contains(&file_selection);
                                     let ext_display = if file.file_extension.is_empty() {
                                         file.file_type.to_string()
                                     } else {
@@ -233,9 +241,9 @@ impl ZoomDownloaderApp {
                                         .changed()
                                     {
                                         if file_selected {
-                                            self.selected_recordings.insert(file_id);
+                                            self.selected_recordings.insert(file_selection);
                                         } else {
-                                            self.selected_recordings.remove(&file_id);
+                                            self.selected_recordings.remove(&file_selection);
                                         }
                                     }
                                 });

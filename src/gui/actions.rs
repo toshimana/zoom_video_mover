@@ -8,7 +8,7 @@ use super::state::{DownloadView, StatusLine};
 use super::{AppScreen, LogLevel, ZoomDownloaderApp};
 use crate::components::download::DownloadControl;
 use crate::messages::{AppMessage, ErrorKind, ErrorReport, RetryAction, UiSender};
-use crate::services::DownloadOutcome;
+use crate::services::{DownloadOutcome, Selection};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread;
@@ -377,7 +377,7 @@ impl ZoomDownloaderApp {
             let session = Arc::clone(session);
             let recordings = recordings.clone();
             let output_dir = self.effective_output_dir();
-            let selected: Vec<String> = self.selected_recordings.iter().cloned().collect();
+            let selected: Vec<Selection> = self.selected_recordings.iter().cloned().collect();
             let download_service = Arc::clone(&self.services.download_service);
             let control = DownloadControl::new();
 

@@ -91,7 +91,7 @@ pub struct ZoomDownloaderApp {
 
     // Recordings Data
     recordings: Option<RecordingSearchResponse>,
-    selected_recordings: std::collections::HashSet<String>,
+    selected_recordings: std::collections::HashSet<crate::services::Selection>,
 
     /// 直近の検索で発生した警告（AI要約の権限不足など）
     search_warning: Option<String>,
