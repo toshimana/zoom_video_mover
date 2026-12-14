@@ -11,6 +11,9 @@ publish = false
 [features]
 default = []
 test-support = ["mockall"]
+# 実際の実行ファイルが自分の描画結果を PNG に保存する診断機能（src/self_screenshot.rs）。
+# モニターが消えていて画面のキャプチャに何も写らないときでも、描画を確かめられるようにする。
+self-screenshot = ["dep:image"]
 
 [lib]
 name = "zoom_video_mover_lib"
@@ -74,6 +77,10 @@ zeroize = { version = "1.9", features = ["derive"] }
 
 # Mock library (optional, enabled by test-support feature)
 mockall = { version = "0.15", optional = true }
+
+# 描画結果の PNG 保存（optional, self-screenshot 機能でのみ有効）。
+# image は eframe / arboard 経由で通常のビルドにも既に含まれているため、クレートは増えない。
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
 [dev-dependencies]
 # Property-based testing framework

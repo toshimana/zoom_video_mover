@@ -13,6 +13,8 @@
 //! 下端に固定した行との間隔を確かめる。
 //! UI-037・UI-038 は、エラー画面の `ログ出力` ボタンが、まだない出力先のフォルダを作ってログを書くことと、
 //! 出力に失敗してもエラー画面が変わらないことを確かめる（実際にファイルを書くが、一時フォルダの下だけ）。
+//! UI-039 は、診断用の自己スクリーンショット（`self-screenshot` 機能）のプラグインを入れてもレイアウトが
+//! 変わらないことを確かめる（この機能のときだけ）。
 //! 「ウィンドウに収まる」とは `window.contains_rect(rect)` のこと。
 //! ステータスバーの Label は文字がちょうど `Status:` のもの（進捗画面にある `Status: <メッセージ>` とは別）。
 
@@ -1652,4 +1654,56 @@ fn ui038_failed_log_export_keeps_the_error_screen() {
     assert!(last.message.starts_with("Failed to export log: "));
     assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "original");
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+/// UI-039: 自己スクリーンショットのプラグインを入れても、設定画面のレイアウトは変わらないこと
+///
+/// プラグインは UI を足さない・変えない・測らない（撮るものを変えないため）。同じ画面を、プラグインあり・なしの
+/// 2 つの Context で 8 フレーム（プラグインが保存を要求する 5 フレーム目より後まで）回し、最後のフレームの
+/// ノードと描画した図形がすべて一致することを確かめる。プラグインが実際に動いたことは、保存の要求の数
+/// （ありは 1、なしは 0）で確かめる。保存の要求は誰も完了させないので、ファイルは書かれない。
+#[cfg(feature = "self-screenshot")]
+#[test]
+fn ui039_self_screenshot_plugin_does_not_change_the_layout() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut plain_probe = Probe::new();
+    let mut plugin_probe = Probe::new();
+    zoom_video_mover_lib::self_screenshot::install(
+        plugin_probe.ctx(),
+        temp.path().join("shot.png"),
+    );
+    let mut plain_app = config_app();
+    let mut plugin_app = config_app();
+
+    let plain_frame = plain_probe.frames(&mut plain_app, 8);
+    let plugin_frame = plugin_probe.frames(&mut plugin_app, 8);
+
+    assert_eq!(
+        plugin_probe.screenshots(),
+        1,
+        "プラグインが保存を要求していない"
+    );
+    assert_eq!(plain_probe.screenshots(), 0);
+    assert!(!plain_frame.shapes().is_empty(), "図形がない");
+    assert!(
+        plain_frame.shapes() == plugin_frame.shapes(),
+        "プラグインで描画が変わった（図形 {} 個と {} 個）",
+        plain_frame.shapes().len(),
+        plugin_frame.shapes().len()
+    );
+    let plain = plain_frame.sorted_nodes();
+    let with_plugin = plugin_frame.sorted_nodes();
+    assert!(!plain.is_empty(), "ノードがない");
+    assert_eq!(plain.len(), with_plugin.len(), "ノードの数が違う");
+    for (a, b) in plain.iter().zip(&with_plugin) {
+        assert!(
+            a.role == b.role
+                && a.label == b.label
+                && a.value == b.value
+                && (a.rect.min - b.rect.min).abs().max_elem() <= TOLERANCE
+                && (a.rect.max - b.rect.max).abs().max_elem() <= TOLERANCE,
+            "プラグインでノードが変わった:\n  なし: {a:?}\n  あり: {b:?}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }

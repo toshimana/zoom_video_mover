@@ -94,7 +94,7 @@
 担当: A が Sonnet、B が Opus、レビューが公式の `code-review`、照合・判定・記録が Fable。
 
 - [x] A: 「ログ出力」が出力先のフォルダを作る。失敗はステータスだけに出し、元のエラーの表示と「リトライ」を残す（単体 2 件、UI-037、UI-038、ST-032）
-- [ ] B: 本体が自分の描画結果を PNG で保存する（機能 `self-screenshot`、環境変数 `ZOOM_VIDEO_MOVER_SCREENSHOT_TO`。単体 4 件、UI-039）
+- [x] B: 本体が自分の描画結果を PNG で保存する（機能 `self-screenshot`、環境変数 `ZOOM_VIDEO_MOVER_SCREENSHOT_TO`。単体 10 件、UI-039）
 - [ ] 実ウィンドウで確かめる（本物の実行ファイルを 1 回。入力は送らない）。後片付けをする
 - [ ] 記録する（レビューの追記、「未解決」の整理）
 

@@ -11,6 +11,7 @@ src/
 ├── services_impl.rs   # サービス実装
 ├── windows_console.rs # Windows固有のコンソール処理
 ├── window_placement.rs# 起動時にウィンドウを画面の作業領域に収める処理（Windowsのみ動作）
+├── self_screenshot.rs # 診断用: 自分の描画結果を PNG に保存する（self-screenshot フィーチャのときだけコンパイル）
 ├── gui/               # GUI実装（eframe/egui）
 │   ├── mod.rs         # ZoomDownloaderApp・タブ描画
 │   ├── state.rs       # メッセージ処理・状態更新
@@ -39,6 +40,7 @@ assets/fonts/          # 埋め込み日本語フォント（Noto Sans JP）
 - **エラー**: `thiserror` 2
 - **暗号化**: `aes-gcm` 0.11, `zeroize`
 - **Windows固有**: `windows` 0.101
+- **診断用（任意）**: `image`（`self-screenshot` フィーチャのときだけ有効な optional 依存。eframe / arboard 経由で通常のビルドにも含まれているため、クレートは増えない）
 - **開発用**: `proptest`, `tempfile`, `wiremock`, `mockall`（`test-support` フィーチャ）, スクリーンショットテスト用に `egui-wgpu` / `wgpu` / `image`
 
 ## ビルド・実行コマンド
@@ -171,3 +173,25 @@ pub enum AppError {
 
 - `env_logger`を使用
 - `RUST_LOG=debug cargo run`でデバッグログ出力
+
+### 自分の描画結果を保存する（self-screenshot フィーチャ）
+
+モニターが消えていると、Windows の合成（コンポジター）経由の画面キャプチャには何も写りません（この PC では真っ白になりました）。そのような環境でも実際の実行ファイルの描画を確かめられるように、アプリが自分のフレームバッファーを読み出して PNG に保存する診断機能があります（`src/self_screenshot.rs`）。
+
+```powershell
+$env:ZOOM_VIDEO_MOVER_SCREENSHOT_TO = "C:\work\shot.png"
+cargo run --features self-screenshot
+```
+
+```bash
+ZOOM_VIDEO_MOVER_SCREENSHOT_TO=/c/work/shot.png cargo run --features self-screenshot
+```
+
+- 保存するのはウィンドウのクライアント領域（タイトルバーを除く）で、大きさは物理ピクセル
+- 起動後 5 フレーム描画した後に 1 回だけ保存する。保存の後もアプリはそのまま動き続ける。数えるのはフレームで、egui が捨ててやり直すパス（`request_discard`）は数えない
+- 拡張子に関係なく PNG で書く。一時ファイルに書いてから名前を変えるので、ファイルがあれば完全な PNG である。既にあるファイルは置き換える。保存先のフォルダは作らない（なければ失敗する）
+- 結果はログに 1 行出る。成功（`self screenshot: saved <パス> (<幅>x<高さ>)`）は info なので、`RUST_LOG=zoom_video_mover_lib::self_screenshot=info` などが必要。失敗（`self screenshot: failed to save <パス>: <理由>`）は error なので既定で表示される
+- 制限: 最小化中は描画されないので保存されない。保存されるのはアプリの描画結果であり、コンポジターが実際に画面に出したものではない
+- 一時ファイルの名前は、保存先のパスの後ろに `.tmp` を付けたもの。同じ名前のファイルが既にあると、上書きされ、保存の後には残らない
+- 保存を要求してから次の描画までの間（1 フレーム）にウィンドウが最小化されると、eframe 0.38 は大きさ 0 の画面を読み出そうとしてパニックする可能性がある（eframe のソースを読んだ結果で、再現は確かめていない）
+- 既定のビルド（フィーチャなし）にはこのコードは含まれない。環境変数を設定しても何も起きない

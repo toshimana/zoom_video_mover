@@ -51,6 +51,10 @@ fn main() -> Result<(), eframe::Error> {
             // 表示する前に、タスクバーを除いた範囲（作業領域）に収める。Windows のみ。
             window_placement::fit_to_work_area(cc);
 
+            // 診断用: 環境変数で指定されたファイルに、自分の描画結果を一度だけ保存する。
+            #[cfg(feature = "self-screenshot")]
+            zoom_video_mover_lib::self_screenshot::install_from_env(&cc.egui_ctx);
+
             Ok(Box::new(ZoomDownloaderApp::default()))
         }),
     )

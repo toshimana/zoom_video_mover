@@ -48,6 +48,9 @@ pub struct Measured {
     focused: Option<Node>,
     /// 描画された文字（全文）と色
     texts: Vec<(String, egui::Color32)>,
+    /// そのフレームで描画したもの（図形すべて）
+    #[cfg(feature = "self-screenshot")]
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 /// 図形から文字と色を集める（`Shape::Vec` は再帰でたどる）
@@ -67,6 +70,31 @@ fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Color32)>) {
             out.push((t.galley.text().to_string(), color));
         }
         _ => {}
+    }
+}
+
+/// 2つの測定結果を比べるための口（自己スクリーンショットのテスト UI-039 用）
+#[cfg(feature = "self-screenshot")]
+impl Measured {
+    /// 矩形を持つすべてのノード（ロール・文字・位置の順に並べたもの）
+    ///
+    /// 2つのフレームの測定結果をノード単位で比べるために使う。並び順は、ツリーの出力順に依らず決まる。
+    pub fn sorted_nodes(&self) -> Vec<Node> {
+        let mut nodes = self.nodes.clone();
+        nodes.sort_by(|a, b| {
+            format!("{:?}", a.role)
+                .cmp(&format!("{:?}", b.role))
+                .then_with(|| a.label.cmp(&b.label))
+                .then_with(|| a.value.cmp(&b.value))
+                .then_with(|| a.rect.min.y.total_cmp(&b.rect.min.y))
+                .then_with(|| a.rect.min.x.total_cmp(&b.rect.min.x))
+        });
+        nodes
+    }
+
+    /// そのフレームで描画した図形すべて（出力の順）
+    pub fn shapes(&self) -> &[egui::epaint::ClippedShape] {
+        &self.shapes
     }
 }
 
@@ -225,6 +253,9 @@ impl Measured {
 pub struct Probe {
     ctx: egui::Context,
     window: egui::Rect,
+    /// これまでのフレームが出した、ルートのビューポートへの画面の保存要求の数
+    #[cfg(feature = "self-screenshot")]
+    screenshots: usize,
 }
 
 impl Probe {
@@ -237,7 +268,12 @@ impl Probe {
         let ctx = egui::Context::default();
         setup_gui_appearance(&ctx);
         ctx.enable_accesskit();
-        Self { ctx, window }
+        Self {
+            ctx,
+            window,
+            #[cfg(feature = "self-screenshot")]
+            screenshots: 0,
+        }
     }
 
     /// 表示倍率（1 ポイントあたりのピクセル数。既定は 1.0）を指定する
@@ -295,12 +331,17 @@ impl Probe {
         for clipped in &output.shapes {
             collect_texts(&clipped.shape, &mut texts);
         }
-        output.drop_without_applying_deltas();
-        Measured {
+        #[cfg(feature = "self-screenshot")]
+        self.count_screenshots(&output);
+        let measured = Measured {
             nodes,
             focused,
             texts,
-        }
+            #[cfg(feature = "self-screenshot")]
+            shapes: output.shapes.clone(),
+        };
+        output.drop_without_applying_deltas();
+        measured
     }
 
     /// `n` フレーム実行して、最後のフレームのノードを返す
@@ -385,6 +426,30 @@ impl Probe {
             self.run(app, vec![wheel.clone()]);
         }
         self.frames(app, 4)
+    }
+}
+
+/// 自己スクリーンショットのプラグインを測定器の Context に入れて確かめるための口（UI-039 用）
+#[cfg(feature = "self-screenshot")]
+impl Probe {
+    /// 測定に使う egui::Context（プラグインの登録など、最初のフレームの前に設定するため）
+    pub fn ctx(&self) -> &egui::Context {
+        &self.ctx
+    }
+
+    /// これまでのフレームが出した、ルートのビューポートへの画面の保存要求の数
+    pub fn screenshots(&self) -> usize {
+        self.screenshots
+    }
+
+    fn count_screenshots(&mut self, output: &egui::FullOutput) {
+        if let Some(root) = output.viewport_output.get(&egui::ViewportId::ROOT) {
+            self.screenshots += root
+                .commands
+                .iter()
+                .filter(|c| matches!(c, egui::ViewportCommand::Screenshot(_)))
+                .count();
+        }
     }
 }
 

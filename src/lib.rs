@@ -8,6 +8,7 @@
 //! - gui: プレゼンテーション層
 //! - windows_console: プラットフォーム固有処理層
 //! - window_placement: プラットフォーム固有処理層（起動時にウィンドウを作業領域に収める）
+//! - self_screenshot: 診断機能（自分の描画結果を PNG に保存する。`self-screenshot` 機能のときだけ含まれる）
 //!
 //! 依存方向は gui -> services -> components。services は gui に依存しない
 //! （両者が使うメッセージ型は messages に置く）。
@@ -16,6 +17,8 @@ pub mod components;
 pub mod errors;
 pub mod gui;
 pub mod messages;
+#[cfg(feature = "self-screenshot")]
+pub mod self_screenshot;
 pub mod services;
 pub mod services_impl;
 pub mod window_placement;
