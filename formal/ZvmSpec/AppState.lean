@@ -550,6 +550,40 @@ theorem selection_needs_recordings (s : Sys) (h : Reachable s) :
   | init => simp [Sys.init, App.init]
   | step e _ he ih => exact selection_needs_recordings_step _ e ih he
 
+/-- 起こり得る出来事は、「エラー画面なら、リトライの操作が残っている」を保つ -/
+theorem error_screen_has_retry_step (s : Sys) (e : Event)
+    (h : s.app.screen = .error → s.app.errorRetry.isSome = true) (he : enabled s e = true) :
+    (step s e).app.screen = .error → (step s e).app.errorRetry.isSome = true := by
+  obtain ⟨a, env⟩ := s
+  obtain ⟨scr, cf, cl, au, hc, ia, idl, isr, ip, ic, ctl, ses, rec, sel, hl, er, hem⟩ := a
+  cases e with
+  | clickTab target => cases target <;> simp_all [step, enabled]
+  | retry datesOk =>
+    cases er with
+    | none => simpa [step, retryLastOperation] using h
+    | some r =>
+      cases r <;>
+        simp only [step, enabled, startAuthentication, completeAuthentication, fetchRecordings,
+          startDownload, retryLastOperation] at * <;>
+        grind
+  | _ =>
+    simp only [step, enabled, App.finishDownload, App.onError, startAuthentication,
+      completeAuthentication, restoreSession, fetchRecordings, startDownload, App.pause,
+      App.resume, App.cancel] at * <;>
+    grind
+
+/--
+到達可能なすべての状態で、エラー画面なら、リトライの操作が残っている
+（エラー画面に入るのは `Error` を処理したときだけで、そのとき必ずリトライの操作が記録される。
+リトライの操作を取り出す「リトライ」は、エラー画面から出る）。
+このため、`enabled` の `.retry` にある「リトライの操作がある」は、到達可能な状態では「エラー画面である」から従う。
+-/
+theorem error_screen_has_retry (s : Sys) (h : Reachable s) :
+    s.app.screen = .error → s.app.errorRetry.isSome = true := by
+  induction h with
+  | init => simp [Sys.init, App.init]
+  | step e _ he ih => exact error_screen_has_retry_step _ e ih he
+
 /-! ## 成り立ってほしいが、現状の実装では破れる性質 -/
 
 /-- 終わっていないダウンロードには、必ずアプリから制御する手段がある（放置されたバッチがない） -/

@@ -398,12 +398,25 @@ def findingWalks : List (List Event) :=
     Findings.recordingsWithoutSessionTrace,
     Findings.recordingsWithoutSessionTrace2 ]
 
+/--
+場面の探索の範囲（`caps`）の外にある遷移を通るために、手で足す歩行。
+
+1 本目: 「認証完了」を結果が届く前に 2 回押し、1 つ目の成功の後にサインアウトしてから、2 つ目の失敗が届く。
+このとき認証 URL はもうないので、リトライしても認証中にはならない（`retryLastOperation` の `.exchangeToken` の
+`isAuthenticating := authUrl`）。場面はどれも交換を同時に 1 つまでしか動かさないので、この遷移を通らない。
+モデルのこの箇所を `true` に書き換えても表が変わらなかったので、足した。
+-/
+def extraWalks : List (List Event) :=
+  [ [.loadConfig true, .restoreNothing, .clickTab .auth, .startAuth, .authUrlGenerated,
+     .editAuthCode true, .completeAuth, .completeAuth, .authComplete, .clickTab .auth, .signOut,
+     .exchangeFailed, .retry true] ]
+
 /-- 1 つの歩行の長さの目安 -/
 def maxWalkLen : Nat := 120
 
-/-- 表に載せるすべての歩行 -/
+/-- 表に載せるすべての歩行（手で足した歩行は末尾。場面の歩行の番号を変えないため） -/
 def walks : List (List Event) :=
-  findingWalks ++ scenarios.flatMap fun sc => coverWalks sc maxWalkLen 2000
+  findingWalks ++ (scenarios.flatMap fun sc => coverWalks sc maxWalkLen 2000) ++ extraWalks
 
 /-- 歩行の出来事が、すべて起こり得るか（表の作り方の誤りを見つけるための確認） -/
 def walkValid (events : List Event) : Bool := (run events).isSome

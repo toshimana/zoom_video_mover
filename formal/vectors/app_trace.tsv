@@ -1,7 +1,7 @@
 # 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.AppState の step / enabled（`ZvmSpec.AppTrace.lines`）。手で編集しない。
 # 1 行は、歩行（起動直後から始まる出来事の列）の 1 歩。同じ歩行の行は、歩数の順に続けて並ぶ。0 歩目は起動直後の状態で、出来事は -。
 # 列: 歩行の番号, 何歩目か, 出来事（表記は ZvmSpec.AppTrace.eventToken）, 適用後のアプリの状態 17 列（screen, credsFilled, configLoaded, authUrl, hasAuthCode, isAuthenticating, isDownloading, isSearching, isPaused, isCancelling, control, authSession, recordings, hasSelection, hasDownloadLog, errorRetry, hasErrorMessage）, 動いていてまだ結果が処理されていない処理の数 5 列（pendingAuthUrl, pendingExchange, pendingSearch, pendingRestore, orphans）, 適用後の状態で押せる操作（`,` 区切り。表記は ZvmSpec.AppTrace.userActions）
-# 歩行: 先頭の 6 本は Findings.lean の反例の列。残りは場面ごとに、列挙した状態から出る遷移をすべて 1 回以上通る。場面ごとの規模: shallow: 状態 150, 遷移 898, 歩行 81, 歩数 1820; auth: 状態 250, 遷移 1349, 歩行 76, 歩数 4316; search: 状態 99, 遷移 433, 歩行 52, 歩数 1021; download: 状態 350, 遷移 2616, 歩行 54, 歩数 6455; downloading: 状態 100, 遷移 849, 歩行 42, 歩数 1922
+# 歩行: 先頭の 6 本は Findings.lean の反例の列。続きは場面ごとに、列挙した状態から出る遷移をすべて 1 回以上通る。場面ごとの規模: shallow: 状態 150, 遷移 898, 歩行 81, 歩数 1820; auth: 状態 250, 遷移 1349, 歩行 76, 歩数 4316; search: 状態 99, 遷移 433, 歩行 52, 歩数 1021; download: 状態 350, 遷移 2616, 歩行 54, 歩数 6455; downloading: 状態 100, 遷移 849, 歩行 42, 歩数 1922。末尾の 1 本は、場面の範囲の外にある遷移を通るために手で足した列（ZvmSpec.AppTrace.extraWalks）
 0	0	-	config	0	0	0	0	0	0	0	0	0	none	0	0	0	0	none	0	0	0	0	0	0	clickTab:config,editCredentials,loadConfig
 0	1	loadConfig:1	config	1	1	0	0	0	0	0	0	0	none	0	0	0	0	none	0	0	0	0	1	0	clickTab:config,clickTab:auth,editCredentials,loadConfig
 0	2	sessionRestored	config	1	1	0	0	0	0	0	0	0	none	1	0	0	0	none	0	0	0	0	0	0	clickTab:config,clickTab:auth,clickTab:recordings,editCredentials,loadConfig
@@ -15889,3 +15889,17 @@
 310	53	setSelection:0	recordings	1	1	0	0	0	1	0	0	1	cancelled	1	1	0	1	none	0	0	0	0	0	0	clickTab:config,clickTab:auth,clickTab:recordings,clickTab:progress,search,setSelection
 310	54	downloadFailed:1	error	1	1	0	0	0	0	0	0	0	none	1	1	0	1	download	1	0	0	0	0	0	clickTab:config,clickTab:auth,clickTab:recordings,clickTab:progress,retry,backToConfig
 310	55	retry:0	progress	1	1	0	0	0	1	0	0	0	running	1	1	0	0	none	0	0	0	0	0	0	clickTab:config,clickTab:auth,clickTab:recordings,clickTab:progress,pause,cancel
+311	0	-	config	0	0	0	0	0	0	0	0	0	none	0	0	0	0	none	0	0	0	0	0	0	clickTab:config,editCredentials,loadConfig
+311	1	loadConfig:1	config	1	1	0	0	0	0	0	0	0	none	0	0	0	0	none	0	0	0	0	1	0	clickTab:config,clickTab:auth,editCredentials,loadConfig
+311	2	restoreNothing	config	1	1	0	0	0	0	0	0	0	none	0	0	0	0	none	0	0	0	0	0	0	clickTab:config,clickTab:auth,editCredentials,loadConfig
+311	3	clickTab:auth	auth	1	1	0	0	0	0	0	0	0	none	0	0	0	0	none	0	0	0	0	0	0	clickTab:config,clickTab:auth,startAuth
+311	4	startAuth	auth	1	1	0	0	0	0	0	0	0	none	0	0	0	0	none	0	1	0	0	0	0	clickTab:config,clickTab:auth,startAuth
+311	5	authUrlGenerated	auth	1	1	1	0	1	0	0	0	0	none	0	0	0	0	none	0	0	0	0	0	0	clickTab:config,clickTab:auth,editAuthCode
+311	6	editAuthCode:1	auth	1	1	1	1	1	0	0	0	0	none	0	0	0	0	none	0	0	0	0	0	0	clickTab:config,clickTab:auth,editAuthCode,completeAuth
+311	7	completeAuth	auth	1	1	1	1	1	0	0	0	0	none	0	0	0	0	none	0	0	1	0	0	0	clickTab:config,clickTab:auth,editAuthCode,completeAuth
+311	8	completeAuth	auth	1	1	1	1	1	0	0	0	0	none	0	0	0	0	none	0	0	2	0	0	0	clickTab:config,clickTab:auth,editAuthCode,completeAuth
+311	9	authComplete	recordings	1	1	1	0	0	0	0	0	0	none	1	0	0	0	none	0	0	1	0	0	0	clickTab:config,clickTab:auth,clickTab:recordings,search
+311	10	clickTab:auth	auth	1	1	1	0	0	0	0	0	0	none	1	0	0	0	none	0	0	1	0	0	0	clickTab:config,clickTab:auth,clickTab:recordings,signOut
+311	11	signOut	auth	1	1	0	0	0	0	0	0	0	none	0	0	0	0	none	0	0	1	0	0	0	clickTab:config,clickTab:auth,startAuth
+311	12	exchangeFailed	error	1	1	0	0	0	0	0	0	0	none	0	0	0	0	exchangeToken	1	0	0	0	0	0	clickTab:config,clickTab:auth,retry,backToConfig
+311	13	retry:1	auth	1	1	0	0	0	0	0	0	0	none	0	0	0	0	none	0	0	0	0	0	0	clickTab:config,clickTab:auth,startAuth

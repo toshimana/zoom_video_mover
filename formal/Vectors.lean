@@ -400,8 +400,10 @@ def appTraceTable : Table :=
           ", ".intercalate ZvmSpec.AppTrace.envHeader ++
           "）, 適用後の状態で押せる操作（`,` 区切り。表記は ZvmSpec.AppTrace.userActions）",
         "# 歩行: 先頭の " ++ toString ZvmSpec.AppTrace.findingWalks.length ++
-          " 本は Findings.lean の反例の列。残りは場面ごとに、列挙した状態から出る遷移をすべて 1 回以上通る。場面ごとの規模: " ++
-          "; ".intercalate ZvmSpec.AppTrace.scenarioStats ] ++
+          " 本は Findings.lean の反例の列。続きは場面ごとに、列挙した状態から出る遷移をすべて 1 回以上通る。場面ごとの規模: " ++
+          "; ".intercalate ZvmSpec.AppTrace.scenarioStats ++ "。末尾の " ++
+          toString ZvmSpec.AppTrace.extraWalks.length ++
+          " 本は、場面の範囲の外にある遷移を通るために手で足した列（ZvmSpec.AppTrace.extraWalks）" ] ++
       ZvmSpec.AppTrace.lines }
 
 /-! ## sanitize_filename / unique_file_paths -/
