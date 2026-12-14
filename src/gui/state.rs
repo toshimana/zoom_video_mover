@@ -278,6 +278,8 @@ impl ZoomDownloaderApp {
     ///
     /// # 事後条件
     /// - Error: 認証中・検索中・ダウンロード中の状態がすべて解除され、エラー画面になる
+    /// - LogExportFailed: ステータスバー（エラー色）とログ（と標準エラー）に理由が出るだけで、画面・エラーの内容・リトライ・
+    ///   認証中/検索中/ダウンロード中の状態は変わらない
     /// - DownloadComplete / DownloadCancelled: ダウンロード中の状態が解除される
     fn apply_message(&mut self, msg: AppMessage) {
         match msg {
@@ -356,6 +358,13 @@ impl ZoomDownloaderApp {
                     None,
                 );
                 self.status = StatusLine::info(format!("Log exported successfully: {}", filepath));
+            }
+            AppMessage::LogExportFailed(reason) => {
+                let text = format!("Failed to export log: {}", reason);
+                // アプリ内のログはエクスポートしないと読めないので、出力の失敗の理由は標準エラーにも出す
+                log::error!("{}", text);
+                self.status = StatusLine::error(text.clone());
+                self.add_log_entry(LogLevel::Error, text, None);
             }
             AppMessage::Error(report) => {
                 let ErrorReport {

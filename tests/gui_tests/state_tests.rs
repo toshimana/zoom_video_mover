@@ -1301,3 +1301,55 @@ fn st031_search_with_empty_dates_uses_the_defaults() {
         );
     }
 }
+
+/// ST-032: ログ出力の失敗は、ステータスバーとログだけを変え、画面・エラーの内容・処理中のフラグは変えないこと
+#[test]
+fn st032_log_export_failed_changes_only_status_and_log() {
+    let expected = "Failed to export log: diag reason";
+
+    // (a) リトライできるエラー画面
+    let mut app = create_test_app();
+    app.sender()
+        .send(AppMessage::Error(ErrorReport {
+            message: "original error".to_string(),
+            kind: ErrorKind::Network,
+            retry: Some(RetryAction::Download),
+        }))
+        .unwrap();
+    app.process_messages_for_test();
+    app.set_error_details("sentinel details".to_string());
+    let logs_before = app.log_entries().len();
+    app.sender()
+        .send(AppMessage::LogExportFailed("diag reason".to_string()))
+        .unwrap();
+    app.process_messages_for_test();
+    assert_eq!(app.status_message(), expected);
+    assert!(app.status_is_error());
+    assert_eq!(app.log_entries().len(), logs_before + 1);
+    let last = app.log_entries().last().unwrap();
+    assert_eq!(last.level, zoom_video_mover_lib::gui::LogLevel::Error);
+    assert_eq!(last.message, expected);
+    assert_eq!(*app.current_screen(), AppScreen::Error);
+    assert_eq!(app.error_message(), "original error");
+    assert_eq!(app.error_kind(), ErrorKind::Network);
+    assert_eq!(app.error_retry(), Some(RetryAction::Download));
+    assert_eq!(app.error_details(), "sentinel details");
+
+    // (b) 処理中のフラグが立った設定画面
+    let mut app = create_test_app();
+    app.set_current_screen(AppScreen::Config);
+    app.set_is_searching(true);
+    app.set_is_authenticating(true);
+    app.set_is_downloading(true);
+    let logs_before = app.log_entries().len();
+    app.sender()
+        .send(AppMessage::LogExportFailed("diag reason".to_string()))
+        .unwrap();
+    app.process_messages_for_test();
+    assert_eq!(app.status_message(), expected);
+    assert!(app.status_is_error());
+    assert_eq!(app.log_entries().len(), logs_before + 1);
+    assert_eq!(app.log_entries().last().unwrap().message, expected);
+    assert_eq!(*app.current_screen(), AppScreen::Config);
+    assert!(app.is_searching() && app.is_authenticating() && app.is_downloading());
+}

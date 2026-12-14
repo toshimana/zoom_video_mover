@@ -297,6 +297,8 @@ pub enum AppMessage {
     /// バッチがキャンセルで終了した（キャンセル前に保存できたファイル）
     DownloadCancelled(Vec<String>),
     LogExported(String),
+    /// ログ出力の失敗（値は理由。エラー画面は変えず、ステータスバーとログにだけ出す）
+    LogExportFailed(String),
     SearchProgress(String),
     Error(ErrorReport),
 }

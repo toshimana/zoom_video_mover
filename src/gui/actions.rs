@@ -428,11 +428,18 @@ impl ZoomDownloaderApp {
     /// ログをファイルにエクスポートする
     ///
     /// # 事前条件
-    /// - 使う出力ディレクトリ（`effective_output_dir`。output_dir が空なら既定値）が有効なディレクトリパスである
+    /// - 使う出力ディレクトリ（`effective_output_dir`。output_dir が空なら既定値）が、ディレクトリとして作れるパスである
+    ///   （まだ存在しなくてよい）
+    ///
+    /// # 副作用
+    /// - 出力ディレクトリがなければ、親も含めて作成する
+    /// - ログファイルを書き込む
+    /// - 失敗した呼び出しが既に作ったフォルダ（後ろの階層の作成に失敗する前に作った親を含む）は、削除せずそのまま残る
     ///
     /// # 事後条件
-    /// - ログファイルが指定ディレクトリに作成される
-    /// - 成功時はファイルパスが返される
+    /// - 成功時は、ログファイルが出力ディレクトリに作成され、そのファイルパスが返される
+    /// - 失敗時の理由は「<OS のエラー> while <操作> <パス>」の形（操作はフォルダの作成またはファイルの書き込み）。
+    ///   ステータスバーは末尾が省略されるので、原因を先頭に置く
     fn export_logs(&self) -> Result<String, String> {
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let filename = format!("zoom_video_mover_log_{}.txt", timestamp);
@@ -489,28 +496,28 @@ impl ZoomDownloaderApp {
             self.download_view.overall.fraction() * 100.0
         ));
 
-        match std::fs::write(&filepath, log_content) {
-            Ok(_) => Ok(filepath.to_string_lossy().to_string()),
-            Err(e) => Err(format!("Failed to write log file: {}", e)),
+        if let Some(dir) = filepath.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("{} while creating the folder {}", e, dir.display()))?;
         }
+        std::fs::write(&filepath, log_content)
+            .map_err(|e| format!("{} while writing the file {}", e, filepath.display()))?;
+        Ok(filepath.to_string_lossy().to_string())
     }
 
     /// ログをエクスポートし、結果をメッセージとして送る（エラー画面の「ログ出力」）
     ///
     /// # 副作用
-    /// - ログファイルを書き込み、LogExported または Error を送信する
+    /// - 出力ディレクトリの作成とログファイルの書き込みを行い、LogExported（成功）または
+    ///   LogExportFailed（失敗。エラー画面は変えない）を送信する
     pub(in crate::gui) fn export_logs_and_notify(&self) {
         let sender = self.ui_sender();
         match self.export_logs() {
             Ok(filepath) => {
                 sender.send(AppMessage::LogExported(filepath));
             }
-            Err(error_msg) => {
-                sender.send(AppMessage::Error(ErrorReport {
-                    message: format!("Failed to export log: {}", error_msg),
-                    kind: ErrorKind::FileSystem,
-                    retry: None,
-                }));
+            Err(reason) => {
+                sender.send(AppMessage::LogExportFailed(reason));
             }
         }
     }
@@ -546,5 +553,67 @@ mod tests {
             app.log_export_path("diag.txt"),
             Path::new("diag_out").join("diag.txt")
         );
+    }
+
+    /// 存在しない出力先（2階層）が作られ、その下にログが1つ書かれること
+    #[test]
+    fn test_export_logs_creates_missing_output_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("not_yet").join("created");
+        let dir = folder.to_str().unwrap().to_string();
+        assert!(!dir.trim().is_empty() && dir.starts_with(temp.path().to_str().unwrap()));
+        let mut app = ZoomDownloaderApp::new_with_services(AppServices::default());
+        app.output_dir = dir;
+
+        let path = app.export_logs().expect("export should succeed");
+
+        assert!(folder.is_dir(), "出力先が作られていない");
+        let files: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "ファイルが1つのはず: {files:?}");
+        let name = files[0].file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.starts_with("zoom_video_mover_log_") && name.ends_with(".txt"),
+            "{name}"
+        );
+        assert_eq!(Path::new(&path), files[0].as_path());
+        let content = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(content.starts_with("=== Zoom Video Mover Log Export ==="));
+    }
+
+    /// 出力先を作れないとき（親が通常のファイル）は、原因が先・フォルダのパスが最後の理由で失敗し、何も作らないこと
+    ///
+    /// ステータスバーは末尾を省略するので、原因（OS のエラー）が先頭になければならない。
+    #[test]
+    fn test_export_logs_reports_uncreatable_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocker = temp.path().join("blocker.txt");
+        std::fs::write(&blocker, "original").unwrap();
+        let folder = blocker.join("sub");
+        let dir = folder.to_str().unwrap().to_string();
+        assert!(!dir.trim().is_empty() && dir.starts_with(temp.path().to_str().unwrap()));
+        let mut app = ZoomDownloaderApp::new_with_services(AppServices::default());
+        app.output_dir = dir;
+
+        let reason = app.export_logs().expect_err("export should fail");
+
+        const MARK: &str = " while creating the folder ";
+        assert!(reason.contains(MARK), "reason: {reason}");
+        assert!(
+            reason.ends_with(&folder.display().to_string()),
+            "reason: {reason}"
+        );
+        assert!(
+            !reason.split(MARK).next().unwrap().is_empty(),
+            "OS エラーが先頭にない: {reason}"
+        );
+        assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "original");
+        let names: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
     }
 }

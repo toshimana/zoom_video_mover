@@ -1,4 +1,4 @@
-//! レイアウトのテスト（UI-010〜UI-027、UI-036）と、実際のクリックやキー入力で確かめる動作のテスト（UI-028〜UI-031、UI-035）
+//! レイアウトのテスト（UI-010〜UI-027、UI-036）と、実際のクリックやキー入力で確かめる動作のテスト（UI-028〜UI-031、UI-035、UI-037、UI-038）
 //!
 //! ウィンドウの初期サイズ（`default_window_rect()`）で各画面を描画し、accesskit のツリーから
 //! 実際のウィジェットの矩形を測って、操作に必要な要素がウィンドウに収まっていることを検証する。
@@ -11,6 +11,8 @@
 //! 同じフレームでの表示の更新）と、進捗画面の固定した行が長いメッセージでも 1 行のままであることを確かめる。
 //! UI-035 は、検索結果が届いても `検索実行` ボタンがフォーカスを保つことを、UI-036 は、画面のスクロール領域と
 //! 下端に固定した行との間隔を確かめる。
+//! UI-037・UI-038 は、エラー画面の `ログ出力` ボタンが、まだない出力先のフォルダを作ってログを書くことと、
+//! 出力に失敗してもエラー画面が変わらないことを確かめる（実際にファイルを書くが、一時フォルダの下だけ）。
 //! 「ウィンドウに収まる」とは `window.contains_rect(rect)` のこと。
 //! ステータスバーの Label は文字がちょうど `Status:` のもの（進捗画面にある `Status: <メッセージ>` とは別）。
 
@@ -1539,4 +1541,115 @@ fn ui036_gap_between_screen_scroll_and_pinned_rows() {
             "{name}: スクロール領域の下端と固定した要素の上端の間隔が違う: {gap}（期待値 {expected}）"
         );
     }
+}
+
+/// UI-037/038 の画面を作り、出力先を一時フォルダの下に設定する
+///
+/// 空の出力先は利用者の実際のダウンロードフォルダに落ちるので、空でなく一時フォルダの下であることを確かめてから設定する。
+fn log_export_app(temp: &std::path::Path, folder: &std::path::Path) -> ZoomDownloaderApp {
+    let dir = folder.to_str().unwrap();
+    assert!(!dir.trim().is_empty() && dir.starts_with(temp.to_str().unwrap()));
+    let mut app = error_app();
+    app.set_output_dir(dir);
+    app
+}
+
+/// `ログ出力` ボタンの中心をポインタでクリックし、さらに 2 フレーム回して最後のフレームを返す
+fn click_log_export(app: &mut ZoomDownloaderApp) -> Measured {
+    let (mut probe, measured) = measure(app);
+    let pos = measured.button("ログ出力").center();
+    probe.click(app, pos);
+    probe.frames(app, 2)
+}
+
+/// UI-037: エラー画面の `ログ出力` は、まだない出力先のフォルダを作ってログを書き、エラー画面はそのままであること
+///
+/// 出力先は最初のダウンロードで初めて作られるので、ダウンロード前のエラーでもログを出せなければならない。
+#[test]
+fn ui037_log_export_creates_the_output_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("not_yet").join("created");
+    let mut app = log_export_app(temp.path(), &folder);
+
+    let m = click_log_export(&mut app);
+
+    let files: Vec<_> = std::fs::read_dir(&folder)
+        .expect("出力先のフォルダが作られていない")
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "ログファイルが1つのはず: {files:?}");
+    let name = files[0].file_name().unwrap().to_string_lossy().to_string();
+    assert!(
+        name.starts_with("zoom_video_mover_log_") && name.ends_with(".txt"),
+        "{name}"
+    );
+    let content = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(content.starts_with("=== Zoom Video Mover Log Export ==="));
+    assert!(
+        app.status_message()
+            .starts_with("Log exported successfully: ")
+            && app.status_message().contains(&folder.display().to_string()),
+        "ステータス: {}",
+        app.status_message()
+    );
+    assert!(!app.status_is_error());
+    // ステータスバーに、その種類の色で描画されている
+    assert_eq!(m.text_color(app.status_message()), app.status_color());
+    assert_eq!(*app.current_screen(), AppScreen::Error);
+    assert_eq!(app.error_message(), "diag error message");
+    assert_eq!(
+        app.error_kind(),
+        zoom_video_mover_lib::gui::ErrorKind::Network
+    );
+    assert_eq!(
+        app.error_retry(),
+        Some(zoom_video_mover_lib::gui::RetryAction::Download)
+    );
+    assert_eq!(m.count(Role::Button, "リトライ"), 1);
+}
+
+/// UI-038: `ログ出力` が失敗しても、エラー画面（メッセージ・種類・リトライ・詳細）は変わらず、
+/// 理由がステータスバーとログに出ること
+///
+/// 出力先の親が通常のファイルなので、フォルダを作れない。
+#[test]
+fn ui038_failed_log_export_keeps_the_error_screen() {
+    let temp = tempfile::tempdir().unwrap();
+    let blocker = temp.path().join("blocker.txt");
+    std::fs::write(&blocker, "original").unwrap();
+    let mut app = log_export_app(temp.path(), &blocker.join("sub"));
+    // fixture が送った Error を先に反映させてから目印を入れる（反映で詳細が上書きされるため）
+    app.process_messages_for_test();
+    app.set_error_details("sentinel details".to_string());
+    let logs_before = app.log_entries().len();
+
+    let m = click_log_export(&mut app);
+
+    assert!(
+        app.status_message().starts_with("Failed to export log: "),
+        "ステータス: {}",
+        app.status_message()
+    );
+    assert!(app.status_is_error());
+    // ステータスバーに、エラーの色で描画されている（エラー画面でも、利用者に見える）
+    assert_eq!(m.text_color(app.status_message()), app.status_color());
+    assert_eq!(*app.current_screen(), AppScreen::Error);
+    assert_eq!(app.error_message(), "diag error message");
+    assert_eq!(
+        app.error_kind(),
+        zoom_video_mover_lib::gui::ErrorKind::Network
+    );
+    assert_eq!(
+        app.error_retry(),
+        Some(zoom_video_mover_lib::gui::RetryAction::Download)
+    );
+    assert_eq!(app.error_details(), "sentinel details");
+    assert_eq!(m.count(Role::Button, "リトライ"), 1);
+    let logs = app.log_entries();
+    assert_eq!(logs.len(), logs_before + 1);
+    let last = logs.last().unwrap();
+    assert_eq!(last.level, LogLevel::Error);
+    assert!(last.message.starts_with("Failed to export log: "));
+    assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "original");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
 }

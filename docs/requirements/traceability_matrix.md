@@ -657,7 +657,7 @@ impl CrossProcessImpactAnalyzer {
 | **NFR002** | **信頼性要件** | | | | | | | | |
 | NFR002-1 | エラーハンドリング | ARCHITECTURE.md:エラー処理戦略 | src/errors.rs | `AppError`, `AppResult` | src/errors.rs `test_error_creation` | SC006:エラー表示画面 | OP008:エラー処理・回復 | FN007:エラー処理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
 | NFR002-2 | 詳細エラー分類 | zoom_api_specifications.md:エラーハンドリング | src/messages.rs | `ErrorKind::classify()` | tests/gui_tests/state_tests.rs `st021_error_kind_uses_typed_error` | SC006:エラー表示画面 | OP008:エラー処理・回復 | FN007:エラー処理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
-| NFR002-3 | ログ出力 | requirements.md:信頼性 | src/gui/actions.rs | `log` / `env_logger`、GUIログの `export_logs()` | tests/gui_tests/state_tests.rs `st010_log_exported_updates_status` | - | - | FN009:ログ出力機能 | ✅ 実装・テスト確認済み(2026-12-13) |
+| NFR002-3 | ログ出力 | requirements.md:信頼性 | src/gui/actions.rs | `log` / `env_logger`、GUIログの `export_logs()` | tests/gui_tests/state_tests.rs `st010_log_exported_updates_status`、tests/gui_tests/state_tests.rs `st032_log_export_failed_changes_only_status_and_log`、tests/gui_tests/layout_tests.rs `ui037_log_export_creates_the_output_folder` / `ui038_failed_log_export_keeps_the_error_screen` | - | - | FN009:ログ出力機能 | ✅ 実装・テスト確認済み(2026-12-14) |
 | **NFR003** | **セキュリティ要件** | | | | | | | | |
 | NFR003-1 | OAuth情報保護 | requirements.md:セキュリティ | src/lib.rs, src/components/crypto.rs | `Config::save_to_file()`（`client_secret_encrypted`）, `CryptoComponent` | src/lib.rs `test_config_roundtrip_does_not_store_plain_secret`, src/components/crypto.rs `test_encryption_roundtrip` | SC002:設定画面 | OP002:設定入力・保存 | FN001:設定管理機能 | ✅ 実装・テスト確認済み(2026-12-13) |
 | NFR003-2 | HTTPS通信強制 | ARCHITECTURE.md:技術選定 | - | HTTPS接続の強制を行う専用コードは確認できない（API/OAuthのURLがHTTPSの固定値） | - | - | - | FN002:OAuth認証機能 | 未検証(2026-12-13) |

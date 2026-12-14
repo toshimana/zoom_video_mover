@@ -46,6 +46,10 @@ impl ZoomDownloaderApp {
         &self.error_message
     }
 
+    pub fn error_details(&self) -> &str {
+        &self.error_details
+    }
+
     pub fn status_message(&self) -> &str {
         &self.status.message
     }
@@ -135,6 +139,10 @@ impl ZoomDownloaderApp {
 
     pub fn set_error_message(&mut self, msg: String) {
         self.error_message = msg;
+    }
+
+    pub fn set_error_details(&mut self, v: String) {
+        self.error_details = v;
     }
 
     pub fn set_recordings(&mut self, recordings: Option<RecordingSearchResponse>) {
