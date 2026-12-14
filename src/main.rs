@@ -1,6 +1,6 @@
 use eframe::egui;
 use zoom_video_mover_lib::gui::{setup_gui_appearance, DEFAULT_WINDOW_SIZE};
-use zoom_video_mover_lib::windows_console;
+use zoom_video_mover_lib::{window_placement, windows_console};
 
 use zoom_video_mover_lib::ZoomDownloaderApp;
 
@@ -46,6 +46,10 @@ fn main() -> Result<(), eframe::Error> {
             windows_console::println_japanese(
                 "GUI appearance setup completed - using default fonts with enhanced visibility",
             );
+
+            // 既定の大きさが画面に収まらない環境（小さい画面・表示倍率の大きい画面）では、
+            // 表示する前に、タスクバーを除いた範囲（作業領域）に収める。Windows のみ。
+            window_placement::fit_to_work_area(cc);
 
             Ok(Box::new(ZoomDownloaderApp::default()))
         }),

@@ -45,6 +45,10 @@ egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"
 # （Linux の Wayland 向けのウィンドウ装飾とライブラリの実行時ロード）を補うためだけに指定する。
 # 版は eframe が要求する winit に合わせること（ずれると winit が二重になり、この指定が効かなくなる）。
 winit = "0.30"
+# 起動時にウィンドウをモニターの作業領域に収める処理（src/window_placement.rs）で、
+# eframe のウィンドウから Win32 のハンドル（HWND）を取り出すために使う。eframe はこのクレートを再公開しない。
+# 版は eframe が使うものに合わせること（ずれるとトレイトが別物になり、eframe のウィンドウに使えなくなる）。
+raw-window-handle = "0.6"
 
 # Error handling (thiserror policy compliance)
 thiserror = "2.0"
@@ -94,4 +98,5 @@ path = "tests/gui_tests.rs"
 required-features = ["test-support"]
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.101", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography"] }
+# Win32_UI_WindowsAndMessaging / Win32_Graphics_Gdi: 起動時にウィンドウを作業領域に収める処理（src/window_placement.rs）
+windows = { version = "0.101", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }

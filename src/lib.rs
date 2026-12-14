@@ -7,6 +7,7 @@
 //! - services / services_impl: サービス層（外部依存の抽象と本番実装）
 //! - gui: プレゼンテーション層
 //! - windows_console: プラットフォーム固有処理層
+//! - window_placement: プラットフォーム固有処理層（起動時にウィンドウを作業領域に収める）
 //!
 //! 依存方向は gui -> services -> components。services は gui に依存しない
 //! （両者が使うメッセージ型は messages に置く）。
@@ -17,6 +18,7 @@ pub mod gui;
 pub mod messages;
 pub mod services;
 pub mod services_impl;
+pub mod window_placement;
 pub mod windows_console;
 
 // 公開API

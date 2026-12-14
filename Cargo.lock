@@ -6097,6 +6097,7 @@ dependencies = [
  "open",
  "pollster",
  "proptest",
+ "raw-window-handle",
  "reqwest",
  "serde",
  "serde_json",

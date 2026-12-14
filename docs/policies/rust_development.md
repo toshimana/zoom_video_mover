@@ -10,6 +10,7 @@ src/
 ├── services.rs        # サービスインターフェース（トレイト定義）
 ├── services_impl.rs   # サービス実装
 ├── windows_console.rs # Windows固有のコンソール処理
+├── window_placement.rs# 起動時にウィンドウを画面の作業領域に収める処理（Windowsのみ動作）
 ├── gui/               # GUI実装（eframe/egui）
 │   ├── mod.rs         # ZoomDownloaderApp・タブ描画
 │   ├── state.rs       # メッセージ処理・状態更新
