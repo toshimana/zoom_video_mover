@@ -459,8 +459,10 @@ mod gui {
             _sender: UiSender,
             _control: DownloadControl,
         ) -> Result<DownloadOutcome, Box<dyn std::error::Error + Send + Sync>> {
-            self.started.fetch_add(1, Ordering::SeqCst);
+            // `running` を先に増やす。テストは `started` が n になるのを待ってから `running` を読むので、
+            // この順なら、`started == n` を見た時点で n 個とも `running` に数えられている
             self.running.fetch_add(1, Ordering::SeqCst);
+            self.started.fetch_add(1, Ordering::SeqCst);
             // 解放されなければ 20 秒で諦める
             let deadline = Instant::now() + Duration::from_secs(20);
             while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
