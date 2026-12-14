@@ -168,22 +168,27 @@ jobs:
       - name: Audit axioms
         run: lake env lean ZvmSpec/Audit.lean
 
-      # 監査が見ない Vectors.lean も含めて、未完成の証明・計算結果を信頼する証明・独自の公理・unsafe・partial がないこと
+      # 監査が見ない Vectors.lean も含めて、未完成の証明・計算結果を信頼する証明・独自の公理・unsafe・partial がないこと。
+      # 監査が調べるのは公理だけなので、公理を足さずに検証を弱められるものも、ここで禁じる:
+      #   implemented_by / extern … 表を作る実行ファイルの計算だけを、証明した定義とは別のものに差し替える
+      #   skipKernelTC             … カーネルによる証明の検査を飛ばす（lakefile.toml のオプションでも指定できる）
+      # 文字列の一致で調べるので、コメントの中の語でも失敗する。
       - name: Forbidden words
         run: |
-          if grep -nE '\bsorry\b|native_decide|^\s*(private |protected )?axiom\b|\bunsafe\b|^\s*(private |protected )?partial\b' ZvmSpec.lean ZvmSpec/*.lean Vectors.lean; then
-            echo "::error::Lean のソースに禁止語（sorry / native_decide / axiom / unsafe / partial）があります"
+          if grep -nE '\bsorry\b|native_decide|^\s*(private |protected )?axiom\b|\bunsafe\b|^\s*(private |protected )?partial\b|\bimplemented_by\b|\bextern\b|skipKernelTC' lakefile.toml ZvmSpec.lean ZvmSpec/*.lean Vectors.lean; then
+            echo "::error::Lean のソースに禁止語（sorry / native_decide / axiom / unsafe / partial / implemented_by / extern / skipKernelTC）があります"
             exit 1
           fi
 
       # コミット済みの表が、モデルから作り直したものと一致すること（モデルを変えて表を更新し忘れた場合を検出する）。
       # 先に消すのは、モデルが書き出さなくなった表が残っている場合も検出するため。
+      # 判定は git status で行う（変更・削除・未追跡のどれも出る）。git diff --stat は、どの表が違うかを見せるためだけ。
       - name: Regenerate vectors and compare with the committed ones
         run: |
           lake build --wfail vectors
           rm -f vectors/*.tsv
           lake exe vectors
-          git diff --stat --exit-code -- vectors
+          git diff --stat -- vectors
           changed="$(git status --porcelain -- vectors)"
           if [ -n "$changed" ]; then
             echo "$changed"
