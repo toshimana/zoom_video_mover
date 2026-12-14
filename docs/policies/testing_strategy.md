@@ -89,6 +89,36 @@ proptest! {
 }
 ```
 
+## Lean の形式モデルとの照合テスト
+
+入出力を伴わない計算と状態遷移について、Lean 4 のモデル（`formal/`）で性質を証明し、モデルが計算した入出力の表（`formal/vectors/*.tsv`）と実装が一致することを Rust のテストで確かめます。対象・定理・限界は [formal/README.md](../../formal/README.md) を参照してください。
+
+表は `include_str!` でコンパイル時に埋め込むので、`cargo test` に Lean は不要です。
+
+### テストの種類と置き場所
+
+| 種類 | 名前の規則 | 置き場所 |
+|---|---|---|
+| 照合テスト（公開関数） | `*_matches_lean_model`、`*_match_lean_model` | `tests/lean_conformance.rs` |
+| 照合テスト（非公開関数） | `*_matches_lean_model` | 各モジュールの `#[cfg(test)]`（`src/components/download.rs`、`src/services_impl.rs`、`src/gui/state.rs`） |
+| 照合テスト（GUI の状態機械） | `app_trace_*` | `tests/gui_tests/app_trace_tests.rs` |
+| 反例の再現テスト | `finding_*_reproduces` | `tests/lean_findings.rs`、`src/components/api.rs`、`src/services_impl.rs`、`src/gui/config_io.rs` |
+
+### 規則
+
+- 表は手で編集しません。モデルを変えたら `cd formal && lake exe vectors` で作り直してコミットします（CI の `lean` ジョブが、作り直した表とコミット済みの表の差を検査します）。
+- 照合テストが失敗したら、まずモデルの誤りとして調べます。実装が doc コメントの契約に反している場合は、モデルは実装どおりにし、契約のほうを反例として記録して、再現テストを足します。
+- 反例の再現テストは、現在の挙動をそのまま assert します。挙動を直したら、「期待する挙動」の assert に書き換えます。
+
+### 実行コマンド
+
+```bash
+cargo test --all-features --test lean_conformance      # 公開関数の照合（6 件）
+cargo test --all-features --lib matches_lean_model      # 非公開関数の照合（4 件）
+cargo test --all-features --test gui_tests app_trace    # GUI の状態機械の照合（3 件）
+cargo test --all-features --test lean_findings          # 反例の再現（10 件。うち 4 件は test-support フィーチャが必要）
+```
+
 ## 日時・日付の検証規約
 
 ### 必須要件
@@ -103,3 +133,4 @@ proptest! {
 - **テスト成功率**: 100%（`cargo test --all-features`）
 - **Propertyテストのケース数**: `property_tests_extended.rs` は1000ケース、それ以外はproptestの既定値（256）または `PROPTEST_CASES`
 - **境界値検証**: マルチバイト文字の切り詰め・ファイル名衝突・Windows予約名などを回帰テストで確認
+- **形式モデルとの照合**: `formal/vectors/` の全表（11 表）が実装と一致し、表を作り直しても差分が出ない

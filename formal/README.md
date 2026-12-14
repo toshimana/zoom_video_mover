@@ -1,0 +1,357 @@
+# 形式モデル（Lean 4）
+
+このフォルダには、実装のうち入出力を伴わない計算と状態遷移を Lean 4 で書き直した**モデル**と、その性質の**証明**がある。
+
+モデルが計算した入出力の表（`vectors/*.tsv`）をリポジトリに置き、Rust のテストが「実装も同じ結果を返すこと」を 1 行ずつ確かめる（照合テスト）。
+
+- モデルと証明: `ZvmSpec/*.lean`
+- 表を書き出すプログラム: `Vectors.lean`（`lake exe vectors`）
+- 照合テスト（Rust）: `tests/lean_conformance.rs`、`tests/gui_tests/app_trace_tests.rs`、各モジュールの `#[cfg(test)]`
+- 反例の再現テスト（Rust）: `tests/lean_findings.rs` ほか
+
+`cargo test` は表を読むだけなので、Lean を導入していなくても実行できる。Lean が必要なのは、このフォルダの中身を変えるときだけ。
+
+## 確かめられること・確かめられないこと
+
+### 確かめられること
+
+- モデルについての定理は、Lean が検査した証明。未完成の証明（`sorry`）、コンパイラの計算結果を信頼する証明（`native_decide`）、独自の公理は使っていない（「公理の監査」を参照）。
+- モデルと実装の一致は、照合テストが調べた入力（11 表、計 63,251 行）の範囲で確かめている。
+- 実装が満たしていない性質は、Lean の定理（反例）と、同じ入力で実装でも起きることを確かめる Rust のテストの両方で記録している（「見つかった反例」を参照）。
+
+### 確かめられないこと（限界）
+
+- Lean が証明するのは**モデル**の性質。モデルは Rust のコードを読んで手で書き写したもので、表にない入力での一致は保証されない。
+- 定理の文が意図どおりか（仮定が強すぎないか、対象を取り違えていないか）は、機械では確かめられない。下の対応表で人が確認する。
+- 対象外: HTTP 通信、ファイルの読み書き、暗号（DPAPI・AES-GCM）、描画、tokio の並行動作（複数のワーカー、キュー、`stop_downloads`）。
+- 表のないモデル（コードを読んで写しただけで、実装との照合はしていないもの）:
+  - `run_task` のリトライループ（`Control.runTask`）と、`send_with_retry` の試行回数（`Control.sendWithRetry`）
+  - `get_valid_token` の更新判定（`Auth.shouldRefresh`）
+  - `exchange_code_for_token` の state の扱い（`Auth.exchange`）。反例 5 の再現テストが、1 つの経路だけを確かめている
+  - タスク ID の作り方（`Selection.taskId`）
+- 時刻: 実装（`AuthToken::is_valid` など）は現在時刻を内部で読む。そのため `auth_time.tsv` の入力は、結果が変わる境目から 500 ミリ秒離してあり、境目ちょうど（`<` と `≤` の違い）は表では確かめられない。
+- 浮動小数点: 進捗率は、Lean では (分子, 分母) の整数の組で表す。照合テストは、表の分子 ÷ 分母を f64 で計算して f32 にした値と、実装の戻り値を比べる。
+- 数の範囲: u64 / usize の溢れ（D）と、chrono が表せる日付の範囲の端（C）は扱わない。
+- 文字: 大文字化・小文字化は ASCII の範囲だけをモデルにしている（F）。Rust の `to_uppercase` / `to_lowercase` は Unicode 全体を扱うので、ASCII 以外で大文字・小文字だけが違うパスは、モデルでは別のパスになる。予約名の判定は、予約名の文字に大文字化される非 ASCII の文字がないので一致する見込みで、表に `ı`・`ſ` などを入れて確かめている。
+- GUI: 照合の対象は、モデルにある出来事（利用者の操作と、バックグラウンド処理から届くメッセージ。引数の違いを含めて 39 通り）。モデルにないボタン（設定を保存、コピー、ブラウザで開く、ログ出力）と、ステータス行・ログの内容は対象外。
+- `Vectors.lean`（表を書き出すプログラム）は、証明を含まないので公理の監査の対象外。
+
+## 実行手順
+
+前提は [elan](https://github.com/leanprover/elan) が導入されていること。Lean の版は `lean-toolchain`（`leanprover/lean4:v4.36.0`）で固定していて、`lake` を最初に実行したときに elan がその版を取得する。Mathlib などの外部パッケージは使っていない。
+
+```bash
+cd formal
+lake build --wfail                 # モデルと証明をビルドする（公理の監査を含む）。警告も失敗にする
+lake env lean ZvmSpec/Audit.lean   # 公理の監査だけをやり直す
+lake exe vectors                   # 照合用の表（vectors/*.tsv）を書き出す
+git status --short -- vectors      # 何も出なければ、コミット済みの表は最新
+cd ..
+cargo test --all-features          # 表と実装の照合（Lean は不要）
+```
+
+何もビルドされていない状態からの `lake build` は、手元では 2 分弱かかる。
+
+## 構成
+
+```
+formal/
+├── lean-toolchain        # Lean の版（leanprover/lean4:v4.36.0）
+├── lakefile.toml         # Lake の設定（外部パッケージなし）
+├── lake-manifest.json
+├── ZvmSpec.lean          # ルート（下の各モジュールを import する）
+├── ZvmSpec/
+│   ├── Geometry.lean     # A   ウィンドウの配置
+│   ├── Control.lean      # B   ダウンロードの制御とリトライ
+│   ├── Chunks.lean       # C   日付範囲の月分割
+│   ├── Progress.lean     # D   進捗表示
+│   ├── AppState.lean     # E-1 GUI の状態機械（現状モデル）と不変条件
+│   ├── AppDesign.lean    # E-2 依存型による設計と、現状モデルとの対応
+│   ├── AppTrace.lean     # E-3 GUI の照合用の表（出来事の列）を作る計算
+│   ├── Findings.lean     # E   反例（現状の実装で破れる性質）
+│   ├── Paths.lean        # F   ファイル名とパス
+│   ├── Auth.lean         # G   トークンの有効性と認証フロー
+│   ├── Selection.lean    # H   選択キーの解決
+│   └── Audit.lean        # 公理の監査（ビルドのときに実行される）
+├── Vectors.lean          # 表を書き出す実行ファイル（lake exe vectors）
+└── vectors/*.tsv         # 書き出した表（コミットする。改行は LF 固定。手で編集しない）
+```
+
+## 対応表（モデル ↔ 実装 ↔ 定理 ↔ 仮定）
+
+「仮定」が「なし」の定理は、モデルのすべての入力について成り立つ。定理の名前は、各ファイルの名前空間（`ZvmSpec.Geometry` など）の中のもの。
+
+### A. ウィンドウの配置（`Geometry.lean`）
+
+- 実装: `src/window_placement.rs` の `fit_axis`、`fit_rect`
+- モデル: `fitAxis`、`fitRect`。Rust は i32 を i64 に広げて計算するので、Lean では `Int` で計算する。最後の `i32::try_from` は「i32 の範囲にあれば `some`」として写す
+- 表と照合テスト: `fit_rect.tsv` ↔ `tests/lean_conformance.rs` の `fit_rect_matches_lean_model`
+
+| 定理 | 内容 | 仮定 |
+|---|---|---|
+| `fitRect_some` | `some r` を返したなら、`r` は作業領域の中にあり、i32 の範囲にあり、幅と高さは正で、元のウィンドウとは異なる。幅と高さは、元のウィンドウと作業領域の小さいほう | なし |
+| `fitRect_idempotent` | `some r` を返したなら、`r` をもう一度収めると `none`（冪等） | なし |
+| `fitRect_none_iff_contains` | `none` を返す ⇔ ウィンドウが作業領域に収まっている | ウィンドウと作業領域の幅と高さが正。作業領域が i32 の範囲 |
+| `fitRect_none_of_degenerate` | ウィンドウか作業領域の幅または高さが 0 以下なら `none` | なし |
+| `fitRect_keeps_fitting_x`、`fitRect_keeps_fitting_y` | 収まっている軸は動かない | なし |
+| `fitAxis_spec` | 必ず `some` を返す（i32 への変換は失敗しない） | 作業領域の両端が i32 の範囲。ウィンドウと作業領域の長さが正 |
+| `fitAxis_clamp_pre` | `clamp` の前提（下限 ≤ 上限）は必ず成り立つ（Rust の `clamp` はパニックしない） | ウィンドウと作業領域の長さが正 |
+
+### B. ダウンロードの制御とリトライ（`Control.lean`）
+
+- 実装: `src/components/download.rs` の `DownloadControl::{pause, resume, cancel}`、`retry_backoff_delay`、`run_task` のリトライループ。`src/components/api.rs` の `send_with_retry`
+- モデル: `applyOp`（操作列への適用は `run`）、`retryBackoffDelay`、`runTask`、`sendWithRetry`。`Duration` はナノ秒の自然数で表す。HTTP の結果やキャンセルの時機は、試行番号から結果を返す関数として外から与え、どんな関数に対しても成り立つ性質を示す
+- 表と照合テスト: `control_ops.tsv` ↔ `tests/lean_conformance.rs` の `download_control_ops_match_lean_model`、`retry_backoff.tsv` ↔ `src/components/download.rs` の `retry_backoff_delay_matches_lean_model`。`runTask` と `sendWithRetry` には表がない
+
+| 定理 | 内容 | 仮定 |
+|---|---|---|
+| `cancelled_absorbing` | Cancelled は終端状態。どんな操作列でも変わらない | なし |
+| `cancel_is_final` | `cancel` の後は、どんな操作が続いても Cancelled | なし |
+| `not_cancelled_without_cancel` | `cancel` を含まない操作列では Cancelled にならない | 始めの状態が Cancelled でない |
+| `pause_spec`、`resume_spec` | `pause` は Running のときだけ Paused にし、`resume` は Paused のときだけ Running にする | なし |
+| `retryBackoffDelay_le_max` | 待機時間は上限（60 秒）以下 | なし |
+| `retryBackoffDelay_mono` | 待機時間は、失敗回数について単調（減らない） | なし |
+| `retryBackoffDelay_spec` | 待機時間は `base * 2^(失敗回数 − 1)` を上限で頭打ちにした値（doc コメントの事後条件） | `base * 2^16` が上限以上（base が約 0.92 ミリ秒以上） |
+| `runTask_attempts_bound` | ダウンロードの試行回数は 1 回以上、`max(1, max_retries)` 回以下（ループは止まる） | なし |
+| `runTask_completed` | 完了で終わるのは、最後の試行が成功したときだけ | なし |
+| `sendWithRetry_bound` | API のリクエストは 1 回以上、`max_retries + 2` 回以下（401 によるトークン更新の後の 1 回を含む） | なし |
+| `sendWithRetry_bound_no_401` | リクエストは `max_retries + 1` 回以下 | 401 が返らない |
+| `retry_count_differs` | 同じ `max_retries = n` でも、失敗し続けたときの試行回数は、ダウンロード側が n 回、API 側が n + 1 回（食い違いの記録） | n ≥ 1 |
+
+### C. 日付範囲の月分割（`Chunks.lean`）
+
+- 実装: `src/services_impl.rs` の `split_into_monthly_chunks`
+- モデル: `split`。日付は順序を保つ整数（キー）で表す。暦は「翌月 1 日は当日より後」「翌日は当日より後」だけを仮定した抽象（`Calendar`）の上で証明する。表の生成には具体的な暦（`civil`）を使い、それが `Calendar` の仮定を満たすことを証明している
+- 仮定: chrono が表せる日付の範囲の端（`NaiveDate::MAX` の付近）は扱わない
+- 表と照合テスト: `monthly_chunks.tsv` ↔ `src/services_impl.rs` の `split_into_monthly_chunks_matches_lean_model`
+
+| 定理 | 内容 | 仮定 |
+|---|---|---|
+| `split_eq_nil_iff` | 結果が空 ⇔ `from > to` | なし |
+| `split_head` | 先頭のチャンクは `from` から始まる | `from ≤ to` |
+| `split_last` | 末尾のチャンクは `to` の翌日で終わる | `from ≤ to` |
+| `split_adjacent` | 隣り合うチャンクは端を共有する（すき間も重なりもない） | なし |
+| `split_chunk` | 各チャンクは空でなく、範囲の中にあり、翌月 1 日を越えない（1 か月以内） | なし |
+| `split_covers` | 範囲内のどの日付も、どれかのチャンク（半開区間）に入る | なし |
+| `split_length_le` | チャンクの数は、範囲の日数以下（ループは止まる） | なし |
+| `split_chunk_civil` | 具体的な暦でも `split_chunk` の結論が成り立つ | なし |
+
+### D. 進捗表示（`Progress.lean`）
+
+- 実装: `src/gui/state.rs` の `DownloadView::{apply, update_file, current_entry}`、`src/messages.rs` の `OverallProgressSnapshot::{finished_files, fraction}`
+- モデル: `apply`、`updateFile`、`currentEntry`、`Overall.fraction`。バイト数や件数は自然数で表す。進捗率は (分子, 分母) の組で表す
+- 表と照合テスト: `download_view.tsv` ↔ `src/gui/state.rs` の `download_view_apply_matches_lean_model`、`overall_fraction.tsv` ↔ `tests/lean_conformance.rs` の `overall_fraction_matches_lean_model`
+
+| 定理 | 内容 | 仮定 |
+|---|---|---|
+| `foldl_apply_wf` | 空の状態からどんなイベント列を適用しても、不変条件（ファイル名は重複せず、現在ファイルは進行中の一覧にある）が成り立つ | なし |
+| `currentEntry_isSome` | 現在ファイルがあれば、`current_entry` は必ず値を返す | 不変条件が成り立つ |
+| `updateFile_spec` | `update_file` の後、そのファイルが現在ファイルになり、(受信, 総バイト) が記録されている | なし |
+| `finished_removes` | 終了したファイルは一覧から外れる | なし |
+| `fraction_bounds` | 進捗率は 0〜1（分母は正で、分子は分母以下） | なし |
+| `fraction_by_bytes` | 進捗率はバイト数基準で、受信バイト数は総バイト数で頭打ちになる | 総バイト数が分かっていて正 |
+| `clamp_is_needed` | 頭打ちが実際に必要になる値（終了数 > 総数）を、型は排除していない（記録） | なし |
+
+### E. GUI の状態機械（`AppState.lean`、`Findings.lean`、`AppDesign.lean`、`AppTrace.lean`）
+
+- 実装: `src/gui/mod.rs` の `ZoomDownloaderApp`、`src/gui/state.rs` の `apply_message` / `finish_download` / `on_credentials_edited`、`src/gui/actions.rs` の各操作、`src/gui/config_io.rs` の `load_config_from`、`src/gui/screens/*.rs` のボタンの表示と有効の条件
+- モデル（`AppState.lean`）:
+  - `App`: `ZoomDownloaderApp` を 17 項目に抽象化したもの。文字列や一覧は「空か、そうでないか」だけを残す
+  - `Env`: 実装にない補助の状態。バックグラウンドで動いていて、まだ結果のメッセージが処理されていない処理の数
+  - `Event`: 利用者の操作と、届くメッセージ
+  - `enabled`: その操作のボタンが画面に表示されていて押せるか
+  - `step`: 遷移。関数の中の条件分岐も含めて実装どおりに写す
+  - `Reachable`: 起動直後から、起こり得る出来事だけで到達できる状態
+- 表と照合テスト: `app_trace.tsv` ↔ `tests/gui_tests/app_trace_tests.rs` の `app_trace_matches_model`。起動直後から始まる出来事の列 312 本（15,901 歩）を、実物の画面のボタンのクリックと実物のバックグラウンド処理で再生し、1 歩ごとに「状態 17 項目」「動いている処理の数」「押せる操作の集合」を比べる
+
+| 定理 | 内容 | 仮定 |
+|---|---|---|
+| `inv_of_reachable` | 到達可能なすべての状態で、不変条件 `Inv`（下の 9 項目）が成り立つ | なし |
+| `selection_needs_recordings` | 到達可能なすべての状態で、選択があるなら録画リストがある | なし |
+| `error_screen_has_retry` | 到達可能なすべての状態で、エラー画面ならリトライの操作が残っている（「リトライ」は必ず押せる） | なし |
+
+`Inv` の 9 項目:
+
+1. 一時停止中ならダウンロード中
+2. キャンセル中ならダウンロード中
+3. 一時停止中とキャンセル中は同時に成り立たない
+4. ダウンロード中 ⇔ 制御のハンドルを持っている
+5. ハンドルの制御状態は、一時停止・キャンセルのフラグと一致する
+6. 認証中なら認証 URL がある
+7. 検索中の表示なら、検索の処理が動いている
+8. 進捗画面なら、ダウンロード中か、ログがある
+9. エラー画面なら、エラーの内容がある
+
+成り立ってほしいが現状の実装では破れる性質（`NoOrphan`、`SingleBatch`、`AuthExclusive`、`ConfigLoadedMeansFilled`、`RecordingsNeedsSession`、`SingleAuthUrlRequest`）は、`Findings.lean` に反例がある（「見つかった反例」の 6〜9 と、その下の補足）。
+
+#### 依存型による設計（`AppDesign.lean`）
+
+現状モデルは bool と Option を並べた直積型で、矛盾した組合せも値として書ける。`AppDesign.lean` は、矛盾した組合せを**値として書けない**型を定義し、現状モデルとの関係を証明している。この設計に合わせて Rust を作り替えることは、行っていない。
+
+設計の要点:
+
+- ダウンロードの状態は 1 つの和型（`DownloadPhase`）。3 つの bool と制御のハンドルは、そこから決まる
+- 認証の状態も 1 つの和型（`AuthPhase`）。「認証中かつ認証済み」は書けない
+- 画面は認証の状態で添字づけた型（`ScreenD`）。録画リストの画面は、認証済みのときにしか作れない。エラーの内容とリトライは、エラー画面の値が持つ
+- `config_loaded` は持たない（資格情報が揃っているかどうかから決まる）
+- エラーは、どの操作のエラーかで扱いを分ける（ダウンロードを終わらせるのは、ダウンロードのエラーだけ）
+- 認証 URL の生成と検索は、同時に 1 つまで
+
+| 定理 | 内容 |
+|---|---|
+| `flat_noOrphan`、`flat_singleBatch`、`flat_authExclusive`、`flat_configLoaded`、`flat_recordingsNeedsSession`、`flat_singleAuthUrlRequest` | 設計の型のどの値も、現状モデルに写す（`flat`）と、上の破れていた 6 つの性質を満たす。到達可能性によらず、型の作りから従う |
+| `flat_flags_consistent` | `Inv` のうちフラグどうしの関係（8 項目）は、設計のどの値でも成り立つ |
+| `downloadPhase_exact` | ダウンロードの 3 つの bool と制御のハンドルの組合せ 32 通りのうち、設計の型が表すのは 4 通りだけで、それは不変条件を満たす組合せとちょうど一致する |
+| `step_agrees_iff`（`step_agrees`、`step_differs`） | 起こり得る出来事について、現状の実装と設計の遷移が一致するのは、`differs` に挙げた場合でないとき、かつそのときに限る |
+
+`differs` に挙げた場合（設計が直している箇所）:
+
+- 資格情報が揃っていない設定を読み込む（現状は `config_loaded = true` にする）
+- 認証 URL の生成中に、もう一度「認証開始」を押す、またはそのリトライ（現状は 2 つ目を起動する）
+- 認証済みのときに認証 URL が届く（現状は認証中にする）
+- ダウンロード中・検索中に、別の操作のエラーが届く（現状はどちらも解除する）
+- 認証していないときに、進捗画面でダウンロードが終わる（現状は録画リストの画面にする）
+- 認証していないときのリトライ（現状は録画リストの画面にする）と、検索中の検索のリトライ（現状は 2 つ目を起動する）
+
+### F. ファイル名とパス（`Paths.lean`）
+
+- 実装: `src/lib.rs` の `truncate_at_char_boundary`、`sanitize_filename`、`sanitize_component`、`build_file_path`、`generate_file_path`、`generate_unique_file_paths`。`src/components/api.rs` の `RecordingFileType`（表示名・拡張子）と `RecordingFile::stable_id`
+- モデル: `truncate`、`sanitize`、`sanitizeComponent`、`buildFilePath`、`generateFilePath`、`generateUniqueFilePaths`。文字列は文字のリストで表し、バイト長は UTF-8 の長さ。制御文字と空白の分類は、Rust に合わせて明示的に定義する
+- 仮定: 大文字化・小文字化は ASCII の範囲だけ（「確かめられないこと」を参照）
+- 表と照合テスト: `sanitize_filename.tsv` ↔ `tests/lean_conformance.rs` の `sanitize_filename_matches_lean_model`、`unique_file_paths.tsv` ↔ 同じファイルの `generate_unique_file_paths_matches_lean_model`
+
+| 定理 | 内容 | 仮定 |
+|---|---|---|
+| `truncate_prefix`、`truncate_byteLen_le`、`truncate_of_le` | 切り詰めの結果は入力の先頭部分で、`max_bytes` 以下。収まっていれば全体を返す | なし |
+| `sanitize_ne_nil` | 結果は空でない | なし |
+| `sanitize_byteLen_le` | 結果は 200 バイト以下 | なし |
+| `sanitize_no_forbidden` | 結果は、置き換える対象の文字（`/ \ : * ? " < >` と縦棒）を含まない | なし |
+| `sanitize_no_control` | 結果は制御文字を含まない | なし |
+| `sanitize_last` | 結果の末尾は `.` でも空白でもない | なし |
+| `sanitize_not_reserved` | 結果は Windows の予約名と一致しない（大文字・小文字を区別しない） | 入力が 200 バイト以下 |
+| `generateUniqueFilePaths_length` | 返り値の長さは入力と同じ | なし |
+| `generateUniqueFilePaths_nodup` | 返り値のパスは、ASCII の大文字・小文字を区別せずに比べて、互いに異なる | なし |
+| `findFree_isSome` | 衝突したときの連番のループは、必ず空きを見つける（止まる） | 連番の候補が互いに異なる（実際のパスの組み立てについては `buildFilePath_numbered_inj` で証明済み） |
+
+反例は `sanitize_reserved_counterexample`、`sanitize_not_idempotent`、`base_path_not_kept`、`order_dependent`（「見つかった反例」の 1〜3）。
+
+### G. トークンの有効性と認証フロー（`Auth.lean`）
+
+- 実装: `src/components/auth.rs` の `AuthToken::{is_valid, remaining_seconds}`、`AuthFlowState::is_valid`、`get_valid_token` の更新判定、`exchange_code_for_token` の state の扱い
+- モデル: `isValid`、`remainingSeconds`、`flowValid`、`shouldRefresh`、`exchange`。時刻はミリ秒の整数で表し、現在時刻は引数で渡す（Rust は `Utc::now()` を読む）。トークンエンドポイントとの通信の成否は、引数で外から与える
+- 表と照合テスト: `auth_time.tsv` ↔ `tests/lean_conformance.rs` の `auth_time_checks_match_lean_model`（`isValid`、`remainingSeconds`、`flowValid` だけ。`shouldRefresh` と `exchange` には表がない）
+
+| 定理 | 内容 | 仮定 |
+|---|---|---|
+| `remainingSeconds_nonneg` | 残り時間は 0 以上 | なし |
+| `lt_of_remaining_pos` | 残り時間が正なら、期限内 | なし |
+| `valid_and_zero_remaining_iff` | 有効（空でないトークン）で残り 0 秒になるのは、期限まで 1 秒未満のときに限る | なし |
+| `no_refresh_when_fresh` | 更新は試みない | 期限まで 5 分以上ある |
+| `expired_needs_refresh` | 期限切れのトークンは無効で、更新の対象になる | なし |
+| `mismatch_keeps_flows` | state が一致しない場合は、フローを消費しない（正しい URL でやり直せる） | なし |
+| `flow_consumed` | state の不一致以外の結果では、フローは必ず消費される | なし |
+| `exchange_ok_iff` | 成功するのは、フローがあり、期限内で、（state が渡されたなら）一致し、交換が成功したときだけ | なし |
+
+反例は `valid_with_zero_remaining`、`retry_after_failed_exchange_fails`（「見つかった反例」の 4・5）。
+
+### H. 選択キーの解決（`Selection.lean`）
+
+- 実装: `src/services_impl.rs` の `resolve_selected_files` と、`download_files` のタスク ID（`format!("{}-{}", meeting.uuid, file.stable_id())`）。`src/gui/screens/recordings.rs` の選択キーの作り方（会議全体は UUID、個別ファイルは `UUID-識別子`）
+- モデル: `resolve`、`meetingKey`、`fileKey`、`taskId`。会議は、UUID と、ファイルの識別子の列で表す
+- 表と照合テスト: `selection_resolve.tsv` ↔ `src/services_impl.rs` の `resolve_selected_files_matches_lean_model`
+
+| 定理 | 内容 | 仮定 |
+|---|---|---|
+| `resolve_nodup` | 結果に同じ (UUID, 識別子) は 2 回現れない | なし |
+| `mem_resolve` | (UUID `u`, 識別子 `f`) が対象になるのは、`u` の会議にファイル `f` があり、どれかの選択が `u` と等しいか `u-f` と等しいとき、かつそのときに限る | なし |
+| `resolve_exact` | ダウンロードの対象は、画面で選んだものとちょうど一致する | 会議の UUID がどれも `-` を含まない |
+| `taskIds_nodup` | 対象のファイルのタスク ID は互いに異なる（`add_download_task` の事前条件「task_id は一意」） | 会議の UUID がどれも `-` を含まない |
+
+反例は `fileKey_ambiguous`、`meetingKey_ambiguous`、`resolve_not_exact`、`taskIds_collide`（「見つかった反例」の 11）。
+
+## 照合用の表と照合テスト
+
+表は `formal/vectors/` にある。各表の先頭の `#` で始まる行に、生成元と列の意味が書いてある。行数は、その行を除いたもの。
+
+| 表 | 行数 | 入力の作り方 | 照合テスト |
+|---|---|---|---|
+| `fit_rect.tsv` | 9,591 | 1 軸 9 値の全組合せ（6,561 通り）、固定の種の擬似乱数、単体テストの代表的な入力 | `tests/lean_conformance.rs` の `fit_rect_matches_lean_model` |
+| `control_ops.tsv` | 1,093 | pause / resume / cancel の、長さ 0〜6 の全列 | `tests/lean_conformance.rs` の `download_control_ops_match_lean_model` |
+| `retry_backoff.tsv` | 688 | 基準の待機時間 16 通り（境界を含む）× 失敗回数 43 通り（0〜40 と u32 の上端付近） | `src/components/download.rs` の `retry_backoff_delay_matches_lean_model` |
+| `monthly_chunks.tsv` | 2,719 | 年末年始とうるう日をまたぐ期間の毎日、月末・月初・2 月末の全組（1900・2000・2023・2024・2100 年）、1 年を超える範囲、`from > to` | `src/services_impl.rs` の `split_into_monthly_chunks_matches_lean_model` |
+| `overall_fraction.tsv` | 3,365 | ファイル数 4 欄の全 625 組と、(受信, 総バイト) の 48 組の組合せ | `tests/lean_conformance.rs` の `overall_fraction_matches_lean_model` |
+| `download_view.tsv` | 7,220 | 17 種類のイベントの、長さ 3 までの全列（5,220 通り）と、擬似乱数 2,000 列 | `src/gui/state.rs` の `download_view_apply_matches_lean_model` |
+| `app_trace.tsv` | 15,901 | 起動直後から始まる出来事の列 312 本。先頭の 6 本は反例の列。続く 305 本は、場面ごとに列挙した状態から出る遷移をすべて 1 回以上通る。末尾の 1 本は、場面の範囲の外にある遷移を通るために手で足した列（`AppTrace.extraWalks`） | `tests/gui_tests/app_trace_tests.rs` の `app_trace_matches_model` |
+| `sanitize_filename.tsv` | 18,203 | 短い文字列の全列挙、予約名とその変形、200 バイトの境界付近、擬似乱数（禁止文字・Unicode の空白と制御文字・アクセント付き文字を含む） | `tests/lean_conformance.rs` の `sanitize_filename_matches_lean_model` |
+| `unique_file_paths.tsv` | 1,388 | 反例の入力の全順列、同じ基本パスになる組、大文字・小文字だけが違う組、ファイル種別と拡張子の全種類、擬似乱数 | `tests/lean_conformance.rs` の `generate_unique_file_paths_matches_lean_model` |
+| `auth_time.tsv` | 44 | 期限・作成時刻と現在時刻の差（境目から 500 ミリ秒離した値） | `tests/lean_conformance.rs` の `auth_time_checks_match_lean_model` |
+| `selection_resolve.tsv` | 3,039 | 手で選んだ 39 件（反例、重複、空、`-` を含む識別子）と、擬似乱数 3,000 件 | `src/services_impl.rs` の `resolve_selected_files_matches_lean_model` |
+
+`tests/gui_tests/` のテストは `test-support` フィーチャが必要なので、`--all-features` を付けて実行する。
+
+### 照合が効いていることの確認
+
+表と照合テストが、モデルと実装の食い違いを実際に見つけられるかを、次の方法で確かめた（2026-12-15）。
+
+- モデルの定義を 1 か所だけわざと書き換えて表を作り直し、その表で照合テストを実行する。テストが失敗すれば「検出」。書き換えは 60 通り（A 4、B 4、C 3、D 5、E 28、F 8、G 4、H 4）。
+- 結果: 56 通りを検出した。残りの 4 通りは次のとおり。
+  - 表を作れない（2 通り）: 書き換えたモデルでは、手で書いた出来事の列（反例の列と、手で足した列）が起こり得なくなるので、`lake exe vectors` が表を書き出さずに失敗する。実験では証明を読み飛ばしているが、実際のプロジェクトでは、その前に証明が通らなくなる（同じ書き換えを当てて `lake build` が失敗することを確かめた）。
+    - `recordingsLoaded` で検索中の表示を解除しない。不変条件の証明（`inv_step`）が通らなくなる。
+    - `authUrlGenerated` で認証中にしない。反例 7 の定理（`Findings.auth_overlap_reachable`）と、設計との対応（`AppDesign.agree_authUrlGenerated`）が通らなくなる。
+  - 表が変わらない（2 通り）:
+    - `Auth.isValid` の `<` を `≤` にする。境目ちょうどの入力が表にないため（「確かめられないこと」の「時刻」）。
+    - `enabled` の `.retry` から「リトライの操作がある」を外す。到達可能な状態では結果が変わらない（`error_screen_has_retry` で証明）。
+- 最初の実行では、もう 1 通り（リトライの後に認証中にする条件）でも表が変わらなかった。場面の探索の範囲の外にある遷移だったので、その遷移を通る列を 1 本足した（`AppTrace.extraWalks`）。足した後は、この書き換えは検出される。代わりに、`authUrlGenerated` の書き換えは、足した列が起こり得なくなるので、「検出」から「表を作れない」に変わった。上の数は、足した後の状態で 60 通りをやり直した結果。
+
+この実験の道具（書き換えの一覧と、実行するスクリプト）は、リポジトリに入れていない。
+
+## 公理の監査
+
+- `ZvmSpec/Audit.lean` は、`ZvmSpec` のモジュールで宣言されたすべての定数（定義、定理、自動生成された補助の定数、private なものを含む）について、依存している公理が Lean の標準の 3 つ（`propext`、`Classical.choice`、`Quot.sound`）だけであることを確かめる。1 つでも外れていれば、ビルドが失敗する。
+- 対象の数（モジュール、定数、そのうちの定理。自動生成されたものを含む）は、実行すると出力される。
+- これで分かること: 証明が未完成のまま残っていない、コンパイラの計算結果を信頼する証明を使っていない、独自の公理を足していない。
+- あわせて確かめていること: `ZvmSpec/` の `.lean` がすべてルート（`ZvmSpec.lean`）から import されていること（import されていないファイルは監査の対象から外れるため）。対象が少なすぎないこと（モジュールが 12 個未満、または定理が 300 個未満なら失敗）。
+- 注意: Lake は変更のないファイルを作り直さない。ファイルを足しただけでは `lake build` は監査をやり直さないので、`lake env lean ZvmSpec/Audit.lean` でじかに実行する（CI は毎回これを実行する）。
+- `Vectors.lean` は対象外。CI では、`Vectors.lean` を含むすべての `.lean` と `lakefile.toml` に、禁止語がないことも検査している（文字列の一致で調べるので、コメントの中の語でも失敗する）。
+  - `sorry`、`native_decide`、`axiom`、`unsafe`、`partial`
+  - `implemented_by`、`extern`: 公理を足さずに、表を作る実行ファイルの計算だけを、証明した定義とは別のものに差し替えられる（監査では見つからない）
+  - `skipKernelTC`: カーネルによる証明の検査を飛ばすオプション（監査では見つからない）
+
+## 見つかった反例
+
+実装が満たしていない性質。Lean の定理はモデルの上での事実で、Rust のテストは同じ入力で実装でも起きることを確かめる。再現テストは**現在の挙動をそのまま assert する**ので、挙動を直したら「期待する挙動」の assert に書き換える。修正するかどうかは、まだ決めていない。
+
+| # | 内容 | Lean の定理 | Rust の再現テスト |
+|---|---|---|---|
+| 1 | `sanitize_filename` が、Windows の予約名を返すことがある（200 バイトを超える入力。切り詰めと末尾の `.` の除去の後は、予約名を確認し直さない） | `Paths.sanitize_reserved_counterexample` | `tests/lean_findings.rs` の `finding_sanitize_reserved_name_after_truncation_reproduces` |
+| 2 | `sanitize_filename` は冪等でない（連続する空白が 3 つ以上あると、1 回では詰め切れない。例: `"a   b"`） | `Paths.sanitize_not_idempotent` | `tests/lean_findings.rs` の `finding_sanitize_not_idempotent_reproduces` |
+| 3 | `generate_unique_file_paths` の結果は入力の順序に依存する。基本パスが他と衝突しないファイルにも、連番が付くことがある（doc コメントの事後条件と食い違う） | `Paths.order_dependent`、`Paths.base_path_not_kept` | `tests/lean_findings.rs` の `finding_unique_paths_order_dependent_reproduces` |
+| 4 | 有効なトークンなのに `remaining_seconds() == 0`（期限まで 1 秒未満のとき） | `Auth.valid_with_zero_remaining`、`Auth.valid_and_zero_remaining_iff` | `tests/lean_findings.rs` の `finding_valid_token_with_zero_remaining_reproduces` |
+| 5 | トークンの交換が失敗した後、同じフローでやり直すと、正しいコードを入れても必ず失敗する（フローが消費されている） | `Auth.retry_after_failed_exchange_fails` | `tests/lean_findings.rs` の `finding_retry_after_failed_exchange_fails_component_reproduces`、`finding_retry_after_failed_exchange_fails_service_reproduces` |
+| 6 | ダウンロード中に別の操作（検索など）のエラーが届くと、ダウンロードは終わっていないのに「ダウンロード中でない」状態になり、キャンセルできない。その後、2 つ目のダウンロードを始められる | `Findings.orphan_reachable`、`Findings.two_batches_reachable` | `tests/lean_findings.rs` の `finding_error_during_download_orphans_batch_reproduces` |
+| 7 | 認証済みなのに認証中になる（セッションの復元の後に、認証 URL が届く） | `Findings.auth_overlap_reachable` | `tests/lean_findings.rs` の `finding_auth_url_after_session_restored_overlaps_reproduces` |
+| 8 | Client Secret が空の設定を読み込むと、資格情報が揃っていないのに `config_loaded = true` になる | `Findings.config_loaded_without_credentials` | `src/gui/config_io.rs` の `finding_config_loaded_without_credentials_reproduces` |
+| 9 | 認証していないのに、リトライで録画リストの画面になる | `Findings.recordings_without_session_reachable` | `tests/lean_findings.rs` の `finding_retry_fetch_without_session_shows_recordings_reproduces` |
+| 10 | 設定値の前提の欠落: (a) `requests_per_second = 0` でパニックする、(b) `concurrent_downloads = 0` でワーカーが 0 になり、何も処理されない。どちらも、現在の設定の作り方では到達しない | なし（コードを読んで見つけたもの） | (a) `src/components/api.rs` の `finding_zero_requests_per_second_panics_when_burst_exhausted_reproduces`、(b) `tests/lean_findings.rs` の `finding_zero_concurrent_downloads_processes_nothing_reproduces` |
+| 11 | 選択キー `UUID-識別子` があいまい。会議の UUID に `-` が含まれると、選んでいない会議のファイルが対象に入り、タスク ID も衝突する。Zoom の UUID が `-` を含まないかどうかは未確認 | `Selection.fileKey_ambiguous`、`Selection.meetingKey_ambiguous`、`Selection.taskIds_collide` | `src/services_impl.rs` の `finding_selection_key_ambiguous_reproduces` |
+
+このほかに、「認証開始」は結果が届くまで何度でも押せて、認証 URL の生成が同時に 2 つ動く（`Findings.double_auth_url_reachable`）。専用の再現テストはないが、`app_trace.tsv` の 3 本目の列がこの操作で、照合テストが実物のボタンで再生している。6・7・8・9 の操作の列も、`app_trace.tsv` の先頭の 6 本に入っている。
+
+「認証完了」も同じで、結果が届く前にもう一度押せて、認可コードの交換が同時に 2 つ動く。対応する定理はないが、`app_trace.tsv` の末尾の列がこの操作を含み、照合テストが実物のボタンで再生している。
+
+## モデルや実装を変えたとき
+
+1. モデルが写している Rust の関数（対応表の「実装」）を変えたら、モデルも合わせて変える。
+2. `cd formal && lake build --wfail` で証明が通ることを確かめ、`lake env lean ZvmSpec/Audit.lean` で監査をやり直す。
+3. `lake exe vectors` で表を作り直し、`cargo test --all-features` で照合する。作り直した表はコミットする（CI が、作り直した表とコミット済みの表の差を検査する）。表は手で編集しない。
+
+判断の基準:
+
+- 証明が通らないとき: `sorry` は残さない。定理に仮定を足して弱めるか、反例を探す。弱めたら、対応表の「仮定」に書く。
+- 照合テストが失敗したとき: モデルは実装を写すものなので、まずモデルの誤りとして調べて直す。実装が doc コメントの契約に反している場合は、モデルは実装どおりにし、契約のほうを反例として記録して、再現テスト（`finding_*_reproduces`）を足す。
+- 反例の挙動を直したとき: 再現テストを「期待する挙動」の assert に書き換え、モデルも直す。`Findings.lean` などの該当の定理は成り立たなくなるので、成り立つ性質の証明に置き換える。
+- `lake exe vectors` が「歩行 N に、起こり得ない出来事が含まれています」で止まったとき: 手で書いた出来事の列が、変えた後のモデルでは起こり得なくなっている（番号が 0〜5 なら `AppTrace.findingWalks` の反例の列、最後の番号なら `AppTrace.extraWalks`）。モデルの変更が意図どおりなら、その列を直す。
+
+## CI
+
+`.github/workflows/ci.yml` の `lean` ジョブが、`lake build --wfail`、公理の監査、禁止語の検査、表の作り直しとコミット済みの表との比較を実行する。Rust 側の照合テストと再現テストは、`windows` ジョブの `cargo test --locked --all-features` に含まれる。

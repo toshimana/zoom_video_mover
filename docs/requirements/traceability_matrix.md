@@ -729,6 +729,26 @@ impl CrossProcessImpactAnalyzer {
 | test_gui_workflow | - | FR005-1, FR005-2, FR005-3 | GUI統合テスト | UI操作正常 | src/gui.rs | 未実装/未検証（該当テストは存在しない） |
 | test_cli_workflow | - | FR006-1 | CLI統合テスト | コマンド実行正常 | src/main.rs | 未実装/未検証（該当テストは存在しない） |
 
+### 3.1 形式モデル（Lean 4）との照合テスト（2026-12-15 追加）
+
+Lean 4 のモデル（`formal/ZvmSpec/`）で性質を証明し、モデルが計算した表（`formal/vectors/`）と実装を照合するテストです。下表のテストは実在し、`cargo test --all-features` で実行されます。定理と仮定は [formal/README.md](../../formal/README.md) を参照してください。
+
+| 対応実装 | Lean のモデル | 照合用の表 | テストファイル | テスト関数 | 検証要件 |
+|----------|---------------|------------|----------------|------------|----------|
+| fit_rect() | Geometry.lean | fit_rect.tsv | tests/lean_conformance.rs | fit_rect_matches_lean_model | FR005-1 |
+| DownloadControl::pause() / resume() / cancel() | Control.lean | control_ops.tsv | tests/lean_conformance.rs | download_control_ops_match_lean_model | FR003-2（OP007: 進捗監視・制御） |
+| retry_backoff_delay() | Control.lean | retry_backoff.tsv | src/components/download.rs | retry_backoff_delay_matches_lean_model | NFR001-2 |
+| split_into_monthly_chunks() | Chunks.lean | monthly_chunks.tsv | src/services_impl.rs | split_into_monthly_chunks_matches_lean_model | FR002-3 |
+| DownloadView::apply() | Progress.lean | download_view.tsv | src/gui/state.rs | download_view_apply_matches_lean_model | FR003-2 |
+| OverallProgressSnapshot::fraction() | Progress.lean | overall_fraction.tsv | tests/lean_conformance.rs | overall_fraction_matches_lean_model | FR003-2 |
+| ZoomDownloaderApp（apply_message() と各操作） | AppState.lean | app_trace.tsv | tests/gui_tests/app_trace_tests.rs | app_trace_matches_model | FR005-1 |
+| sanitize_filename() | Paths.lean | sanitize_filename.tsv | tests/lean_conformance.rs | sanitize_filename_matches_lean_model | FR003-4, NFR004-2 |
+| generate_unique_file_paths() | Paths.lean | unique_file_paths.tsv | tests/lean_conformance.rs | generate_unique_file_paths_matches_lean_model | FR003-4 |
+| AuthToken::is_valid() / remaining_seconds()、AuthFlowState::is_valid() | Auth.lean | auth_time.tsv | tests/lean_conformance.rs | auth_time_checks_match_lean_model | FR001-3 |
+| resolve_selected_files() | Selection.lean | selection_resolve.tsv | src/services_impl.rs | resolve_selected_files_matches_lean_model | FR005-3 |
+
+実装が満たしていない性質（反例）と、その再現テスト（`finding_*_reproduces`）の一覧は、`formal/README.md` の「見つかった反例」にあります。
+
 ## 4. 品質保証トレーサビリティマトリックス
 
 > **注意（2026-12-13）**: コマンドは `cargo fmt --check` / `cargo clippy --all-targets --all-features -- -D warnings` / `cargo test --all-features` が現行です。`--test property_tests`、`--test integration`、`--test performance`、`--test security` のターゲットは存在しません。
@@ -795,7 +815,7 @@ impl CrossProcessImpactAnalyzer {
 
 ---
 
-**最終更新**: 2026-12-13  
+**最終更新**: 2026-12-15  
 **バージョン**: v1.0  
 **プロジェクト**: Zoom Video Mover  
 **作成者**: Claude Code Assistant

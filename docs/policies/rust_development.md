@@ -28,6 +28,7 @@ src/
     └── download.rs    # ダウンロード処理
 
 tests/                 # 結合テスト（gui_tests/ はGUIテスト、snapshots/ は生成物でGit管理外）
+formal/                # Lean 4 の形式モデル（証明）と、照合用の表（vectors/*.tsv）。formal/README.md を参照
 assets/fonts/          # 埋め込み日本語フォント（Noto Sans JP）
 ```
 
@@ -60,6 +61,8 @@ PROPTEST_CASES=100 cargo test --all-features   # Property-basedテストのケ�
 ```
 
 `tests/gui_tests.rs` は `test-support` フィーチャが必要なため、`--all-features`（または `--features test-support`）を付けないと実行されません。
+
+Lean の形式モデルとの照合テスト（`tests/lean_conformance.rs` など）は、リポジトリにある表（`formal/vectors/*.tsv`）を読むだけなので、Lean を導入していなくても実行されます。
 
 ## リント・フォーマット・型チェック
 
@@ -96,6 +99,20 @@ cargo deny check   # 勧告・禁止クレート・ライセンス・取得元�
 ```bash
 cargo check && cargo clippy --all-targets --all-features -- -D warnings && cargo fmt --check
 ```
+
+## 形式モデル（Lean 4）
+
+`formal/` に、入出力を伴わない計算と状態遷移の Lean 4 のモデルと証明があります（対象と対応表は [formal/README.md](../../formal/README.md)）。Lean の版は `formal/lean-toolchain`（4.36.0）で固定していて、[elan](https://github.com/leanprover/elan) を導入していれば、`lake` を最初に実行したときにその版が取得されます。外部パッケージ（Mathlib など）は使っていません。
+
+```bash
+cd formal
+lake build --wfail                 # モデルと証明をビルドする（警告も失敗にする）
+lake env lean ZvmSpec/Audit.lean   # 公理の監査
+lake exe vectors                   # 照合用の表（formal/vectors/*.tsv）を作り直す
+git status --short -- vectors      # 何も出なければ、コミット済みの表は最新
+```
+
+モデルが写している関数（`formal/README.md` の対応表の「実装」）を変えたときは、モデルも合わせて変え、表を作り直してコミットします。`cargo` だけで作業するとき（モデルが写していない箇所の変更）は、Lean は不要です。
 
 ## コーディング基本原則
 
