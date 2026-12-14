@@ -2052,4 +2052,40 @@ mod tests {
         assert!(control.is_cancelled());
         assert_eq!(control.wait_while_paused().await, Err(CancelledError));
     }
+
+    /// Lean のモデル（`ZvmSpec.Control.retryBackoffDelay`）が計算した表との照合
+    ///
+    /// 表: `formal/vectors/retry_backoff.tsv`（`cd formal && lake exe vectors` で再生成。手で編集しない）
+    #[test]
+    fn retry_backoff_delay_matches_lean_model() {
+        const TSV: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/formal/vectors/retry_backoff.tsv"
+        ));
+        let mut checked = 0usize;
+        for (i, line) in TSV.lines().enumerate() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line_no = i + 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 3, "{line_no} 行目: 列数が不正です: {cols:?}");
+            let base_ns: u128 = cols[0].parse().expect("base が整数ではありません");
+            let failed: u32 = cols[1]
+                .parse()
+                .expect("failed_attempts が整数ではありません");
+            let expected: u128 = cols[2].parse().expect("期待値が整数ではありません");
+            let base = Duration::new(
+                u64::try_from(base_ns / 1_000_000_000).expect("秒が u64 に収まりません"),
+                (base_ns % 1_000_000_000) as u32,
+            );
+            let actual = DownloadComponent::retry_backoff_delay(base, failed).as_nanos();
+            assert_eq!(
+                actual, expected,
+                "{line_no} 行目: base={base_ns}ns failed_attempts={failed}\n  実装: {actual}ns\n  表  : {expected}ns"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 600, "照合したケースが少なすぎます: {checked}");
+    }
 }

@@ -1,5 +1,7 @@
 //! GUI自動テスト エントリーポイント
 
+#[path = "gui_tests/app_trace_tests.rs"]
+mod app_trace_tests;
 #[path = "gui_tests/fixtures.rs"]
 mod fixtures;
 #[path = "gui_tests/helpers.rs"]

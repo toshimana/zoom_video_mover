@@ -6,6 +6,7 @@ use super::state::StatusKind;
 use super::{AppScreen, LogEntry, ZoomDownloaderApp};
 use crate::components::api::RecordingSearchResponse;
 use crate::components::auth::TokenProvider;
+use crate::components::download::ControlState;
 use crate::messages::{AppMessage, ErrorKind, RetryAction};
 use std::sync::{mpsc, Arc};
 
@@ -176,5 +177,81 @@ impl ZoomDownloaderApp {
     pub fn set_credentials(&mut self, client_id: &str, client_secret: &str) {
         self.client_id = client_id.to_string();
         self.client_secret = client_secret.to_string();
+    }
+
+    // 状態機械の照合テスト（`tests/gui_tests/app_trace_tests.rs`）用
+
+    /// `auth_url.is_some()`
+    pub fn auth_url_present(&self) -> bool {
+        self.auth_url.is_some()
+    }
+
+    /// `!auth_code.is_empty()`
+    pub fn auth_code_nonempty(&self) -> bool {
+        !self.auth_code.is_empty()
+    }
+
+    /// `client_id` と `client_secret` がともに空でない
+    pub fn credentials_filled(&self) -> bool {
+        !self.client_id.is_empty() && !self.client_secret.is_empty()
+    }
+
+    /// 保持している `download_control` の制御状態（ハンドルがなければ None）
+    pub fn download_control_state(&self) -> Option<ControlState> {
+        self.download_control.as_ref().map(|c| c.state())
+    }
+
+    /// `!selected_recordings.is_empty()`
+    pub fn has_selection(&self) -> bool {
+        !self.selected_recordings.is_empty()
+    }
+
+    /// 選択を空にする
+    pub fn clear_selection(&mut self) {
+        self.selected_recordings.clear();
+    }
+
+    /// チャネルに届いているメッセージを、状態に反映せずに捨て、その件数を返す
+    ///
+    /// バックグラウンドのスレッドが勝手にメッセージを送っていないことを確かめるために使う。
+    pub fn drain_unexpected_messages(&mut self) -> usize {
+        let mut n = 0;
+        while self.receiver.try_recv().is_ok() {
+            n += 1;
+        }
+        n
+    }
+
+    /// `start_authentication`（別スレッドでサービスを呼ぶ）
+    pub fn start_authentication_for_test(&mut self) {
+        self.start_authentication();
+    }
+
+    /// `complete_authentication`（別スレッドでサービスを呼ぶ）
+    pub fn complete_authentication_for_test(&mut self) {
+        self.complete_authentication();
+    }
+
+    /// `sign_out`（同期）
+    pub fn sign_out_for_test(&mut self) {
+        self.sign_out();
+    }
+
+    /// `fetch_recordings`（日付が妥当で認証済みなら別スレッドで検索する）
+    pub fn fetch_recordings_for_test(&mut self) {
+        self.fetch_recordings();
+    }
+
+    /// 「設定を読込」（`load_config` → `load_config_from`。成功すれば `restore_session` まで進む）
+    pub fn load_config_for_test(&mut self) {
+        self.load_config();
+    }
+
+    /// 再描画コールバックを差し替える
+    ///
+    /// バックグラウンドの送信口（`ui_sender()`）は、送信のたびにこのコールバックを呼ぶ。
+    /// アプリを作った直後（最初のフレームの前）に入れれば、`update_logic` はこれを置き換えない。
+    pub fn set_repaint_for_test(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.repaint = Some(cb);
     }
 }

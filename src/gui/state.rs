@@ -417,4 +417,106 @@ mod tests {
         assert_eq!(error.kind, StatusKind::Error);
         assert_eq!(error.message, "bad");
     }
+
+    /// Lean のモデル（`ZvmSpec.Progress.apply` / `currentEntry`）が計算した表との照合
+    ///
+    /// 表: `formal/vectors/download_view.tsv`（`cd formal && lake exe vectors` で再生成。手で編集しない）
+    ///
+    /// 初期値の `DownloadView` にイベント列を順に適用し、進行中の一覧（順序を含む）・現在ファイル・
+    /// `current_entry()` を表と比べる。
+    #[test]
+    fn download_view_apply_matches_lean_model() {
+        const TSV: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/formal/vectors/download_view.tsv"
+        ));
+        let num = |line_no: usize, s: &str| -> u64 {
+            s.parse()
+                .unwrap_or_else(|e| panic!("{line_no} 行目: 数でない: {s:?} ({e})"))
+        };
+        // 総バイト: `-` は None
+        let opt = |line_no: usize, s: &str| -> Option<u64> {
+            if s == "-" {
+                None
+            } else {
+                Some(num(line_no, s))
+            }
+        };
+        let fmt_opt = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |n| n.to_string());
+        let mut checked = 0usize;
+        for (i, line) in TSV.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line_no = i + 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 4, "{line_no} 行目: 列数が不正です: {cols:?}");
+            let mut view = DownloadView::default();
+            let tokens: Vec<&str> = if cols[0] == "-" {
+                Vec::new()
+            } else {
+                cols[0].split(' ').collect()
+            };
+            for token in tokens {
+                let parts: Vec<&str> = token.split(':').collect();
+                let name = || parts[1].to_string();
+                let event = match (parts[0], parts.len()) {
+                    ("S", 3) => DownloadProgressEvent::FileStarted {
+                        file_name: name(),
+                        total_bytes: opt(line_no, parts[2]),
+                    },
+                    ("P", 4) => DownloadProgressEvent::FileProgress {
+                        file_name: name(),
+                        bytes_received: num(line_no, parts[2]),
+                        total_bytes: opt(line_no, parts[3]),
+                    },
+                    ("R", 2) => DownloadProgressEvent::FileRetrying {
+                        file_name: name(),
+                        attempt: 1,
+                        delay: std::time::Duration::from_secs(1),
+                        error: "e".to_string(),
+                    },
+                    ("C", 2) => DownloadProgressEvent::FileCompleted {
+                        file_name: name(),
+                        path: "p".to_string(),
+                    },
+                    ("K", 2) => DownloadProgressEvent::FileSkipped {
+                        file_name: name(),
+                        reason: "r".to_string(),
+                    },
+                    ("F", 2) => DownloadProgressEvent::FileFailed {
+                        file_name: name(),
+                        error: "e".to_string(),
+                    },
+                    ("O", 1) => DownloadProgressEvent::Overall(OverallProgressSnapshot::default()),
+                    ("N", 1) => DownloadProgressEvent::Notice("n".to_string()),
+                    _ => panic!("{line_no} 行目: イベントの書式が不正です: {token:?}"),
+                };
+                view.apply(&event);
+            }
+            // 実装の結果を表と同じ書式にして比べる
+            let active = if view.active_files.is_empty() {
+                "-".to_string()
+            } else {
+                view.active_files
+                    .iter()
+                    .map(|(name, bytes, total)| format!("{name}:{bytes}:{}", fmt_opt(*total)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let current = view.current_file.clone().unwrap_or_else(|| "-".to_string());
+            let entry = view.current_entry().map_or_else(
+                || "-".to_string(),
+                |(bytes, total)| format!("{bytes}:{}", fmt_opt(total)),
+            );
+            assert_eq!(
+                [active.as_str(), current.as_str(), entry.as_str()],
+                [cols[1], cols[2], cols[3]],
+                "{line_no} 行目: イベント列 {:?}（左が実装、右が表。一覧・現在ファイル・current_entry の順）",
+                cols[0]
+            );
+            checked += 1;
+        }
+        assert!(checked >= 7000, "照合したケースが少なすぎます: {checked}");
+    }
 }

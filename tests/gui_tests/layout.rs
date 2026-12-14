@@ -22,6 +22,8 @@ pub struct Node {
     pub label: Option<String>,
     pub value: Option<String>,
     pub rect: egui::Rect,
+    /// 無効（押せない）として出力されたか（accesskit の `is_disabled()`）
+    pub disabled: bool,
 }
 
 impl Node {
@@ -313,6 +315,7 @@ impl Probe {
                     egui::pos2(b.x0 as f32, b.y0 as f32),
                     egui::pos2(b.x1 as f32, b.y1 as f32),
                 ),
+                disabled: n.is_disabled(),
             })
         };
         let nodes = update

@@ -1664,4 +1664,204 @@ mod tests {
         drop(service_runtime);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
+
+    /// Lean のモデル（`ZvmSpec.Chunks.splitDates`）が計算した表との照合
+    ///
+    /// 表: `formal/vectors/monthly_chunks.tsv`（`cd formal && lake exe vectors` で再生成。手で編集しない）
+    #[test]
+    fn split_into_monthly_chunks_matches_lean_model() {
+        const TSV: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/formal/vectors/monthly_chunks.tsv"
+        ));
+        let parse_date = |line_no: usize, s: &str| {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .unwrap_or_else(|e| panic!("{line_no} 行目: 日付が不正です: {s:?} ({e})"))
+        };
+        let mut checked = 0usize;
+        for (i, line) in TSV.lines().enumerate() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line_no = i + 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 3, "{line_no} 行目: 列数が不正です: {cols:?}");
+            let from = parse_date(line_no, cols[0]);
+            let to = parse_date(line_no, cols[1]);
+            // 実装の結果を表と同じ書式（`開始..終了` を `,` で連結、空なら `-`）にして比べる
+            let chunks = split_into_monthly_chunks(from, to);
+            let actual = if chunks.is_empty() {
+                "-".to_string()
+            } else {
+                chunks
+                    .iter()
+                    .map(|(a, b)| format!("{a}..{b}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            assert_eq!(
+                actual, cols[2],
+                "{line_no} 行目: from={from} to={to}\n  実装: {actual}\n  表  : {}",
+                cols[2]
+            );
+            checked += 1;
+        }
+        assert!(checked >= 2700, "照合したケースが少なすぎます: {checked}");
+    }
+
+    /// Lean のモデル（`ZvmSpec.Selection.resolve`）が計算した表との照合
+    ///
+    /// 表: `formal/vectors/selection_resolve.tsv`（`cd formal && lake exe vectors` で再生成。手で編集しない）
+    ///
+    /// 結果は、順序と重複除去を含めて比べる。ファイルの識別子は空でないものだけを使う
+    /// （`id` が空でなければ `stable_id()` は `id` をそのまま返す）。
+    #[test]
+    fn resolve_selected_files_matches_lean_model() {
+        const TSV: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/formal/vectors/selection_resolve.tsv"
+        ));
+        let mut checked = 0usize;
+        let mut non_empty = 0usize;
+        for (i, line) in TSV.lines().enumerate() {
+            // 空の UUID や空の選択も入力にあるので、行は切り詰めない
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line_no = i + 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 3, "{line_no} 行目: 列数が不正です: {cols:?}");
+            // 会議のリスト: `;` 区切り（空のリストは `_`）。1 会議は `UUID=識別子,識別子,…`
+            let meetings: Vec<MeetingRecording> = if cols[0] == "_" {
+                Vec::new()
+            } else {
+                cols[0]
+                    .split(';')
+                    .map(|m| {
+                        let (uuid, files) = m.split_once('=').unwrap_or_else(|| {
+                            panic!("{line_no} 行目: 会議の書式が不正です: {m:?}")
+                        });
+                        let files = if files.is_empty() {
+                            Vec::new()
+                        } else {
+                            files
+                                .split(',')
+                                .map(|id| {
+                                    assert!(!id.is_empty(), "{line_no} 行目: 識別子が空です");
+                                    make_file(id, RecordingFileType::MP4, "https://example.com/x")
+                                })
+                                .collect()
+                        };
+                        make_meeting(uuid, files)
+                    })
+                    .collect()
+            };
+            // 選択のリスト: `,` 区切り（空のリストは `_`）
+            let selected: Vec<String> = if cols[1] == "_" {
+                Vec::new()
+            } else {
+                cols[1].split(',').map(str::to_string).collect()
+            };
+            let recordings = RecordingSearchResponse {
+                from: "2025-01-01".to_string(),
+                to: "2025-01-31".to_string(),
+                page_count: 1,
+                page_size: 30,
+                total_records: meetings.len() as u32,
+                next_page_token: None,
+                meetings,
+            };
+            // 実装の結果を表と同じ書式（`UUID=識別子` を `;` で連結、空なら `_`）にして比べる
+            let resolved = RealDownloadService::resolve_selected_files(&recordings, &selected);
+            let actual = if resolved.is_empty() {
+                "_".to_string()
+            } else {
+                resolved
+                    .iter()
+                    .map(|(m, f)| format!("{}={}", m.uuid, f.stable_id()))
+                    .collect::<Vec<_>>()
+                    .join(";")
+            };
+            assert_eq!(
+                actual, cols[2],
+                "{line_no} 行目: 会議={:?} 選択={:?}\n  実装: {actual}\n  表  : {}",
+                cols[0], cols[1], cols[2]
+            );
+            checked += 1;
+            if cols[2] != "_" {
+                non_empty += 1;
+            }
+        }
+        assert!(checked >= 3000, "照合したケースが少なすぎます: {checked}");
+        assert!(
+            non_empty >= 1500,
+            "結果が空でないケースが少なすぎます: {non_empty}"
+        );
+    }
+
+    /// 項目 11: 選択キーのあいまいさ。会議の UUID に `-` が含まれると、
+    /// 選んでいない会議のファイルも解決結果に含まれる。
+    ///
+    /// - Lean: `formal/ZvmSpec/Selection.lean` の `fileKey_ambiguous`・`meetingKey_ambiguous`・`resolve_not_exact`。
+    ///   UUID に `-` がなければ起きないこと（選んだものだけが対象になる）は `resolve_exact` で証明している。
+    ///   同じ入力で、2 つのファイルのタスク ID（`download_files` の `format!("{}-{}", uuid, stable_id)`）も
+    ///   同じ `a-b-c` になる（`taskIds_collide`。`add_download_task` の事前条件「task_id は一意」が破れる）。
+    /// - Rust: `resolve_selected_files`（`src/services_impl.rs:576` 付近）は、選択 `S` を会議 `m` ごとに
+    ///   「`S == m.uuid` なら全ファイル」「`S` が `m.uuid + "-"` で始まれば、残りが `stable_id()` と一致するファイル」
+    ///   と解釈する。GUI は個別ファイルのキーを `format!("{}-{}", meeting.uuid, file.stable_id())` で作る
+    ///   （`src/gui/screens/recordings.rs:215`）。区切りの `-` が UUID の中にも現れ得るので、キーから (会議, ファイル) が一意に決まらない。
+    /// - 起きること（(1)）: 会議 A（uuid `a`、ファイル id `b-c`）と会議 B（uuid `a-b`、ファイル id `c`）で、
+    ///   B のファイル `c` のキー `a-b-c` を選ぶと、A のファイル `b-c` も返る。
+    ///   （2）会議 B 全体のキー `a-b` を選ぶと、A（uuid `a`）のファイル id `b` も返る。
+    ///   関数の後半の重複除去は、キーが (uuid, stable_id) なので、別会議のファイルは取り除かれない。
+    /// - 現実に起きるか: Zoom の会議 UUID は Base64 文字列で、通常 `-` を含まないと考えられる。
+    ///   ただし、コード上その前提はどこにも書かれておらず、実際の UUID が `-` を含まないことは確かめていない。
+    ///   （含む UUID があり、その接頭辞が別の UUID と一致する場合にだけ起きる。）
+    ///
+    /// この挙動を直したら、このテストは「選んだ会議のファイルだけが返る」を期待する形に書き換える。
+    #[test]
+    fn finding_selection_key_ambiguous_reproduces() {
+        let response = |meetings: Vec<MeetingRecording>| RecordingSearchResponse {
+            from: "2025-01-01".to_string(),
+            to: "2025-01-31".to_string(),
+            page_count: 1,
+            page_size: 30,
+            total_records: meetings.len() as u32,
+            next_page_token: None,
+            meetings,
+        };
+        let keys = |recordings: &RecordingSearchResponse, selected: &[&str]| {
+            let selected: Vec<String> = selected.iter().map(|s| s.to_string()).collect();
+            RealDownloadService::resolve_selected_files(recordings, &selected)
+                .iter()
+                .map(|(m, f)| (m.uuid.clone(), f.stable_id()))
+                .collect::<Vec<_>>()
+        };
+        let pair = |u: &str, f: &str| (u.to_string(), f.to_string());
+        let file = |id: &str| make_file(id, RecordingFileType::MP4, "https://example.com/x");
+
+        // (1) 会議 B のファイル `c` を選んだキー `a-b-c` が、会議 A のファイル `b-c` にも一致する
+        let ambiguous = response(vec![
+            make_meeting("a", vec![file("b-c"), file("b")]),
+            make_meeting("a-b", vec![file("c")]),
+        ]);
+        assert_eq!(
+            keys(&ambiguous, &["a-b-c"]),
+            vec![pair("a", "b-c"), pair("a-b", "c")]
+        );
+
+        // (2) 会議 B 全体を選んだキー `a-b` が、会議 A のファイル `b` にも一致する
+        assert_eq!(
+            keys(&ambiguous, &["a-b"]),
+            vec![pair("a", "b"), pair("a-b", "c")]
+        );
+
+        // 対照: UUID に `-` が無ければ、選んだものだけが返る
+        let plain = response(vec![
+            make_meeting("abc", vec![file("x")]),
+            make_meeting("abd", vec![file("y")]),
+        ]);
+        assert_eq!(keys(&plain, &["abc-x"]), vec![pair("abc", "x")]);
+        assert_eq!(keys(&plain, &["abd"]), vec![pair("abd", "y")]);
+    }
 }
