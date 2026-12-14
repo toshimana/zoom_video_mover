@@ -1,0 +1,48 @@
+# 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.Auth.isValid / remainingSeconds / flowValid。手で編集しない。
+# 列: 種類, ミリ秒, トークンが空でないか, 期待する is_valid, 期待する remaining_seconds
+# token: ミリ秒 = 有効期限 − 現在時刻。flow: ミリ秒 = 現在時刻 − 作成時刻（トークンの列と remaining_seconds の列は -）
+# ミリ秒の値は、結果が変わる境目から 500 ミリ秒離してある（実装は現在時刻を自分で読むため）
+token	-86399500	1	0	0
+token	-86399500	0	0	0
+token	-3599500	1	0	0
+token	-3599500	0	0	0
+token	-300500	1	0	0
+token	-300500	0	0	0
+token	-299500	1	0	0
+token	-299500	0	0	0
+token	-1500	1	0	0
+token	-1500	0	0	0
+token	-500	1	0	0
+token	-500	0	0	0
+token	500	1	1	0
+token	500	0	0	0
+token	1500	1	1	1
+token	1500	0	0	1
+token	2500	1	1	2
+token	2500	0	0	2
+token	59500	1	1	59
+token	59500	0	0	59
+token	60500	1	1	60
+token	60500	0	0	60
+token	299500	1	1	299
+token	299500	0	0	299
+token	300500	1	1	300
+token	300500	0	0	300
+token	301500	1	1	301
+token	301500	0	0	301
+token	3599500	1	1	3599
+token	3599500	0	0	3599
+token	3600500	1	1	3600
+token	3600500	0	0	3600
+token	86400500	1	1	86400
+token	86400500	0	0	86400
+flow	-3599500	-	1	-
+flow	-500	-	1	-
+flow	500	-	1	-
+flow	1500	-	1	-
+flow	60500	-	1	-
+flow	598500	-	1	-
+flow	599500	-	1	-
+flow	600500	-	0	-
+flow	601500	-	0	-
+flow	3600500	-	0	-

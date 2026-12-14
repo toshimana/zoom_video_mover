@@ -207,7 +207,9 @@ def enabled (s : Sys) : Event → Bool
   | .signOut => s.app.screen == .auth && s.app.authSession
   | .search _ => s.app.screen == .recordings && !s.app.isSearching
   | .setSelection _ => s.app.screen == .recordings && s.app.recordings
-  | .startDownload => s.app.screen == .recordings && s.app.hasSelection && !s.app.isDownloading
+  -- 「ダウンロード」の行は録画リストがあるときだけ描かれ、選択が空でなく、ダウンロード中でなければ押せる
+  | .startDownload =>
+    s.app.screen == .recordings && s.app.recordings && s.app.hasSelection && !s.app.isDownloading
   | .pause =>
     s.app.screen == .progress && s.app.isDownloading && !s.app.isCancelling && !s.app.isPaused
   | .resume =>
@@ -515,6 +517,38 @@ theorem inv_of_reachable (s : Sys) (h : Reachable s) : Inv s := by
   induction h with
   | init => exact inv_init
   | step e _ he ih => exact inv_step _ e ih he
+
+/-- 起こり得る出来事は、「選択があるなら、録画リストがある」を保つ -/
+theorem selection_needs_recordings_step (s : Sys) (e : Event)
+    (h : s.app.hasSelection = true → s.app.recordings = true) (he : enabled s e = true) :
+    (step s e).app.hasSelection = true → (step s e).app.recordings = true := by
+  obtain ⟨a, env⟩ := s
+  obtain ⟨scr, cf, cl, au, hc, ia, idl, isr, ip, ic, ctl, ses, rec, sel, hl, er, hem⟩ := a
+  cases e with
+  | retry datesOk =>
+    cases er with
+    | none => simpa [step, retryLastOperation] using h
+    | some r =>
+      cases r <;>
+        simp only [step, enabled, startAuthentication, completeAuthentication, fetchRecordings,
+          startDownload, retryLastOperation] at * <;>
+        grind
+  | _ =>
+    simp only [step, enabled, App.finishDownload, App.onError, startAuthentication,
+      completeAuthentication, restoreSession, fetchRecordings, startDownload, App.pause,
+      App.resume, App.cancel] at * <;>
+    grind
+
+/--
+到達可能なすべての状態で、選択があるなら、録画リストがある
+（選択は表示された一覧からしか作れず、一覧は一度届くと消えない）。
+このため、`enabled` の `.startDownload` にある「録画リストがある」は、到達可能な状態では「選択がある」から従う。
+-/
+theorem selection_needs_recordings (s : Sys) (h : Reachable s) :
+    s.app.hasSelection = true → s.app.recordings = true := by
+  induction h with
+  | init => simp [Sys.init, App.init]
+  | step e _ he ih => exact selection_needs_recordings_step _ e ih he
 
 /-! ## 成り立ってほしいが、現状の実装では破れる性質 -/
 

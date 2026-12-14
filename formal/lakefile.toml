@@ -3,6 +3,8 @@ defaultTargets = ["ZvmSpec"]
 
 [[lean_lib]]
 name = "ZvmSpec"
+# ルート（ZvmSpec.lean）から import されない ZvmSpec/Audit.lean も `lake build` の対象にする
+globs = ["ZvmSpec.*"]
 
 [[lean_exe]]
 name = "vectors"

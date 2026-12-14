@@ -6,7 +6,8 @@ E-2. 依存型による設計
 
 1. 設計の型のどの値も、現状モデルに写す（`flat`）と、`Findings.lean` で破れていた性質を満たす。
    証明は到達可能性によらない（型の作りから従う）。
-2. 現状の実装と設計の遷移は、列挙した場合（`differs`）を除いて一致する。
+2. 現状の実装と設計の遷移は、列挙した場合（`differs`）を除いて一致する（`step_agrees`）。
+   列挙した場合には、実際に食い違う（`step_differs`）。つまり `differs` は過不足がない（`step_agrees_iff`）。
    `differs` の各場合が、現状の実装に固有の振る舞いで、設計が直している箇所に当たる。
 
 設計の要点:
@@ -952,5 +953,187 @@ theorem step_agrees (d : DSys) (e : Event) (he : enabled (flat d) e = true)
     | exact agree_downloadCancelled_true d he hd
     | exact agree_downloadFailed_false d he hd
     | exact agree_downloadFailed_true d he hd
+
+/-! `differs` の各場合に、実際に食い違うこと（出来事ごと。`step_differs` の部品） -/
+
+theorem differ_loadConfig_false (d : DSys) (he : enabled (flat d) (.loadConfig false) = true)
+    (hd : differs d (.loadConfig false) = true) :
+    norm (step (flat d) (.loadConfig false)) ≠ flat (dstep d (.loadConfig false)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_startAuth (d : DSys) (he : enabled (flat d) (.startAuth) = true)
+    (hd : differs d (.startAuth) = true) :
+    norm (step (flat d) (.startAuth)) ≠ flat (dstep d (.startAuth)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_authUrlGenerated (d : DSys) (he : enabled (flat d) (.authUrlGenerated) = true)
+    (hd : differs d (.authUrlGenerated) = true) :
+    norm (step (flat d) (.authUrlGenerated)) ≠ flat (dstep d (.authUrlGenerated)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_authUrlFailed (d : DSys) (he : enabled (flat d) (.authUrlFailed) = true)
+    (hd : differs d (.authUrlFailed) = true) :
+    norm (step (flat d) (.authUrlFailed)) ≠ flat (dstep d (.authUrlFailed)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_exchangeFailed (d : DSys) (he : enabled (flat d) (.exchangeFailed) = true)
+    (hd : differs d (.exchangeFailed) = true) :
+    norm (step (flat d) (.exchangeFailed)) ≠ flat (dstep d (.exchangeFailed)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_searchFailed (d : DSys) (he : enabled (flat d) (.searchFailed) = true)
+    (hd : differs d (.searchFailed) = true) :
+    norm (step (flat d) (.searchFailed)) ≠ flat (dstep d (.searchFailed)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_downloadFailed_false (d : DSys) (he : enabled (flat d) (.downloadFailed false) = true)
+    (hd : differs d (.downloadFailed false) = true) :
+    norm (step (flat d) (.downloadFailed false)) ≠ flat (dstep d (.downloadFailed false)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_downloadFailed_true (d : DSys) (he : enabled (flat d) (.downloadFailed true) = true)
+    (hd : differs d (.downloadFailed true) = true) :
+    norm (step (flat d) (.downloadFailed true)) ≠ flat (dstep d (.downloadFailed true)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_downloadComplete_false (d : DSys) (he : enabled (flat d) (.downloadComplete false) = true)
+    (hd : differs d (.downloadComplete false) = true) :
+    norm (step (flat d) (.downloadComplete false)) ≠ flat (dstep d (.downloadComplete false)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_downloadComplete_true (d : DSys) (he : enabled (flat d) (.downloadComplete true) = true)
+    (hd : differs d (.downloadComplete true) = true) :
+    norm (step (flat d) (.downloadComplete true)) ≠ flat (dstep d (.downloadComplete true)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_downloadCancelled_false (d : DSys) (he : enabled (flat d) (.downloadCancelled false) = true)
+    (hd : differs d (.downloadCancelled false) = true) :
+    norm (step (flat d) (.downloadCancelled false)) ≠ flat (dstep d (.downloadCancelled false)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_downloadCancelled_true (d : DSys) (he : enabled (flat d) (.downloadCancelled true) = true)
+    (hd : differs d (.downloadCancelled true) = true) :
+    norm (step (flat d) (.downloadCancelled true)) ≠ flat (dstep d (.downloadCancelled true)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  cases auth <;> cases screen <;> cases dl <;>
+    first
+    | agree_close
+    | (cases sr <;> cases req <;> agree_close)
+    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+
+theorem differ_retry_false (d : DSys) (he : enabled (flat d) (.retry false) = true)
+    (hd : differs d (.retry false) = true) :
+    norm (step (flat d) (.retry false)) ≠ flat (dstep d (.retry false)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;>
+    (cases screen with
+      | error r =>
+        rcases r with _ | (_ | _ | _ | _) <;> cases dl <;> cases sr <;> cases req <;>
+          first
+          | agree_close
+          | (cases rec <;> agree_close)
+      | _ => simp [enabled, flat, ScreenD.toScreen] at he)
+
+theorem differ_retry_true (d : DSys) (he : enabled (flat d) (.retry true) = true)
+    (hd : differs d (.retry true) = true) :
+    norm (step (flat d) (.retry true)) ≠ flat (dstep d (.retry true)) := by
+  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
+  rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;>
+    (cases screen with
+      | error r =>
+        rcases r with _ | (_ | _ | _ | _) <;> cases dl <;> cases sr <;> cases req <;>
+          first
+          | agree_close
+          | (cases rec <;> agree_close)
+      | _ => simp [enabled, flat, ScreenD.toScreen] at he)
+
+/--
+`differs` の場合、現状の実装の遷移（使われない値を消したもの）と設計の遷移は、実際に食い違う。
+つまり `differs` は、食い違う場合を過不足なく挙げている。
+-/
+theorem step_differs (d : DSys) (e : Event) (he : enabled (flat d) e = true)
+    (hd : differs d e = true) : norm (step (flat d) e) ≠ flat (dstep d e) := by
+  cases e <;> (try (rename_i p; cases p)) <;>
+    first
+    | exact differ_loadConfig_false d he hd
+    | exact differ_startAuth d he hd
+    | exact differ_authUrlGenerated d he hd
+    | exact differ_authUrlFailed d he hd
+    | exact differ_exchangeFailed d he hd
+    | exact differ_searchFailed d he hd
+    | exact differ_downloadFailed_false d he hd
+    | exact differ_downloadFailed_true d he hd
+    | exact differ_downloadComplete_false d he hd
+    | exact differ_downloadComplete_true d he hd
+    | exact differ_downloadCancelled_false d he hd
+    | exact differ_downloadCancelled_true d he hd
+    | exact differ_retry_false d he hd
+    | exact differ_retry_true d he hd
+    | simp [differs] at hd
+
+/-- 対応（必要十分）: 起こり得る出来事について、現状の実装と設計の遷移が一致するのは、`differs` でないとき、かつそのときに限る -/
+theorem step_agrees_iff (d : DSys) (e : Event) (he : enabled (flat d) e = true) :
+    norm (step (flat d) e) = flat (dstep d e) ↔ differs d e = false := by
+  constructor
+  · intro h
+    cases hd : differs d e with
+    | false => rfl
+    | true => exact absurd h (step_differs d e he hd)
+  · exact step_agrees d e he
 
 end ZvmSpec.AppDesign
