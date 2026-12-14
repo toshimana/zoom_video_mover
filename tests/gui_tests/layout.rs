@@ -315,8 +315,8 @@ impl Probe {
         self.run(app, vec![])
     }
 
-    /// ポインタを `pos` に置いて押し、離す（各操作を別フレームで送る）
-    pub fn click(&mut self, app: &mut ZoomDownloaderApp, pos: egui::Pos2) {
+    /// ポインタを `pos` に置いて押し、離す（各操作を別フレームで送る）。離したフレームのノードを返す
+    pub fn click(&mut self, app: &mut ZoomDownloaderApp, pos: egui::Pos2) -> Measured {
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -325,7 +325,31 @@ impl Probe {
         };
         self.run(app, vec![egui::Event::PointerMoved(pos)]);
         self.run(app, vec![button(true)]);
-        self.run(app, vec![button(false)]);
+        self.run(app, vec![button(false)])
+    }
+
+    /// 1フレームの中でキー `key` を押して離し、そのフレームのノードを返す
+    ///
+    /// Windows の Ctrl は、egui では `ctrl` と `command` の両方が立った `modifiers` になる。
+    pub fn key(
+        &mut self,
+        app: &mut ZoomDownloaderApp,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> Measured {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        self.run(app, vec![event(true), event(false)])
+    }
+
+    /// 文字 `text` を1フレームで入力し（`Event::Text`）、そのフレームのノードを返す
+    pub fn type_text(&mut self, app: &mut ZoomDownloaderApp, text: &str) -> Measured {
+        self.run(app, vec![egui::Event::Text(text.to_string())])
     }
 
     /// ポインタを `pos` に置いたまま `frames` フレーム進め、最後のフレームのノードを返す

@@ -154,6 +154,11 @@ impl ZoomDownloaderApp {
         self.output_dir = dir.to_string();
     }
 
+    /// 検索期間（開始日・終了日の入力欄の値）
+    pub fn search_dates(&self) -> (&str, &str) {
+        (&self.from_date, &self.to_date)
+    }
+
     /// 検索期間（開始日・終了日の入力欄）を設定する
     pub fn set_search_dates(&mut self, from: &str, to: &str) {
         self.from_date = from.to_string();

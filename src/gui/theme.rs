@@ -221,6 +221,49 @@ pub(in crate::gui) fn add_progress_bar(
     .inner
 }
 
+/// 既定値つきの1行の入力欄を追加する（入力中は空にでき、欄を離れると既定値に戻る）
+///
+/// 欄が空（空白だけを含む）で、かつ欄がフォーカスを持っていなければ、欄を描画する前に
+/// `default()` を入れる。入力中（フォーカスあり）は空のままにできる。
+/// 欄を離れると、次に描画されるフレームで既定値に戻る。フォーカスが外れる時点は操作によって違うが
+/// （クリック・Enter・Tab は欄の追加の中、Shift+Tab は次のフレームの先頭、Escape はフレームの先頭）、
+/// どの場合も次のフレームの描画の前までに外れている。
+///
+/// **値を使う処理は、欄が空のまま呼ばれることがある**（入力中のまま AccessKit でボタンが押された場合、
+/// 欄が描画されない画面に移った場合）。値を使う側で、使う時点で空なら既定値を使うこと
+/// （`fetch_recordings`、`effective_output_dir`）。
+///
+/// Id は `id_salt` から作る（描画の順番から自動で決まる Id は、Ui の階層が変わると変わり、
+/// 入力中のフォーカスが外れるため）。
+///
+/// # 副作用
+/// - ui に入力欄を1つ追加する
+/// - 上の条件のとき、描画の前に `*text` に `default()` を入れる
+///
+/// # 事後条件
+/// - この呼び出しの開始時に欄がフォーカスを持っていなければ、欄には空でない値が描画される
+///   （`default()` が空でない場合）
+/// - 欄がフォーカスを持っている（入力中の）間は、`*text` は空（空白だけ）のままでもよい
+/// - 戻り値の時点では `*text` が空のことがある（この呼び出しの中で欄を離れた場合。次の描画で既定値になる）
+pub(in crate::gui) fn text_edit_with_default(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    id_salt: &str,
+    desired_width: f32,
+    default: impl Fn() -> String,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    if text.trim().is_empty() && !ui.memory(|m| m.has_focus(id)) {
+        *text = default();
+    }
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .margin(TEXT_EDIT_MARGIN)
+            .desired_width(desired_width),
+    )
+}
+
 /// ボタン1個の高さ（ボタンの文字の行の高さ + 上下の余白）
 ///
 /// # 不変条件

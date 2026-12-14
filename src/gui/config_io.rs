@@ -137,8 +137,27 @@ impl ZoomDownloaderApp {
         }
     }
 
+    /// 使う出力ディレクトリ: `output_dir` が空（空白だけを含む）なら既定の出力ディレクトリ、
+    /// そうでなければその値（前後の空白も削らずにそのまま）
+    ///
+    /// 設定画面の欄を空にしたまま画面を離れると、欄が描画されないので `output_dir` は空のまま残る。
+    /// 空の出力先はカレントディレクトリからの相対パスとして扱われてしまうため、使う時点でこれを通す。
+    ///
+    /// # 事後条件
+    /// - 戻り値は空白だけではない（既定の出力ディレクトリが空でないため）
+    ///
+    /// # 不変条件
+    /// - 状態を変更しない
+    pub(in crate::gui) fn effective_output_dir(&self) -> String {
+        if self.output_dir.trim().is_empty() {
+            Self::get_default_downloads_dir()
+        } else {
+            self.output_dir.clone()
+        }
+    }
+
     /// 既定の出力ディレクトリ（Windows はダウンロードフォルダ配下の ZoomRecordings）
-    pub(in crate::gui) fn get_default_downloads_dir(&self) -> String {
+    pub(in crate::gui) fn get_default_downloads_dir() -> String {
         if cfg!(windows) {
             match dirs::download_dir() {
                 Some(path) => path.join("ZoomRecordings").to_string_lossy().to_string(),
@@ -187,5 +206,36 @@ mod tests {
 
         assert!(path.exists());
         assert!(app.status_message().contains("Created"));
+    }
+
+    /// 出力先が空（空白だけを含む）なら既定の出力ディレクトリ、そうでなければその値をそのまま返し、
+    /// どの場合も状態を変えないこと
+    #[test]
+    fn test_effective_output_dir_falls_back_to_default_only_when_empty() {
+        let mut app = ZoomDownloaderApp::new_with_services(AppServices::default());
+
+        app.output_dir = String::new();
+        let effective = app.effective_output_dir();
+        assert!(!effective.is_empty());
+        assert_eq!(effective, ZoomDownloaderApp::get_default_downloads_dir());
+        assert_eq!(app.output_dir, "", "空の出力先が書き換えられた");
+
+        app.output_dir = "   ".to_string();
+        assert_eq!(
+            app.effective_output_dir(),
+            ZoomDownloaderApp::get_default_downloads_dir()
+        );
+        assert_eq!(app.output_dir, "   ", "空白だけの出力先が書き換えられた");
+
+        app.output_dir = "diag_out".to_string();
+        assert_eq!(app.effective_output_dir(), "diag_out");
+        assert_eq!(app.output_dir, "diag_out");
+
+        app.output_dir = " diag_out ".to_string();
+        assert_eq!(
+            app.effective_output_dir(),
+            " diag_out ",
+            "空でない値が削られた"
+        );
     }
 }

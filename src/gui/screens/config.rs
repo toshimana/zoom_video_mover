@@ -1,8 +1,9 @@
 //! SC002: 設定画面
 
 use crate::gui::theme::{
-    button_row, card_frame, screen_scroll, BTN_LOAD, BTN_SAVE, SUCCESS_BG, SUCCESS_TEXT,
-    TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
+    button_row, card_frame, screen_scroll, text_edit_with_default, BTN_LOAD, BTN_SAVE, SUCCESS_BG,
+    SUCCESS_TEXT, TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG,
+    WARNING_TEXT,
 };
 use crate::gui::ZoomDownloaderApp;
 use eframe::egui;
@@ -11,7 +12,7 @@ impl ZoomDownloaderApp {
     /// SC002: 設定画面をレンダリングする
     ///
     /// # 副作用
-    /// - 出力ディレクトリが未入力なら既定値を設定する
+    /// - 出力ディレクトリの欄が空で、入力中でなければ既定値を設定する
     /// - 保存・読込ボタンで設定ファイルを読み書きする
     pub(in crate::gui) fn render_config(&mut self, ui: &mut egui::Ui) {
         screen_scroll(ui, "config_screen", |ui| self.render_config_contents(ui));
@@ -73,13 +74,12 @@ impl ZoomDownloaderApp {
                     ui.add(egui::Label::new(
                         egui::RichText::new("Output Directory").color(TEXT_SECONDARY),
                     ));
-                    if self.output_dir.is_empty() {
-                        self.output_dir = self.get_default_downloads_dir();
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.output_dir)
-                            .margin(TEXT_EDIT_MARGIN)
-                            .desired_width(field_width),
+                    text_edit_with_default(
+                        ui,
+                        &mut self.output_dir,
+                        "config_output_dir",
+                        field_width,
+                        Self::get_default_downloads_dir,
                     );
                     ui.end_row();
                 });

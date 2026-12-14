@@ -49,3 +49,27 @@ pub fn run_frame(
         app.update_ui(ui);
     })
 }
+
+/// 日付の欄の既定値の確かめ方（日付をまたいで実行しても落ちないよう、実行の前後どちらかの日付で受ける）
+#[derive(Clone, Copy, Debug)]
+pub enum DateDefault {
+    /// 当月 1 日
+    MonthStart,
+    /// 今日
+    Today,
+}
+
+impl DateDefault {
+    /// `value` が、`before`〜今の間のどちらかの日付から決まる既定値か
+    pub fn accepts(self, value: &str, before: chrono::NaiveDate) -> bool {
+        use chrono::Datelike;
+        let Ok(date) = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d") else {
+            return false;
+        };
+        let after = chrono::Local::now().date_naive();
+        [before, after].iter().any(|day| match self {
+            DateDefault::MonthStart => date == day.with_day(1).unwrap(),
+            DateDefault::Today => date == *day,
+        })
+    }
+}

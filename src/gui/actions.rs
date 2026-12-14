@@ -172,15 +172,50 @@ impl ZoomDownloaderApp {
         }
     }
 
+    /// 検索期間の開始日の既定値（当月 1 日、`%Y-%m-%d`）
+    ///
+    /// # 不変条件
+    /// - 状態を持たない（現在の日付だけから決まる）
+    pub(in crate::gui) fn default_from_date() -> String {
+        use chrono::Datelike;
+        let today = chrono::Local::now().date_naive();
+        today
+            .with_day(1)
+            .expect("1 日はどの月にもある")
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+
+    /// 検索期間の終了日の既定値（今日、`%Y-%m-%d`）
+    ///
+    /// # 不変条件
+    /// - 状態を持たない（現在の日付だけから決まる）
+    pub(in crate::gui) fn default_to_date() -> String {
+        chrono::Local::now()
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+
     /// 録画データを取得する（サービス経由・バックグラウンド）
     ///
     /// # 副作用
+    /// - 開始日・終了日が空（空白だけを含む）なら、既定値（当月 1 日・今日）を入れる
     /// - 日付が妥当かつ認証済みなら、別スレッドで検索を開始する
     ///
     /// # 事後条件
     /// - 日付が不正ならステータスにエラーを表示し、検索しない
     /// - 検索開始時は is_searching = true。終了時は RecordingsLoaded / Error のいずれかが届く
     pub(in crate::gui) fn fetch_recordings(&mut self) {
+        // 欄が空のまま検索が呼ばれることがある（入力中のままボタンが押された、エラー画面からのリトライ）。
+        // その場合は既定の期間で検索する（検索に使った日付が欄に表示されるよう、値を書き換える）
+        if self.from_date.trim().is_empty() {
+            self.from_date = Self::default_from_date();
+        }
+        if self.to_date.trim().is_empty() {
+            self.to_date = Self::default_to_date();
+        }
+
         // 日付バリデーション
         let from_parsed = chrono::NaiveDate::parse_from_str(&self.from_date, "%Y-%m-%d");
         let to_parsed = chrono::NaiveDate::parse_from_str(&self.to_date, "%Y-%m-%d");
@@ -341,7 +376,7 @@ impl ZoomDownloaderApp {
         if let (Some(session), Some(recordings)) = (&self.auth_session, &self.recordings) {
             let session = Arc::clone(session);
             let recordings = recordings.clone();
-            let output_dir = self.output_dir.clone();
+            let output_dir = self.effective_output_dir();
             let selected: Vec<String> = self.selected_recordings.iter().cloned().collect();
             let download_service = Arc::clone(&self.services.download_service);
             let control = DownloadControl::new();
@@ -382,10 +417,18 @@ impl ZoomDownloaderApp {
         }
     }
 
+    /// ログ出力のファイルのパス: 使う出力ディレクトリ（`effective_output_dir`）の下の `filename`
+    ///
+    /// # 不変条件
+    /// - 状態を変更せず、ファイルにも触れない
+    fn log_export_path(&self, filename: &str) -> std::path::PathBuf {
+        std::path::Path::new(&self.effective_output_dir()).join(filename)
+    }
+
     /// ログをファイルにエクスポートする
     ///
     /// # 事前条件
-    /// - output_dir が有効なディレクトリパスである
+    /// - 使う出力ディレクトリ（`effective_output_dir`。output_dir が空なら既定値）が有効なディレクトリパスである
     ///
     /// # 事後条件
     /// - ログファイルが指定ディレクトリに作成される
@@ -393,7 +436,7 @@ impl ZoomDownloaderApp {
     fn export_logs(&self) -> Result<String, String> {
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let filename = format!("zoom_video_mover_log_{}.txt", timestamp);
-        let filepath = std::path::Path::new(&self.output_dir).join(&filename);
+        let filepath = self.log_export_path(&filename);
 
         let mut log_content = String::new();
         log_content.push_str("=== Zoom Video Mover Log Export ===\n");
@@ -470,5 +513,38 @@ impl ZoomDownloaderApp {
                 }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services_impl::AppServices;
+    use std::path::Path;
+
+    /// ログ出力のパスは、出力先が空なら既定の出力ディレクトリの下、空でなければその下になること
+    /// （ファイルは書かない）
+    #[test]
+    fn test_log_export_path_uses_the_effective_output_dir() {
+        let mut app = ZoomDownloaderApp::new_with_services(AppServices::default());
+
+        app.output_dir = String::new();
+        let path = app.log_export_path("diag.txt");
+        assert_ne!(
+            path,
+            Path::new("diag.txt"),
+            "ファイル名だけの相対パスになった"
+        );
+        assert_eq!(
+            path,
+            Path::new(&ZoomDownloaderApp::get_default_downloads_dir()).join("diag.txt")
+        );
+        assert_eq!(app.output_dir, "");
+
+        app.output_dir = "diag_out".to_string();
+        assert_eq!(
+            app.log_export_path("diag.txt"),
+            Path::new("diag_out").join("diag.txt")
+        );
     }
 }

@@ -1201,3 +1201,103 @@ fn st029_migration_notice_keeps_the_status_kind() {
         assert_eq!(app.status_is_error(), is_error, "{}", app.status_message());
     }
 }
+
+/// ST-030: 出力先が空のままダウンロードを開始すると、既定の出力ディレクトリ（空でない）が使われること
+///
+/// 設定画面の欄を空にしたままタブで離れると、欄が描画されないので空のまま残る。
+/// 空の出力先はカレントディレクトリからの相対パスとして扱われてしまうため、使う時点で既定値にする。
+#[test]
+fn st030_empty_output_dir_falls_back_to_default_on_download() {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let tx = std::sync::Mutex::new(tx);
+    let mut download = MockDownloadService::new();
+    download
+        .expect_download_files()
+        .times(1)
+        .returning(move |_, _, _, output_dir, _, _| {
+            tx.lock().unwrap().send(output_dir.to_string()).unwrap();
+            Ok(DownloadOutcome::Completed(vec![]))
+        });
+    let mut app = app_ready_to_download(download);
+    app.set_output_dir("");
+
+    app.start_download();
+    pump_until(&mut app, |a| !a.is_downloading());
+
+    let output_dir = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("download_files が呼ばれていない");
+    assert!(
+        !output_dir.is_empty(),
+        "空の出力先がそのままダウンロードに渡された"
+    );
+}
+
+/// ST-031: 日付の欄が空（空白だけを含む）のまま検索が呼ばれても、既定の期間で検索されること
+///
+/// 入力中のまま（AccessKit で）ボタンが押された場合や、エラー画面からリトライした場合は、
+/// 録画リスト画面の欄が既定値を入れる前に検索が呼ばれる。ここではリトライの経路で確かめる。
+#[test]
+fn st031_search_with_empty_dates_uses_the_defaults() {
+    use super::helpers::DateDefault;
+    use std::sync::Mutex;
+    use zoom_video_mover_lib::services::MockRecordingService;
+
+    for blank in ["", "  "] {
+        let before = chrono::Local::now().date_naive();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let mut recording = MockRecordingService::new();
+        {
+            let seen = Arc::clone(&seen);
+            recording
+                .expect_get_recordings()
+                .times(1)
+                .returning(move |_, _, from, to, _| {
+                    seen.lock()
+                        .unwrap()
+                        .push((from.to_string(), to.to_string()));
+                    Ok(one_recording())
+                });
+        }
+        let mut services = mock_services();
+        services.recording_service = Arc::new(recording);
+        let mut app = ZoomDownloaderApp::new_with_services(services);
+        app.set_auth_session(Some(test_session("token")));
+        app.set_current_screen(AppScreen::Recordings);
+        app.set_search_dates(blank, blank);
+
+        app.sender()
+            .send(AppMessage::Error(ErrorReport {
+                message: "previous failure".to_string(),
+                kind: ErrorKind::Network,
+                retry: Some(RetryAction::FetchRecordings),
+            }))
+            .unwrap();
+        app.process_messages_for_test();
+        app.retry_last_operation();
+        assert!(
+            !app.status_is_error(),
+            "{blank:?}: 検索がエラーになった: {}",
+            app.status_message()
+        );
+        pump_until(&mut app, |a| !a.is_searching());
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{blank:?}: 検索が 1 回だけ呼ばれていない");
+        let (from, to) = &seen[0];
+        assert!(
+            DateDefault::MonthStart.accepts(from, before),
+            "{blank:?}: 検索に渡された開始日が当月 1 日でない: {from:?}"
+        );
+        assert!(
+            DateDefault::Today.accepts(to, before),
+            "{blank:?}: 検索に渡された終了日が今日でない: {to:?}"
+        );
+        let (from_field, to_field) = app.search_dates();
+        assert_eq!(
+            (from_field, to_field),
+            (from.as_str(), to.as_str()),
+            "{blank:?}: 欄の値が、検索に使った既定値に書き換わっていない"
+        );
+    }
+}

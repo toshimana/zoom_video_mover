@@ -1,10 +1,12 @@
-//! レイアウトのテスト（UI-010〜UI-027）と、実際のクリックで確かめる動作のテスト（UI-028）
+//! レイアウトのテスト（UI-010〜UI-027）と、実際のクリックやキー入力で確かめる動作のテスト（UI-028〜UI-031）
 //!
 //! ウィンドウの初期サイズ（`default_window_rect()`）で各画面を描画し、accesskit のツリーから
 //! 実際のウィジェットの矩形を測って、操作に必要な要素がウィンドウに収まっていることを検証する。
 //! UI-016・UI-021・UI-026 は、それより小さい・大きいウィンドウでも確かめる。UI-022・UI-023 は、表示倍率を変えて確かめる。
 //! UI-024・UI-025 は、長い文字（エラーのメッセージ、会議名）で確かめる。UI-027 は、フォーカスが保たれることを確かめる。
 //! UI-028 は、「ブラウザで開く」の結果がステータスバーとログにどう出るかを確かめる。
+//! UI-029〜UI-031 は、既定値つきの入力欄（From / To / Output Directory）が入力中は空にでき、
+//! 欄を離れると既定値に戻ることを確かめる。
 //! 「ウィンドウに収まる」とは `window.contains_rect(rect)` のこと。
 //! ステータスバーの Label は文字がちょうど `Status:` のもの（進捗画面にある `Status: <メッセージ>` とは別）。
 
@@ -13,7 +15,7 @@ use super::fixtures::{
     fake_recordings, log_lines, long_auth_url, progress_app, recordings_app, recordings_app_with,
     FIRST_MEETING_CHECKBOX,
 };
-use super::helpers::{mock_services, test_session};
+use super::helpers::{mock_services, test_session, DateDefault};
 use super::layout::{assert_above, assert_inside, Measured, Probe, TOLERANCE};
 use egui::accesskit::Role;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -939,4 +941,321 @@ fn ui028_browser_open_success_after_failure_clears_the_failure_notice() {
         .filter(|e| e.message == "Failed to open the browser")
         .count();
     assert_eq!(failures, 1);
+}
+
+/// Windows の Ctrl（egui では `ctrl` と `command` の両方が立つ）
+fn ctrl() -> egui::Modifiers {
+    egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    }
+}
+
+/// 入力欄 `field` をクリックして、中身を全部消す（クリック → Ctrl+A → Backspace）
+fn clear_field(probe: &mut Probe, app: &mut ZoomDownloaderApp, field: egui::Rect) -> Measured {
+    probe.click(app, field.center());
+    probe.key(app, egui::Key::A, ctrl());
+    probe.key(app, egui::Key::Backspace, egui::Modifiers::NONE)
+}
+
+/// 左上の位置が `rect` と同じ TextInput の文字（ちょうど1個でなければパニック）
+fn input_value(m: &Measured, rect: egui::Rect) -> String {
+    let hits: Vec<_> = m
+        .all(Role::TextInput)
+        .into_iter()
+        .filter(|n| (n.rect.min - rect.min).abs().max_elem() <= TOLERANCE)
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "位置 {rect:?} の入力欄がちょうど1個ではない: {hits:?}"
+    );
+    hits[0].value.clone().unwrap_or_default()
+}
+
+/// フォーカスが、左上の位置が `rect` と同じ TextInput にあるか
+fn input_has_focus(m: &Measured, rect: egui::Rect) -> bool {
+    m.focused().is_some_and(|n| {
+        n.role == Role::TextInput && (n.rect.min - rect.min).abs().max_elem() <= TOLERANCE
+    })
+}
+
+/// 録画リスト画面の From / To の欄の矩形（左から順）
+fn date_fields(m: &Measured) -> (egui::Rect, egui::Rect) {
+    let mut inputs: Vec<egui::Rect> = m.all(Role::TextInput).iter().map(|n| n.rect).collect();
+    assert_eq!(inputs.len(), 2, "検索行の入力欄は From / To の2つのはず");
+    inputs.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    (inputs[0], inputs[1])
+}
+
+/// UI-029: From / To の欄は、入力中は空にでき、欄を離れると既定値に戻ること
+///
+/// (a) クリックして全部消すと、フレームを回しても空のまま（フォーカスは欄にある）
+/// (b) そのまま打った文字が値になる
+/// (c) もう一度空にして別の場所をクリックすると、既定値に戻り、欄はフォーカスを持たない
+/// (d) もう一度空にして Tab を押すと、次の 1 フレーム目で既定値になっている
+/// (e) 最初の 1 フレーム目から既定値が入っている
+/// (f) 空にして Enter を押すと、次の 1 フレーム目で既定値になっている
+/// (g) 空にして Shift+Tab を押すと、2 フレーム目までに既定値になっている
+///     （Shift+Tab は次のフレームの先頭でフォーカスが移る）
+/// (h) 空にして Escape を押すと、次の 1 フレーム目で既定値になっている
+/// (i) 空白だけを打つと入力中はそのまま、別の場所をクリックすると既定値に戻る
+#[test]
+fn ui029_date_fields_can_be_emptied_while_editing() {
+    let before = chrono::Local::now().date_naive();
+
+    // (e)
+    let mut app = recordings_app();
+    let mut probe = Probe::new();
+    let first = probe.frames(&mut app, 1);
+    let (from, to) = date_fields(&first);
+    for (name, rect, default) in [
+        ("From", from, DateDefault::MonthStart),
+        ("To", to, DateDefault::Today),
+    ] {
+        let value = input_value(&first, rect);
+        assert!(
+            default.accepts(&value, before),
+            "(e) {name}: 最初のフレームで既定値が入っていない: {value:?}"
+        );
+    }
+
+    let m = probe.frames(&mut app, FRAMES);
+    let (from, to) = date_fields(&m);
+    let elsewhere = m.label("検索期間").center();
+
+    for (name, rect, default) in [
+        ("From", from, DateDefault::MonthStart),
+        ("To", to, DateDefault::Today),
+    ] {
+        // (a)
+        clear_field(&mut probe, &mut app, rect);
+        let m = probe.frames(&mut app, 3);
+        assert_eq!(
+            input_value(&m, rect),
+            "",
+            "(a) {name}: 入力中に全部消した欄が空のままにならない"
+        );
+        assert!(
+            input_has_focus(&m, rect),
+            "(a) {name}: 欄がフォーカスを持っていない（フォーカス: {:?}）",
+            m.focused()
+        );
+
+        // (b)
+        probe.type_text(&mut app, "2026-01-15");
+        let m = probe.frames(&mut app, 1);
+        assert_eq!(
+            input_value(&m, rect),
+            "2026-01-15",
+            "(b) {name}: 打った文字が値にならない"
+        );
+
+        // (c)
+        clear_field(&mut probe, &mut app, rect);
+        probe.click(&mut app, elsewhere);
+        let m = probe.frames(&mut app, 1);
+        let value = input_value(&m, rect);
+        assert!(
+            default.accepts(&value, before),
+            "(c) {name}: 別の場所をクリックした後、既定値に戻らない: {value:?}"
+        );
+        assert!(
+            !input_has_focus(&m, rect),
+            "(c) {name}: 別の場所をクリックした後も欄がフォーカスを持っている"
+        );
+
+        // (d)
+        clear_field(&mut probe, &mut app, rect);
+        probe.key(&mut app, egui::Key::Tab, egui::Modifiers::NONE);
+        let m = probe.frames(&mut app, 1);
+        let value = input_value(&m, rect);
+        assert!(
+            default.accepts(&value, before),
+            "(d) {name}: Tab を押した次のフレームで既定値になっていない: {value:?}"
+        );
+
+        // (f)
+        clear_field(&mut probe, &mut app, rect);
+        probe.key(&mut app, egui::Key::Enter, egui::Modifiers::NONE);
+        let m = probe.frames(&mut app, 1);
+        let value = input_value(&m, rect);
+        assert!(
+            default.accepts(&value, before),
+            "(f) {name}: Enter を押した次のフレームで既定値になっていない: {value:?}"
+        );
+
+        // (g)
+        clear_field(&mut probe, &mut app, rect);
+        probe.key(&mut app, egui::Key::Tab, egui::Modifiers::SHIFT);
+        let mut filled_at = None;
+        let mut value = String::new();
+        for frame in 1..=2 {
+            let m = probe.frames(&mut app, 1);
+            value = input_value(&m, rect);
+            if default.accepts(&value, before) {
+                filled_at = Some(frame);
+                break;
+            }
+        }
+        eprintln!("(g) {name}: Shift+Tab の後、{filled_at:?} フレーム目で既定値になった");
+        assert!(
+            filled_at.is_some(),
+            "(g) {name}: Shift+Tab を押した後 2 フレーム以内に既定値にならない: {value:?}"
+        );
+
+        // (h)
+        clear_field(&mut probe, &mut app, rect);
+        probe.key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        let m = probe.frames(&mut app, 1);
+        let value = input_value(&m, rect);
+        assert!(
+            default.accepts(&value, before),
+            "(h) {name}: Escape を押した次のフレームで既定値になっていない: {value:?}"
+        );
+
+        // (i)
+        clear_field(&mut probe, &mut app, rect);
+        probe.type_text(&mut app, "   ");
+        let m = probe.frames(&mut app, 1);
+        assert_eq!(
+            input_value(&m, rect),
+            "   ",
+            "(i) {name}: 入力中の空白だけの値が保たれない"
+        );
+        assert!(
+            input_has_focus(&m, rect),
+            "(i) {name}: 空白を打った後、欄がフォーカスを持っていない"
+        );
+        probe.click(&mut app, elsewhere);
+        let m = probe.frames(&mut app, 1);
+        let value = input_value(&m, rect);
+        assert!(
+            default.accepts(&value, before),
+            "(i) {name}: 空白だけの値が、欄を離れた後に既定値に戻らない: {value:?}"
+        );
+
+        // 次の欄の確認の前に、フォーカスを外して落ち着かせる
+        probe.click(&mut app, elsewhere);
+        probe.frames(&mut app, 2);
+    }
+}
+
+/// UI-030: Output Directory の欄は、入力中は空にでき、欄を離れると既定値に戻ること
+///
+/// UI-029 の (a)(b)(c) と同じ。既定値は、最初に表示されていた値と同じであること。
+/// ダウンロードやログ出力は実行しない（ファイルを書かない）。
+#[test]
+fn ui030_output_dir_can_be_emptied_while_editing() {
+    let mut app = config_app();
+    let (mut probe, m) = measure(&mut app);
+    let mut inputs: Vec<egui::Rect> = m.all(Role::TextInput).iter().map(|n| n.rect).collect();
+    // Client Secret の欄は PasswordInput なので、TextInput は Client ID と Output Directory の2つ
+    assert_eq!(
+        inputs.len(),
+        2,
+        "設定画面の TextInput は Client ID / Output Directory の2つのはず"
+    );
+    inputs.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    let field = inputs[1];
+    let initial = input_value(&m, field);
+    assert!(
+        !initial.is_empty(),
+        "前提: 出力先の既定値が表示されていない"
+    );
+    let elsewhere = m.label("Zoom API接続の設定を行います").center();
+
+    // (a)
+    clear_field(&mut probe, &mut app, field);
+    let m = probe.frames(&mut app, 3);
+    assert_eq!(
+        input_value(&m, field),
+        "",
+        "(a) 入力中に全部消した欄が空のままにならない"
+    );
+    assert!(
+        input_has_focus(&m, field),
+        "(a) 欄がフォーカスを持っていない（フォーカス: {:?}）",
+        m.focused()
+    );
+
+    // (b)
+    probe.type_text(&mut app, "diag_out");
+    let m = probe.frames(&mut app, 1);
+    assert_eq!(
+        input_value(&m, field),
+        "diag_out",
+        "(b) 打った文字が値にならない"
+    );
+
+    // (c)
+    clear_field(&mut probe, &mut app, field);
+    probe.click(&mut app, elsewhere);
+    let m = probe.frames(&mut app, 1);
+    assert_eq!(
+        input_value(&m, field),
+        initial,
+        "(c) 別の場所をクリックした後、既定値に戻らない"
+    );
+    assert!(
+        !input_has_focus(&m, field),
+        "(c) 別の場所をクリックした後も欄がフォーカスを持っている"
+    );
+}
+
+/// UI-031: From を空にしたまま「検索実行」をクリックすると、既定値の開始日で検索されること
+///
+/// クリックしたフレームでは欄はまだ空なので（欄に既定値が入るのは次の描画の前）、
+/// 検索の側（`fetch_recordings`）が、使う時点で空の日付を既定値にする。
+#[test]
+fn ui031_search_with_emptied_from_uses_the_default() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+    use zoom_video_mover_lib::services::MockRecordingService;
+
+    let before = chrono::Local::now().date_naive();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let from_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut recording = MockRecordingService::new();
+    {
+        let calls = Arc::clone(&calls);
+        let from_seen = Arc::clone(&from_seen);
+        recording
+            .expect_get_recordings()
+            .times(1)
+            .returning(move |_, _, from, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                from_seen.lock().unwrap().push(from.to_string());
+                Ok(fake_recordings())
+            });
+    }
+    let mut services = mock_services();
+    services.recording_service = Arc::new(recording);
+    let mut app = recordings_app_with(services);
+    let (mut probe, m) = measure(&mut app);
+    let (from, _) = date_fields(&m);
+    let search = m.button("検索実行");
+
+    clear_field(&mut probe, &mut app, from);
+    probe.click(&mut app, search.center());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.is_searching() || calls.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "検索が終わらない");
+        std::thread::sleep(Duration::from_millis(5));
+        probe.frames(&mut app, 1);
+    }
+    probe.frames(&mut app, 2);
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "検索が 1 回だけ呼ばれていない"
+    );
+    let seen = from_seen.lock().unwrap().clone();
+    assert!(
+        DateDefault::MonthStart.accepts(&seen[0], before),
+        "検索に渡された開始日が既定値（当月 1 日）でない: {seen:?}"
+    );
 }

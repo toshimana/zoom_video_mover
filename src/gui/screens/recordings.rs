@@ -1,11 +1,11 @@
 //! SC004: 録画リスト画面
 
 use crate::gui::theme::{
-    button_row, card_frame, list_height, pin_bottom, screen_scroll, BORDER_DEFAULT, PRIMARY,
-    TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
+    button_row, card_frame, list_height, pin_bottom, screen_scroll, text_edit_with_default,
+    BORDER_DEFAULT, PRIMARY, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG,
+    WARNING_TEXT,
 };
 use crate::gui::ZoomDownloaderApp;
-use chrono::{Datelike, Local};
 use eframe::egui;
 
 /// 録画一覧の見える範囲の最小の高さ（ウィンドウが低いときは、画面全体をスクロールして見る）
@@ -18,7 +18,7 @@ impl ZoomDownloaderApp {
     /// SC004: 録画リスト画面をレンダリングする
     ///
     /// # 副作用
-    /// - 検索期間が未入力なら既定値（当月1日〜今日）を設定する
+    /// - 検索期間の欄が空で、入力中でなければ既定値（当月1日〜今日）を設定する
     /// - 検索・選択・ダウンロード開始の操作を処理する
     pub(in crate::gui) fn render_recordings(&mut self, ui: &mut egui::Ui) {
         // 選択数とダウンロードボタンの行は、録画があるときだけ画面の下端に固定する。
@@ -62,31 +62,25 @@ impl ZoomDownloaderApp {
                 ui.add(egui::Label::new(
                     egui::RichText::new("From").color(TEXT_SECONDARY),
                 ));
-                if self.from_date.is_empty() {
-                    let today = Local::now().date_naive();
-                    let month_start = today.with_day(1).unwrap();
-                    self.from_date = month_start.format("%Y-%m-%d").to_string();
-                }
                 // 日付の欄には名前（id_salt）を付ける。付けないと Id が描画の順番から自動で決まり、
                 // 下端の行が現れたとき（検索結果が届いたとき）に Id が変わって、入力中のフォーカスが外れる
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.from_date)
-                        .id_salt("recordings_from_date")
-                        .margin(TEXT_EDIT_MARGIN)
-                        .desired_width(150.0),
+                text_edit_with_default(
+                    ui,
+                    &mut self.from_date,
+                    "recordings_from_date",
+                    150.0,
+                    Self::default_from_date,
                 );
 
                 ui.add(egui::Label::new(
                     egui::RichText::new("To").color(TEXT_SECONDARY),
                 ));
-                if self.to_date.is_empty() {
-                    self.to_date = Local::now().date_naive().format("%Y-%m-%d").to_string();
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.to_date)
-                        .id_salt("recordings_to_date")
-                        .margin(TEXT_EDIT_MARGIN)
-                        .desired_width(150.0),
+                text_edit_with_default(
+                    ui,
+                    &mut self.to_date,
+                    "recordings_to_date",
+                    150.0,
+                    Self::default_to_date,
                 );
 
                 // RL003: 検索実行ボタン
