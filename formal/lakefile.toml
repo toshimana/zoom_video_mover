@@ -1,0 +1,9 @@
+name = "zvm_spec"
+defaultTargets = ["ZvmSpec"]
+
+[[lean_lib]]
+name = "ZvmSpec"
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

@@ -65,3 +65,6 @@ tools/workspace/
 
 # Personal, machine-local Claude Code settings
 .claude/settings.local.json
+
+# Lean (lake) build output
+formal/.lake/

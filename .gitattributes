@@ -1,0 +1,3 @@
+# Lean の表は LF 固定（Rust 側の include_str! と生成物の差分が改行で揺れないように）
+formal/vectors/*.tsv text eol=lf
+*.lean text eol=lf
