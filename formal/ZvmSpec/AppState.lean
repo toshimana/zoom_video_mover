@@ -132,7 +132,7 @@ def Env.init : Env where
 def Sys.init : Sys := { app := App.init, env := Env.init }
 
 /-- 終わっていないダウンロードのバッチの数 -/
-def Sys.inFlight (s : Sys) : Nat := (if s.app.control.isSome then 1 else 0) + s.env.orphans
+abbrev Sys.inFlight (s : Sys) : Nat := (if s.app.control.isSome then 1 else 0) + s.env.orphans
 
 /-- 出来事: 利用者の操作と、メッセージの到着 -/
 inductive Event where
@@ -519,23 +519,23 @@ theorem inv_of_reachable (s : Sys) (h : Reachable s) : Inv s := by
 /-! ## 成り立ってほしいが、現状の実装では破れる性質 -/
 
 /-- 終わっていないダウンロードには、必ずアプリから制御する手段がある（放置されたバッチがない） -/
-def NoOrphan (s : Sys) : Prop := s.env.orphans = 0
+abbrev NoOrphan (s : Sys) : Prop := s.env.orphans = 0
 
 /-- 同時に動くダウンロードのバッチは 1 つまで -/
-def SingleBatch (s : Sys) : Prop := s.inFlight ≤ 1
+abbrev SingleBatch (s : Sys) : Prop := s.inFlight ≤ 1
 
 /-- 認証中と認証済みは同時に成り立たない -/
-def AuthExclusive (s : Sys) : Prop :=
+abbrev AuthExclusive (s : Sys) : Prop :=
   ¬ (s.app.isAuthenticating = true ∧ s.app.authSession = true)
 
 /-- `config_loaded` は「ID と Secret がともに空でない」と一致する（`on_credentials_edited` の事後条件） -/
-def ConfigLoadedMeansFilled (s : Sys) : Prop := s.app.configLoaded = s.app.credsFilled
+abbrev ConfigLoadedMeansFilled (s : Sys) : Prop := s.app.configLoaded = s.app.credsFilled
 
 /-- 録画リストの画面は、認証済みのときだけ表示される -/
-def RecordingsNeedsSession (s : Sys) : Prop :=
+abbrev RecordingsNeedsSession (s : Sys) : Prop :=
   s.app.screen = .recordings → s.app.authSession = true
 
 /-- 認証 URL の生成は、同時に 1 つまで -/
-def SingleAuthUrlRequest (s : Sys) : Prop := s.env.pendingAuthUrl ≤ 1
+abbrev SingleAuthUrlRequest (s : Sys) : Prop := s.env.pendingAuthUrl ≤ 1
 
 end ZvmSpec.AppState
