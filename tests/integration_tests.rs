@@ -75,7 +75,7 @@ async fn test_api_component_lifecycle() -> AppResult<()> {
 async fn test_download_component_lifecycle() -> AppResult<()> {
     let temp_dir = TempDir::new().unwrap();
     let download_config = DownloadConfig {
-        concurrent_downloads: 1,
+        concurrent_downloads: std::num::NonZeroUsize::new(1).unwrap(),
         chunk_size: 1024,
         timeout: std::time::Duration::from_secs(10),
         max_retries: 2,

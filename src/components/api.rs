@@ -15,6 +15,7 @@ use chrono::NaiveDate;
 use log;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
@@ -52,6 +53,11 @@ impl Default for ApiConfig {
     }
 }
 
+/// 秒あたりのリクエスト数の既定値（0 でないことはコンパイル時に確認される）
+const DEFAULT_REQUESTS_PER_SECOND: NonZeroU32 = NonZeroU32::new(10).unwrap();
+/// バースト容量の既定値（0 でないことはコンパイル時に確認される）
+const DEFAULT_BURST_SIZE: NonZeroU32 = NonZeroU32::new(20).unwrap();
+
 /// レート制限設定
 ///
 /// Zoom APIプラン別上限: Free=2, Pro=20, Business+=60 req/sec
@@ -60,9 +66,11 @@ impl Default for ApiConfig {
 pub struct RateLimitConfig {
     /// 秒あたりのリクエスト数
     /// Zoom APIプラン別上限: Free=2, Pro=20, Business+=60
-    pub requests_per_second: u32,
+    /// 0 は型で表せない（`NonZeroU32`）
+    pub requests_per_second: NonZeroU32,
     /// バースト容量
-    pub burst_size: u32,
+    /// 0 は型で表せない（`NonZeroU32`）
+    pub burst_size: NonZeroU32,
     /// 最大待機時間
     pub max_wait_time: Duration,
 }
@@ -70,8 +78,8 @@ pub struct RateLimitConfig {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            requests_per_second: 10,
-            burst_size: 20,
+            requests_per_second: DEFAULT_REQUESTS_PER_SECOND,
+            burst_size: DEFAULT_BURST_SIZE,
             max_wait_time: Duration::from_secs(60),
         }
     }
@@ -269,11 +277,22 @@ struct TokenBucket {
 }
 
 impl TokenBucket {
-    fn new(requests_per_second: u32, burst_capacity: u32) -> Self {
+    /// Token Bucket を作成する
+    ///
+    /// # 事前条件
+    /// - なし（引数は `NonZeroU32` なので、0 は型で除外されている）
+    ///
+    /// # 事後条件
+    /// - `capacity` と `tokens` は `burst_capacity`、`refill_rate` は `requests_per_second`（いずれも 0 より大きい）
+    ///
+    /// # 不変条件
+    /// - `refill_rate > 0`（`time_until_next_token` の 0 除算を防ぐ）
+    fn new(requests_per_second: NonZeroU32, burst_capacity: NonZeroU32) -> Self {
+        let burst_capacity = burst_capacity.get();
         Self {
             capacity: burst_capacity,
             tokens: burst_capacity as f64,
-            refill_rate: requests_per_second as f64,
+            refill_rate: requests_per_second.get() as f64,
             last_refill: Instant::now(),
         }
     }
@@ -905,7 +924,7 @@ impl ComponentLifecycle for ApiComponent {
         // HTTPクライアントの状態確認
         // 設定の妥当性確認
         !self.config.base_url.is_empty()
-            && self.config.rate_limit.requests_per_second > 0
+            // requests_per_second は NonZeroU32 で 0 を作れないため、確認しない
             && self.config.default_page_size > 0
     }
 }
@@ -943,7 +962,8 @@ mod tests {
 
     #[test]
     fn test_token_bucket() {
-        let mut bucket = TokenBucket::new(10, 20);
+        let mut bucket =
+            TokenBucket::new(NonZeroU32::new(10).unwrap(), NonZeroU32::new(20).unwrap());
 
         // 初期状態では20トークン利用可能
         for _ in 0..20 {
@@ -1452,50 +1472,5 @@ mod tests {
             assert!(response.meetings.is_empty());
             server.verify().await;
         }
-    }
-
-    /// 項目 10(a): `requests_per_second = 0` だと、バーストのトークンを使い切った次の要求で
-    /// `Duration::from_secs_f64(inf)` がパニックする。
-    ///
-    /// - Rust: `TokenBucket::new`（`src/components/api.rs:272-279`）は `refill_rate = 0.0` を受け付ける。
-    ///   `time_until_next_token`（`:301-309`）は、トークンが 1 未満のとき `tokens_needed / self.refill_rate`
-    ///   （`:306`、= inf）を `Duration::from_secs_f64`（`:307`）に渡してパニックする。
-    ///   呼び出し元の `wait_for_rate_limit`（`:858-881`）は、`try_consume_token` が失敗した直後（`:872`）に呼ぶ。
-    ///   `max_wait_time` の確認（`:876`）はその後なので、間に合わない。
-    ///   `health_check`（`:908`）は `requests_per_second > 0` を見るが、`ApiComponent::new`（`:351`）・
-    ///   `update_config`（`:914`）では 0 を弾かない。
-    /// - 起きること: `burst_size` 回の要求は通り、次の要求でパニック（要求を処理するタスクが落ちる）。
-    ///   `burst_size = 0` なら最初の要求でパニックする。
-    /// - 本番で 0 になり得るか: `ApiConfig` / `RateLimitConfig` を作る本番のコードは
-    ///   `src/services_impl.rs:368-371` と `:1002-1005` の `ApiConfig { base_url, ..ApiConfig::default() }` だけ
-    ///   （`src/` を `RateLimitConfig`・`requests_per_second`・`burst_size` で検索して確認）で、
-    ///   値は既定の 10（`:73`）。設定ファイル・GUI にこの値の項目はない。ライブラリの公開 API
-    ///   （`ApiConfig` の公開フィールド）を直接組み立てれば 0 にできる、というだけ。
-    ///
-    /// この挙動を直したら（0 を弾く、または待ち時間に上限を付ける等）、このテストは期待する挙動に書き換える。
-    #[tokio::test]
-    async fn finding_zero_requests_per_second_panics_when_burst_exhausted_reproduces() {
-        let api = Arc::new(ApiComponent::new(ApiConfig {
-            rate_limit: RateLimitConfig {
-                requests_per_second: 0,
-                burst_size: 1,
-                max_wait_time: Duration::from_secs(1),
-            },
-            ..ApiConfig::default()
-        }));
-
-        // バースト分（1 回）は通る
-        api.wait_for_rate_limit().await.unwrap();
-
-        // 次はパニックする（`max_wait_time` による Err ではない）
-        let api2 = Arc::clone(&api);
-        let joined = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::spawn(async move { api2.wait_for_rate_limit().await }),
-        )
-        .await
-        .expect("止まり続けず、すぐにパニックする");
-        let err = joined.expect_err("タスクがパニックする");
-        assert!(err.is_panic());
     }
 }

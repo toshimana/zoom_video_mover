@@ -308,7 +308,7 @@ proptest! {
             // Property 3: ダウンロードコンポーネントの初期化成功
             let temp_dir = TempDir::new().unwrap();
             let download_config = DownloadConfig {
-                concurrent_downloads: 2,
+                concurrent_downloads: std::num::NonZeroUsize::new(2).unwrap(),
                 chunk_size: 1024,
                 timeout: std::time::Duration::from_secs(30),
                 max_retries: 3,

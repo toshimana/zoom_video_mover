@@ -338,7 +338,7 @@ formal/
 | 7 | 認証済みなのに認証中になる（セッションの復元の後に、認証 URL が届く） | `Findings.auth_overlap_reachable` | `tests/lean_findings.rs` の `finding_auth_url_after_session_restored_overlaps_reproduces` |
 | 8 | Client Secret が空の設定を読み込むと、資格情報が揃っていないのに `config_loaded = true` になる | `Findings.config_loaded_without_credentials` | `src/gui/config_io.rs` の `finding_config_loaded_without_credentials_reproduces` |
 | 9 | 認証していないのに、リトライで録画リストの画面になる | `Findings.recordings_without_session_reachable` | `tests/lean_findings.rs` の `finding_retry_fetch_without_session_shows_recordings_reproduces` |
-| 10 | 設定値の前提の欠落: (a) `requests_per_second = 0` でパニックする、(b) `concurrent_downloads = 0` でワーカーが 0 になり、何も処理されない。どちらも、現在の設定の作り方では到達しない | なし（コードを読んで見つけたもの） | (a) `src/components/api.rs` の `finding_zero_requests_per_second_panics_when_burst_exhausted_reproduces`、(b) `tests/lean_findings.rs` の `finding_zero_concurrent_downloads_processes_nothing_reproduces` |
+| 10 | 【修正済み】設定値の前提の欠落: (a) `requests_per_second = 0` でパニックする、(b) `concurrent_downloads = 0` でワーカーが 0 になり、何も処理されない。どちらも、設定の作り方の上では到達しなかった。直し方: `requests_per_second`・`burst_size` を `NonZeroU32`、`concurrent_downloads` を `NonZeroUsize` にする（0 を値として作れない） | なし（コードを読んで見つけたもの） | なし（0 を入れる再現テスト 2 件は、コンパイルできなくなるので削除した） |
 | 11 | 選択キー `UUID-識別子` があいまい。会議の UUID に `-` が含まれると、選んでいない会議のファイルが対象に入り、タスク ID も衝突する。Zoom の UUID が `-` を含まないかどうかは未確認 | `Selection.fileKey_ambiguous`、`Selection.meetingKey_ambiguous`、`Selection.taskIds_collide` | `src/services_impl.rs` の `finding_selection_key_ambiguous_reproduces` |
 
 このほかに、「認証開始」は結果が届くまで何度でも押せて、認証 URL の生成が同時に 2 つ動く（`Findings.double_auth_url_reachable`）。専用の再現テストはないが、`app_trace.tsv` の 3 本目の列がこの操作で、照合テストが実物のボタンで再生している。6・7・8・9 の操作の列も、`app_trace.tsv` の先頭の 6 本に入っている。

@@ -14,6 +14,7 @@ use futures::stream::StreamExt;
 use log;
 use reqwest::Client;
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -207,11 +208,15 @@ enum FileOutcome {
     AlreadyExists,
 }
 
+/// 同時ダウンロード数の既定値（0 でないことはコンパイル時に確認される）
+const DEFAULT_CONCURRENT_DOWNLOADS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+
 /// ダウンロード設定
 #[derive(Debug, Clone)]
 pub struct DownloadConfig {
     /// 同時ダウンロード数
-    pub concurrent_downloads: usize,
+    /// 0 は型で表せない（`NonZeroUsize`）
+    pub concurrent_downloads: NonZeroUsize,
     /// チャンクサイズ
     pub chunk_size: usize,
     /// タイムアウト
@@ -225,7 +230,7 @@ pub struct DownloadConfig {
 impl Default for DownloadConfig {
     fn default() -> Self {
         Self {
-            concurrent_downloads: 3,
+            concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
             chunk_size: 8192 * 1024, // 8MB
             timeout: Duration::from_secs(300),
             max_retries: 3,
@@ -592,7 +597,7 @@ impl DownloadComponent {
         };
 
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        for worker_id in 0..concurrent_downloads {
+        for worker_id in 0..concurrent_downloads.get() {
             let ctx = ctx.clone();
             let worker = tokio::spawn(Self::download_worker(worker_id, ctx.clone()));
             workers.push(worker.abort_handle());
@@ -1300,7 +1305,7 @@ mod tests {
             provider: Arc<dyn TokenProvider>,
         ) -> Vec<DownloadEvent> {
             let config = DownloadConfig {
-                concurrent_downloads: 1,
+                concurrent_downloads: NonZeroUsize::new(1).unwrap(),
                 max_retries: 1,
                 output_directory: output_dir.to_path_buf(),
                 ..DownloadConfig::default()
@@ -1466,7 +1471,7 @@ mod tests {
             max_retries: u32,
         ) -> DownloadEvent {
             let config = DownloadConfig {
-                concurrent_downloads: 1,
+                concurrent_downloads: NonZeroUsize::new(1).unwrap(),
                 max_retries,
                 output_directory: output_dir.to_path_buf(),
                 ..DownloadConfig::default()
@@ -1634,7 +1639,7 @@ mod tests {
             retry_base_delay: Duration,
         ) -> (DownloadComponent, mpsc::UnboundedReceiver<DownloadEvent>) {
             let config = DownloadConfig {
-                concurrent_downloads: 1,
+                concurrent_downloads: NonZeroUsize::new(1).unwrap(),
                 max_retries,
                 output_directory: output_dir.to_path_buf(),
                 ..DownloadConfig::default()

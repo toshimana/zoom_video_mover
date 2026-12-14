@@ -4,20 +4,20 @@
 //! - 各テストは**現在の挙動をそのまま assert する**。不具合が再現するなら、テストは成功する。
 //! - 名前は `finding_..._reproduces`。挙動を直したら、該当テストを「期待する挙動」の assert に書き換え、
 //!   名前を `fixed_...` にする（直した後の回帰テスト）。
-//! - 非公開の関数に触れる項目（10(a)・11・8）は、該当モジュールの `#[cfg(test)]` 内にある
-//!   （`src/components/api.rs`、`src/services_impl.rs`、`src/gui/config_io.rs`）。
-//! - 直した項目: 4・5（回帰テストは `fixed_...`）
+//! - 非公開の関数に触れる項目（11・8）は、該当モジュールの `#[cfg(test)]` 内にある
+//!   （`src/services_impl.rs`、`src/gui/config_io.rs`）。
+//! - 直した項目: 4・5（回帰テストは `fixed_...`）、10（型で直したので、テストはない）
 //!
 //! # 項目と置き場所
 //! 1〜4: このファイル（`sanitize_filename`・`generate_unique_file_paths`・`AuthToken`）
 //! 5: このファイル（`AuthComponent` と `RealAuthService`、wiremock）
 //! 6, 7, 9: このファイル末尾の `gui` モジュール（`test-support` feature が必要）
 //! 8: `src/gui/config_io.rs`（`finding_config_loaded_without_credentials_reproduces`）
-//! 10(a): `src/components/api.rs`（`finding_zero_requests_per_second_panics_when_burst_exhausted_reproduces`）
-//! 10(b): このファイル（`DownloadComponent`、`test-support` feature が必要）
+//! 10: テストなし。`requests_per_second`・`burst_size` を `NonZeroU32`、`concurrent_downloads` を `NonZeroUsize` に
+//!     したので、0 の値を作れない（0 を入れる再現テスト 2 件は、コンパイルできなくなるので削除した）
 //! 11: `src/services_impl.rs`（`finding_selection_key_ambiguous_reproduces`）
 //!
-//! 再現しなかった項目はない。4・5 以外は、現在の挙動の assert が成功する。
+//! 再現しなかった項目はない。直した項目（4・5・10）以外は、現在の挙動の assert が成功する。
 
 use chrono::{Duration as ChronoDuration, Utc};
 use zoom_video_mover_lib::components::api::{MeetingRecording, RecordingFile, RecordingFileType};
@@ -376,69 +376,6 @@ mod token_exchange_retry {
             third.to_string().contains("No authentication in progress"),
             "3 回目: {third}"
         );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 10(b). concurrent_downloads = 0 のとき、ワーカーが 1 つも起動しない
-// （`StaticTokenProvider` を使うので `test-support` feature が必要）
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "test-support")]
-mod zero_workers {
-    use std::time::Duration;
-    use tokio::sync::mpsc;
-    use wiremock::matchers::method;
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-    use zoom_video_mover_lib::components::auth::StaticTokenProvider;
-    use zoom_video_mover_lib::components::download::{DownloadComponent, DownloadConfig};
-
-    /// 項目 10(b): `DownloadConfig.concurrent_downloads = 0` だと、`start_downloads` は成功するがワーカーが 0 個で、
-    /// キューのタスクは処理されず、完了も失敗のイベントも来ない（呼び出し側が終端イベントを待つと止まり続ける）。
-    ///
-    /// - Rust: `src/components/download.rs:595`（`0..concurrent_downloads` のループ。`:581` で値を読む）、`:616`（"Started 0 download workers"）
-    /// - 到達性: 本番のコードは `DownloadConfig { output_directory, ..Default::default() }` だけを作る
-    ///   （`src/services_impl.rs:855-858`）ので、`concurrent_downloads` は常に 3。設定ファイル（`Config`）にも
-    ///   この値の項目はない。ライブラリの公開 API として `DownloadConfig` を直接作れば 0 にできる、というだけ。
-    ///
-    /// この挙動を直したら（0 を弾く、または 1 に丸める等）、このテストは期待する挙動に書き換える。
-    #[tokio::test]
-    async fn finding_zero_concurrent_downloads_processes_nothing_reproduces() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".to_vec()))
-            .mount(&server)
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let config = DownloadConfig {
-            concurrent_downloads: 0,
-            max_retries: 1,
-            output_directory: dir.path().to_path_buf(),
-            ..DownloadConfig::default()
-        };
-        let mut component = DownloadComponent::new(config);
-        component.set_token_provider(std::sync::Arc::new(StaticTokenProvider::new("tok")));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        component.set_event_listener(tx);
-        component
-            .add_download_task(
-                "task-0".to_string(),
-                format!("{}/a", server.uri()),
-                "a.bin".to_string(),
-                None,
-            )
-            .await
-            .unwrap();
-
-        // エラーにならず、成功として戻る
-        component.start_downloads().await.unwrap();
-
-        // 1.5 秒待っても、イベントは 1 つも来ず、要求も出ず、ファイルもできない
-        let waited = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
-        assert!(waited.is_err(), "イベントが来た: {waited:?}");
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(!dir.path().join("a.bin").exists());
-        component.stop_downloads().await.unwrap();
     }
 }
 
