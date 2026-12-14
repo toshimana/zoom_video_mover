@@ -320,8 +320,36 @@ pub(in crate::gui) fn text_row<R>(
     size: f32,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let height = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(size)));
+    let height = text_row_height(ui, size);
     fixed_row(ui, height, add_contents)
+}
+
+/// 大きさ `size` の文字の行の高さ（`text_row` の行の高さ。格子には丸めていない値）
+///
+/// # 不変条件
+/// - ui の配置を変更しない（フォントから計算するだけ）
+pub(in crate::gui) fn text_row_height(ui: &egui::Ui, size: f32) -> f32 {
+    ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(size)))
+}
+
+/// 大きさ `size` の文字の、1 行の Label の高さ（行に入れずに置いた Label の高さ）
+///
+/// Label の高さは、文字を並べた結果（galley）の行の高さで、egui（epaint 0.38 の `galley_from_rows`）は
+/// それをピクセルの境界に丸める。そのため `text_row_height`（丸める前の値）とは違うことがある
+/// （大きさ 14、表示倍率 100% では 20.25 と 20.0）。ここでは空の文字を同じ方法で並べて高さを得る。
+///
+/// # 不変条件
+/// - ui の配置を変更しない（フォントから計算するだけ）
+pub(in crate::gui) fn label_row_height(ui: &egui::Ui, size: f32) -> f32 {
+    ui.fonts_mut(|f| {
+        f.layout_no_wrap(
+            String::new(),
+            egui::FontId::proportional(size),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .y
+    })
 }
 
 /// 画面全体の縦スクロール領域（内容が収まらないときだけスクロールする）
@@ -347,32 +375,91 @@ pub(in crate::gui) fn screen_scroll<R>(
 
 /// 下端に固定する要素と、その上の残りの領域に置く要素を描画する
 ///
-/// `bottom` は下から上へ並ぶレイアウトで描画する（最初に追加した要素が一番下になる）。
-/// その上に `gap` の間隔を空け、残りの領域を上から下へ並ぶレイアウトで `rest` に渡す。
-/// 同じフレームで残りの高さが決まるので、前のフレームの大きさには依存しない。
+/// 下端に高さ `bottom_height` の場所を確保し、その上に `gap` の間隔を空け、残りの領域を上から下へ並ぶ
+/// レイアウトで `rest` に渡す。その後で、確保した場所に `bottom` を下から上へ並ぶレイアウトで描画する
+/// （最初に追加した要素が一番下になる）。同じフレームで残りの高さが決まるので、前のフレームの大きさには依存しない。
 /// 2つの描画関数がどちらも状態を変更できるよう、状態は引数 `state` で渡す。
+///
+/// `rest` を先に描画するので、Tab キーのフォーカスは上の内容から下端の行へ移り、`rest` の中の操作
+/// （チェックボックスのクリックなど）で変わった状態は、同じフレームの `bottom` に表示される。
 ///
 /// # 副作用
 /// - ui の残りの領域をすべて使う
 ///
-/// # 注意
+/// # 事前条件
+/// - `bottom_height` は `bottom` が描画する行の高さの合計（行と同じ式から計算した値。2 行以上を積むときは
+///   行ごとに `round_ui()` した高さと、行の間の `item_spacing.y` を足す）。`bottom` が何も描画しないときは 0
 /// - `bottom` の中の要素は高さが決まっているものにすること（`ui.horizontal` は下へはみ出す。
 ///   横並びには `button_row` / `text_row` を使う）
-/// - `bottom` の要素が先に描画されるため、Tab キーのフォーカスも先にそちらへ移る
+///
+/// # 事後条件
+/// - `bottom` の上端は、確保した場所の上端と同じ（デバッグビルドでは違えばパニックする）
 pub(in crate::gui) fn pin_bottom<T: ?Sized>(
     ui: &mut egui::Ui,
     state: &mut T,
+    bottom_height: f32,
     gap: f32,
-    bottom: impl FnOnce(&mut egui::Ui, &mut T),
     rest: impl FnOnce(&mut egui::Ui, &mut T),
+    bottom: impl FnOnce(&mut egui::Ui, &mut T),
 ) {
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        bottom(ui, state);
+    let bottom_up = egui::Layout::bottom_up(egui::Align::Min);
+    ui.with_layout(bottom_up, |ui| {
+        let full = ui.max_rect();
+        // 下端の行の場所だけを先に確保する（描画は rest の後）。下から上へ並ぶレイアウトでは、
+        // 高さ 0 の確保でも項目間の間隔の分だけ位置が動くので、行がないときは確保しない。
+        // ただし、確保すると自動で振られる Id の番号が 1 つ進み、その後に作る rest の子 Ui の Id が変わる。
+        // 行の有無で rest の中の Id が変わると、行が現れたフレームでフォーカスが外れるので、
+        // 確保しないときも番号を同じだけ進める（位置は変わらない）
+        let reserved = if bottom_height > 0.0 {
+            Some(ui.allocate_space(egui::vec2(0.0, bottom_height)).1)
+        } else {
+            ui.skip_ahead_auto_ids(1);
+            None
+        };
         ui.add_space(gap);
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
             rest(ui, state)
         });
+
+        // 確保の前の ui と同じ領域・同じレイアウトの子 Ui に描画する（同じ位置になる）。
+        // 場所は確保済みなので、ui では min_rect を広げるだけにする
+        let mut bottom_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("pin_bottom")
+                .max_rect(full)
+                .layout(bottom_up),
+        );
+        bottom(&mut bottom_ui, state);
+        let drawn = bottom_ui.min_rect();
+        debug_assert_bottom_fits(reserved, drawn);
+        ui.expand_to_include_rect(drawn);
     });
+}
+
+/// `pin_bottom` で、描画した下端の行が確保した場所と合っていることを確かめる（デバッグビルドのみ）
+///
+/// 高さではなく上端で比べる。横並びの行の中身が行より高いと egui は行を下へ広げるので、
+/// とても狭いウィンドウでは `drawn` が下へ伸びることがあるが、上端は変わらない。
+///
+/// # 事前条件
+/// - `reserved` は確保した場所（確保しなかったときは None）、`drawn` は `bottom` を描画した子 Ui の min_rect
+///
+/// # パニック
+/// - デバッグビルドで、確保した場所の上端と描画した行の上端が 0.5 より離れているとき、
+///   または確保しなかったのに `bottom` が高さのあるものを描画したとき
+fn debug_assert_bottom_fits(reserved: Option<egui::Rect>, drawn: egui::Rect) {
+    match reserved {
+        Some(reserved) => debug_assert!(
+            (drawn.min.y - reserved.min.y).abs() <= 0.5,
+            "下端の行の上端 {} が、確保した場所の上端 {} と合っていない（bottom_height の計算が行と違う）",
+            drawn.min.y,
+            reserved.min.y
+        ),
+        None => debug_assert!(
+            drawn.height() <= 0.5,
+            "bottom_height が 0 なのに、下端の行が描画された: {drawn:?}"
+        ),
+    }
 }
 
 /// 一覧の下に残す余裕（ポイント）

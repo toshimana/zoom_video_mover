@@ -1,8 +1,8 @@
 //! SC006: エラー表示画面
 
 use crate::gui::theme::{
-    button_row, card_frame, error_card_frame, pin_bottom, screen_scroll, BTN_LOAD, ERROR,
-    ERROR_TEXT, PRIMARY, TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY,
+    button_height, button_row, card_frame, error_card_frame, pin_bottom, screen_scroll, BTN_LOAD,
+    ERROR, ERROR_TEXT, PRIMARY, TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY,
 };
 use crate::gui::{AppScreen, ZoomDownloaderApp};
 use crate::messages::ErrorKind;
@@ -14,13 +14,15 @@ impl ZoomDownloaderApp {
     /// # 副作用
     /// - リトライ・設定に戻る・ログ出力のボタン操作を処理する
     pub(in crate::gui) fn render_error(&mut self, ui: &mut egui::Ui) {
-        // ボタンの行は、画面の下端に固定する
+        // ボタンの行は、画面の下端に固定する（内容の後に描画するので、Tab キーでも内容の後に来る）
+        let row_height = button_height(ui);
         pin_bottom(
             ui,
             self,
+            row_height,
             8.0,
-            |ui, app| app.render_error_actions(ui),
             |ui, app| screen_scroll(ui, "error_screen", |ui| app.render_error_contents(ui)),
+            |ui, app| app.render_error_actions(ui),
         );
     }
 

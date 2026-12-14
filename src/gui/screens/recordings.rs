@@ -1,9 +1,9 @@
 //! SC004: 録画リスト画面
 
 use crate::gui::theme::{
-    button_row, card_frame, list_height, pin_bottom, screen_scroll, text_edit_with_default,
-    BORDER_DEFAULT, PRIMARY, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG,
-    WARNING_TEXT,
+    button_height, button_row, card_frame, list_height, pin_bottom, screen_scroll,
+    text_edit_with_default, BORDER_DEFAULT, PRIMARY, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY,
+    WARNING_BG, WARNING_TEXT,
 };
 use crate::gui::ZoomDownloaderApp;
 use eframe::egui;
@@ -21,24 +21,30 @@ impl ZoomDownloaderApp {
     /// - 検索期間の欄が空で、入力中でなければ既定値（当月1日〜今日）を設定する
     /// - 検索・選択・ダウンロード開始の操作を処理する
     pub(in crate::gui) fn render_recordings(&mut self, ui: &mut egui::Ui) {
-        // 選択数とダウンロードボタンの行は、録画があるときだけ画面の下端に固定する。
+        // 選択数とダウンロードボタンの行は、録画があるときだけ画面の下端に固定する
+        // （一覧などの内容を先に描画するので、同じフレームの選択数が表示される）。
         // 録画がないときも同じ `pin_bottom` を通して、Ui の階層を変えない（階層が変わると、
         // 画面のスクロール位置と入力欄のフォーカスが、検索結果が届いたときに失われる）。
         let has_recordings = self.recordings.is_some();
-        let gap = if has_recordings { 8.0 } else { 0.0 };
+        let (row_height, gap) = if has_recordings {
+            (button_height(ui), 8.0)
+        } else {
+            (0.0, 0.0)
+        };
         pin_bottom(
             ui,
             self,
+            row_height,
             gap,
-            |ui, app| {
-                if has_recordings {
-                    app.render_download_row(ui);
-                }
-            },
             |ui, app| {
                 screen_scroll(ui, "recordings_screen", |ui| {
                     app.render_recordings_contents(ui)
                 })
+            },
+            |ui, app| {
+                if has_recordings {
+                    app.render_download_row(ui);
+                }
             },
         );
     }

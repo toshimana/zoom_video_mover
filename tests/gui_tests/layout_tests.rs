@@ -1,4 +1,4 @@
-//! レイアウトのテスト（UI-010〜UI-027）と、実際のクリックやキー入力で確かめる動作のテスト（UI-028〜UI-031）
+//! レイアウトのテスト（UI-010〜UI-027、UI-036）と、実際のクリックやキー入力で確かめる動作のテスト（UI-028〜UI-031、UI-035）
 //!
 //! ウィンドウの初期サイズ（`default_window_rect()`）で各画面を描画し、accesskit のツリーから
 //! 実際のウィジェットの矩形を測って、操作に必要な要素がウィンドウに収まっていることを検証する。
@@ -7,16 +7,20 @@
 //! UI-028 は、「ブラウザで開く」の結果がステータスバーとログにどう出るかを確かめる。
 //! UI-029〜UI-031 は、既定値つきの入力欄（From / To / Output Directory）が入力中は空にでき、
 //! 欄を離れると既定値に戻ることを確かめる。
+//! UI-032〜UI-034 は、下端に固定した行が、その上の内容の後に描画されること（Tab キーの順番、
+//! 同じフレームでの表示の更新）と、進捗画面の固定した行が長いメッセージでも 1 行のままであることを確かめる。
+//! UI-035 は、検索結果が届いても `検索実行` ボタンがフォーカスを保つことを、UI-036 は、画面のスクロール領域と
+//! 下端に固定した行との間隔を確かめる。
 //! 「ウィンドウに収まる」とは `window.contains_rect(rect)` のこと。
 //! ステータスバーの Label は文字がちょうど `Status:` のもの（進捗画面にある `Status: <メッセージ>` とは別）。
 
 use super::fixtures::{
     all_tabs_app, auth_app, auth_app_with, config_app, error_app, error_app_with_message,
-    fake_recordings, log_lines, long_auth_url, progress_app, recordings_app, recordings_app_with,
-    FIRST_MEETING_CHECKBOX,
+    fake_recordings, log_lines, long_auth_url, progress_app, progress_app_with_status,
+    recordings_app, recordings_app_with, FIRST_MEETING_CHECKBOX,
 };
 use super::helpers::{mock_services, test_session, DateDefault};
-use super::layout::{assert_above, assert_inside, Measured, Probe, TOLERANCE};
+use super::layout::{assert_above, assert_inside, Measured, Node, Probe, TOLERANCE};
 use egui::accesskit::Role;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1258,4 +1262,281 @@ fn ui031_search_with_emptied_from_uses_the_default() {
         DateDefault::MonthStart.accepts(&seen[0], before),
         "検索に渡された開始日が既定値（当月 1 日）でない: {seen:?}"
     );
+}
+
+/// フォーカスを外してから Tab キーを `presses` 回押し、押すたびにフォーカスを持っていたノードを返す
+///
+/// Tab キーのほかには、フォーカスを外すための Escape だけを送る（フォーカスのあるボタンを押さない）。
+fn tab_focus_order(probe: &mut Probe, app: &mut ZoomDownloaderApp, presses: usize) -> Vec<Node> {
+    probe.key(app, egui::Key::Escape, egui::Modifiers::NONE);
+    let mut order = Vec::new();
+    for _ in 0..presses {
+        let m = probe.key(app, egui::Key::Tab, egui::Modifiers::NONE);
+        if let Some(node) = m.focused() {
+            order.push(node.clone());
+        }
+    }
+    order
+}
+
+/// `order` の中で、`hit` に当てはまるノードが最初にフォーカスを持った順番（なければパニック）
+fn first_focus(order: &[Node], name: &str, hit: impl Fn(&Node) -> bool) -> usize {
+    order.iter().position(hit).unwrap_or_else(|| {
+        panic!(
+            "{name} に Tab キーでフォーカスが来ない。フォーカスの順番:\n{}",
+            order
+                .iter()
+                .map(|n| format!("    {:?} label={:?} value={:?}", n.role, n.label, n.value))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    })
+}
+
+/// UI-032: Tab キーで、下端に固定した行のボタンへは、その上の内容の後にフォーカスが移ること
+///
+/// 画面の上から下へ読む順番と、Tab キーでフォーカスが移る順番を合わせる。下端に固定した行を
+/// 先に描画すると、そのボタンが上の内容の入力欄より先にフォーカスを受け取る。
+/// (1) 録画リスト画面で 1 件選択した状態（`ダウンロード` が押せる状態）で、`ダウンロード` にフォーカスが
+///     来るのが、From の欄・To の欄・`検索実行`・一覧の最初のチェックボックスより後であること
+/// (2) エラー画面（リトライあり）で、`リトライ` にフォーカスが来るのが、2 つのテキスト欄
+///     （エラーメッセージ、詳細情報）より後であること
+#[test]
+fn ui032_tab_reaches_pinned_row_after_contents() {
+    // (1)
+    let mut app = recordings_app();
+    let (mut probe, m) = measure(&mut app);
+    let (from, to) = date_fields(&m);
+    probe.click(
+        &mut app,
+        m.rect(Role::CheckBox, FIRST_MEETING_CHECKBOX).center(),
+    );
+    let m = probe.frames(&mut app, FRAMES);
+    assert_eq!(
+        m.label_text_starting_with("Selected:"),
+        "Selected: 1 items",
+        "前提: 1 件選択されていない"
+    );
+    let order = tab_focus_order(&mut probe, &mut app, 40);
+    let input_at = |rect: egui::Rect| {
+        move |n: &Node| n.role == Role::TextInput && (n.rect.min.x - rect.min.x).abs() <= TOLERANCE
+    };
+    let download = first_focus(&order, "ダウンロード", |n| {
+        n.role == Role::Button && n.label.as_deref() == Some("ダウンロード")
+    });
+    let earlier = [
+        (
+            "From の欄",
+            first_focus(&order, "From の欄", input_at(from)),
+        ),
+        ("To の欄", first_focus(&order, "To の欄", input_at(to))),
+        (
+            "検索実行",
+            first_focus(&order, "検索実行", |n| {
+                n.role == Role::Button && n.label.as_deref() == Some("検索実行")
+            }),
+        ),
+        (
+            "最初のチェックボックス",
+            first_focus(&order, "最初のチェックボックス", |n| {
+                n.role == Role::CheckBox && n.label.as_deref() == Some(FIRST_MEETING_CHECKBOX)
+            }),
+        ),
+    ];
+    for (name, index) in earlier {
+        assert!(
+            index < download,
+            "録画リスト: ダウンロード（{download} 番目）が {name}（{index} 番目）より先にフォーカスを受け取る"
+        );
+    }
+
+    // (2)
+    let mut app = error_app();
+    let (mut probe, m) = measure(&mut app);
+    let mut fields: Vec<egui::Rect> = m
+        .all(Role::MultilineTextInput)
+        .iter()
+        .map(|n| n.rect)
+        .collect();
+    assert_eq!(fields.len(), 2, "前提: エラー画面のテキスト欄は2つのはず");
+    fields.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    let order = tab_focus_order(&mut probe, &mut app, 20);
+    let retry = first_focus(&order, "リトライ", |n| {
+        n.role == Role::Button && n.label.as_deref() == Some("リトライ")
+    });
+    for (name, field) in [
+        ("エラーメッセージの欄", fields[0]),
+        ("詳細情報の欄", fields[1]),
+    ] {
+        let index = first_focus(&order, name, |n| {
+            n.role == Role::MultilineTextInput && (n.rect.min.y - field.min.y).abs() <= TOLERANCE
+        });
+        assert!(
+            index < retry,
+            "エラー画面: リトライ（{retry} 番目）が {name}（{index} 番目）より先にフォーカスを受け取る"
+        );
+    }
+}
+
+/// UI-033: 録画のチェックボックスをクリックしたフレームで、下端の行の選択数が新しい数になっていること
+///
+/// 下端に固定した行を先に描画すると、そのフレームのクリックで変わった選択数が、次のフレームまで表示されない。
+#[test]
+fn ui033_selected_count_updates_in_the_click_frame() {
+    let mut app = recordings_app();
+    let (mut probe, m) = measure(&mut app);
+    assert_eq!(
+        m.label_text_starting_with("Selected:"),
+        "Selected: 0 items",
+        "前提: クリック前は何も選択していない"
+    );
+    let clicked = probe.click(
+        &mut app,
+        m.rect(Role::CheckBox, FIRST_MEETING_CHECKBOX).center(),
+    );
+    assert_eq!(
+        clicked.label_text_starting_with("Selected:"),
+        "Selected: 1 items",
+        "クリックした（ボタンを離した）フレームで、選択数が更新されていない"
+    );
+}
+
+/// UI-034: 進捗画面の下端の 2 行が、Status のメッセージがとても長くても 1 行ずつのままであること
+///
+/// 既定のウィンドウで 3 行以上に折り返す長さのメッセージ（約 500 文字）で、統計の行と `Status: ...` の行が、
+/// 短いメッセージのときと同じ位置・高さ（1 行）にあり、ログの見える範囲に重ならないことを確認する。
+/// メッセージはダウンロードの補足のイベントとして届け、ステータスとログの末尾の行になる。
+#[test]
+fn ui034_progress_pinned_rows_stay_one_row() {
+    let stats_text = "Completed: 2 / Skipped: 0 / Failed: 0";
+    let (probe, base) = measure(&mut progress_app_with_status("diag short status"));
+    let window = probe.window();
+    let base_stats = base.label_starting_with(stats_text);
+    let base_status = base.label_starting_with("Status: ");
+
+    let long = "diag long status message ".repeat(20);
+    let mut app = progress_app_with_status(&long);
+    let (_, m) = measure(&mut app);
+    let stats = m.label_starting_with(stats_text);
+    let status = m.label_starting_with("Status: ");
+    for (name, rect, base_rect) in [
+        ("統計の行", stats, base_stats),
+        ("Status の行", status, base_status),
+    ] {
+        assert_inside(window, rect, name);
+        assert!(
+            (rect.min.y - base_rect.min.y).abs() <= TOLERANCE
+                && (rect.height() - base_rect.height()).abs() <= TOLERANCE,
+            "長いメッセージのとき {name} の位置か高さが変わった: {rect:?}（短いメッセージでは {base_rect:?}）"
+        );
+    }
+    assert!(
+        (status.height() - stats.height()).abs() <= TOLERANCE,
+        "Status の行が 1 行の高さでない: {status:?}（統計の行は {stats:?}）"
+    );
+
+    // ログの末尾は長いメッセージの行なので、その 1 つ前の行でログの見える範囲を測る
+    let row = m.label(&log_lines()[13]);
+    let log = m.scroll_view_around(row.center().y);
+    assert_above(log, "ログの見える範囲", stats, "統計の行");
+}
+
+/// UI-035: 検索結果が初めて届いても、`検索実行` ボタンがフォーカスを失わないこと
+///
+/// 録画リスト画面は、録画があるときだけ下端に `ダウンロード` の行を固定する。行の有無で、`rest` の中の
+/// 名前（`id_salt`）を付けていないウィジェットの Id が変わると、Tab キーでボタンにフォーカスを入れた状態で
+/// 最初の検索結果が届いた瞬間に、フォーカスが外れる（日付の欄は `id_salt` があるので UI-027 では外れない）。
+/// 録画がない状態で、Tab キーだけで `検索実行` にフォーカスを入れ（Enter と Space は送らない）、
+/// 録画を設定した後も同じボタンがフォーカスを持っていることを確認する。
+#[test]
+fn ui035_search_button_keeps_focus_when_results_arrive() {
+    let is_search = |n: &Node| n.role == Role::Button && n.label.as_deref() == Some("検索実行");
+    let mut app = recordings_app();
+    app.set_recordings(None);
+    let (mut probe, _) = measure(&mut app);
+
+    // Escape でフォーカスを外し、Tab キーを繰り返して `検索実行` に来たところで止める
+    probe.key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+    let mut order = Vec::new();
+    for _ in 0..20 {
+        let m = probe.key(&mut app, egui::Key::Tab, egui::Modifiers::NONE);
+        if let Some(node) = m.focused() {
+            order.push(node.clone());
+            if is_search(node) {
+                break;
+            }
+        }
+    }
+    first_focus(&order, "検索実行", is_search);
+
+    app.set_recordings(Some(fake_recordings()));
+    let m = probe.frames(&mut app, FRAMES);
+    let focused = m.focused();
+    assert!(
+        focused.is_some_and(is_search),
+        "録画が届いた後、検索実行 ボタンがフォーカスを失った（フォーカスを持つノード: {:?}）",
+        focused.map(|n| (n.role, n.label.clone(), n.rect))
+    );
+}
+
+/// UI-036: 画面のスクロール領域と、その下に固定した行との間隔が決まった値であること
+///
+/// 画面全体のスクロールバー（見出しを縦範囲に含むもの）の下端から、固定した要素の上端までの間隔を、
+/// 5 つの状態で固定する。間隔をなくしたり、行がないのに余分な場所を確保したりすると変わる。
+/// 期待値は `theme.rs` の `item_spacing.y = 10.0`、各画面の `pin_bottom` の間隔、`status_bar_frame` から計算する。
+/// - 録画リスト（録画あり）: `ダウンロード` ボタン。間隔 8 + 項目間の間隔 10 = 18
+/// - ダウンロード進捗: `Completed: ...` の Label。間隔 6 + 項目間の間隔 10 = 16
+/// - エラー: `リトライ` ボタン。18
+/// - 設定、録画リスト（録画なし）: ステータスバーの Label。18 + ステータスバーの枠の余白と線 11
+///   + 行の高さ 20.25 と Label の高さ 20 の差の半分 0.125 = 29.125（行がないときは場所を確保しない）
+#[test]
+fn ui036_gap_between_screen_scroll_and_pinned_rows() {
+    fn no_results() -> ZoomDownloaderApp {
+        let mut app = recordings_app();
+        app.set_recordings(None);
+        app
+    }
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 320.0));
+    // 画面の見出し、その画面を作る関数、固定した要素、期待する間隔、状態の名前
+    let cases: [(&str, MakeApp, FindRect, f32, &str); 5] = [
+        (
+            "録画リスト",
+            recordings_app,
+            |m| m.button("ダウンロード"),
+            18.0,
+            "録画あり",
+        ),
+        (
+            "ダウンロード進捗",
+            progress_app,
+            |m| m.label_starting_with("Completed: 2 / Skipped: 0 / Failed: 0"),
+            16.0,
+            "進捗",
+        ),
+        (
+            "エラー",
+            error_app,
+            |m| m.button("リトライ"),
+            18.0,
+            "エラー",
+        ),
+        ("設定", config_app, |m| m.status(), 29.125, "設定"),
+        ("録画リスト", no_results, |m| m.status(), 29.125, "録画なし"),
+    ];
+    for (heading, make, find_pinned, expected, name) in cases {
+        let mut app = make();
+        let m = Probe::with_window(window).frames(&mut app, FRAMES);
+        let pinned = find_pinned(&m);
+        let bars = m.scroll_bars_around(m.label(heading).min.y + 5.0);
+        assert_eq!(
+            bars.len(),
+            1,
+            "{name}: 画面全体のスクロールバーが1本のはず: {bars:?}"
+        );
+        let gap = pinned.min.y - bars[0].max.y;
+        assert!(
+            (gap - expected).abs() <= TOLERANCE,
+            "{name}: スクロール領域の下端と固定した要素の上端の間隔が違う: {gap}（期待値 {expected}）"
+        );
+    }
 }

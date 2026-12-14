@@ -167,6 +167,20 @@ pub fn progress_app() -> ZoomDownloaderApp {
     app
 }
 
+/// ダウンロード中の進捗画面で、最後に補足のイベントを受け取り、ステータスが `message` になったもの
+///
+/// `progress_app` の状態に補足（`Notice`）を 1 件足す。補足はステータスとログの末尾の 1 行になる
+/// （ログは 15 行になり、`log_lines()` の最後の行はその 1 つ前の行になる）。
+pub fn progress_app_with_status(message: &str) -> ZoomDownloaderApp {
+    let app = progress_app();
+    app.sender()
+        .send(AppMessage::DownloadProgress(DownloadProgressEvent::Notice(
+            message.to_string(),
+        )))
+        .unwrap();
+    app
+}
+
 /// リトライできるエラーを受け取ったエラー画面
 pub fn error_app() -> ZoomDownloaderApp {
     error_app_with_message("diag error message")

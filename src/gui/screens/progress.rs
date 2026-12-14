@@ -1,17 +1,21 @@
 //! SC005: ダウンロード進捗画面
 
 use crate::gui::theme::{
-    add_progress_bar, button_row, card_frame, list_height, pin_bottom, screen_scroll, BTN_CANCEL,
-    BTN_PAUSE, BTN_SAVE, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY,
+    add_progress_bar, button_row, card_frame, label_row_height, list_height, pin_bottom,
+    screen_scroll, BTN_CANCEL, BTN_PAUSE, BTN_SAVE, TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::gui::ZoomDownloaderApp;
 use eframe::egui;
+use egui::emath::GuiRounding;
 
 /// ダウンロードログの見える範囲の最小の高さ（egui の ScrollArea の既定の最小値と同じ）
 ///
 /// 既定のウィンドウでは、現在のファイルを表示していてもログに 94 px 残るので、画面全体はスクロールしない
 /// （UI-020 で確認している）。
 const DOWNLOAD_LOG_MIN_HEIGHT: f32 = 64.0;
+
+/// 下端に固定する統計と Status の行の文字の大きさ
+const SUMMARY_TEXT_SIZE: f32 = 14.0;
 
 /// 進捗率の表示（例: `50%`）。egui の ProgressBar が表示していたのと同じく、小数点以下は切り捨てる
 ///
@@ -35,13 +39,17 @@ impl ZoomDownloaderApp {
     /// # 副作用
     /// - 一時停止・再開・キャンセルのボタン操作を処理する
     pub(in crate::gui) fn render_progress(&mut self, ui: &mut egui::Ui) {
-        // 統計と Status の行は、画面の下端に固定する
+        // 統計と Status の行は、画面の下端に固定する（内容の後に描画する）。
+        // egui は行の矩形を格子に丸めるので、高さは行ごとに丸めてから足す（行と同じ計算になる）
+        let rows_height =
+            2.0 * label_row_height(ui, SUMMARY_TEXT_SIZE).round_ui() + ui.spacing().item_spacing.y;
         pin_bottom(
             ui,
             self,
+            rows_height,
             6.0,
-            |ui, app| app.render_progress_summary(ui),
             |ui, app| screen_scroll(ui, "progress_screen", |ui| app.render_progress_contents(ui)),
+            |ui, app| app.render_progress_summary(ui),
         );
     }
 
@@ -169,21 +177,40 @@ impl ZoomDownloaderApp {
     }
 
     /// SC005: 統計と状態の行（画面の下端に固定する。下から上へ並ぶので、下の行を先に追加する）
+    ///
+    /// どちらも1行に収める（ステータスバーと同じ）。長いメッセージは末尾を省略し、全文はポインタを
+    /// 重ねると表示される。行の高さは `render_progress` が `pin_bottom` に渡す高さと同じ式で決まる。
+    ///
+    /// # 副作用
+    /// - ui に文字の行を2つ追加する
     fn render_progress_summary(&self, ui: &mut egui::Ui) {
-        ui.add(egui::Label::new(
-            egui::RichText::new(format!("Status: {}", self.status.message))
-                .size(14.0)
-                .color(TEXT_SECONDARY),
-        ));
+        Self::summary_row(ui, format!("Status: {}", self.status.message));
         // PR007: 統計情報
         let overall = &self.download_view.overall;
-        ui.add(egui::Label::new(
-            egui::RichText::new(format!(
+        Self::summary_row(
+            ui,
+            format!(
                 "Completed: {} / Skipped: {} / Failed: {}",
                 overall.completed_files, overall.skipped_files, overall.failed_files
-            ))
-            .size(14.0)
-            .color(TEXT_SECONDARY),
-        ));
+            ),
+        );
+    }
+
+    /// SC005: 下端に固定する1行（文字が入りきらなければ末尾を省略する）
+    ///
+    /// 省略する Label は常に1行なので、行（`text_row`）に入れずにそのまま置く。行に入れると、行の高さ
+    /// （丸める前の文字の行の高さ）が Label の高さ（ピクセルに丸めた高さ）と違うことがあり、位置が変わる。
+    ///
+    /// # 副作用
+    /// - ui に高さ `label_row_height(ui, SUMMARY_TEXT_SIZE)` の Label を1つ追加する
+    fn summary_row(ui: &mut egui::Ui, text: String) {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .size(SUMMARY_TEXT_SIZE)
+                    .color(TEXT_SECONDARY),
+            )
+            .truncate(),
+        );
     }
 }

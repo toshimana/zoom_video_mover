@@ -37,8 +37,8 @@ use std::collections::VecDeque;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use theme::{
-    button_row, pin_bottom, text_row, BG_BASE, BG_CARD, BORDER_DEFAULT, PRIMARY, TEXT_ON_PRIMARY,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    button_row, pin_bottom, text_row, text_row_height, BG_BASE, BG_CARD, BORDER_DEFAULT, PRIMARY,
+    TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 /// ウィンドウの初期サイズ（幅, 高さ。論理ピクセル）
@@ -257,11 +257,13 @@ impl ZoomDownloaderApp {
                 ui.add_space(8.0);
 
                 // MC003: ステータスバーはウィンドウの下端に固定し、その上の残りを現在のタブの画面に使う
+                // （画面を先に描画し、ステータスバーはその後に描画する）
+                let status_bar_height = Self::status_bar_height(ui);
                 pin_bottom(
                     ui,
                     self,
+                    status_bar_height,
                     8.0,
-                    |ui, app| app.render_status_bar(ui),
                     |ui, app| match app.current_screen {
                         AppScreen::Config => app.render_config(ui),
                         AppScreen::Auth => app.render_auth(ui),
@@ -269,6 +271,7 @@ impl ZoomDownloaderApp {
                         AppScreen::Progress => app.render_progress(ui),
                         AppScreen::Error => app.render_error(ui),
                     },
+                    |ui, app| app.render_status_bar(ui),
                 );
             });
 
@@ -330,28 +333,55 @@ impl ZoomDownloaderApp {
     /// メッセージは1行に収める。長い文や複数行のメッセージ（API のエラー応答を含むものなど）は
     /// 末尾を省略し、全文はポインタを重ねると表示される（エラーの全文はエラー画面にも表示される）。
     fn render_status_bar(&self, ui: &mut egui::Ui) {
+        Self::status_bar_frame().show(ui, |ui| {
+            text_row(ui, STATUS_TEXT_SIZE, |ui| {
+                ui.add(egui::Label::new(
+                    egui::RichText::new("Status:")
+                        .size(STATUS_TEXT_SIZE)
+                        .color(TEXT_SECONDARY),
+                ));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.status.message)
+                            .size(STATUS_TEXT_SIZE)
+                            .color(self.status.kind.color()),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+    }
+
+    /// MC003: ステータスバーの枠（描画と高さの計算の両方で使う）
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    fn status_bar_frame() -> egui::Frame {
         egui::Frame::new()
             .fill(BG_CARD)
             .corner_radius(egui::CornerRadius::same(8))
             .stroke(egui::Stroke::new(1.0, BORDER_DEFAULT))
             .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                text_row(ui, STATUS_TEXT_SIZE, |ui| {
-                    ui.add(egui::Label::new(
-                        egui::RichText::new("Status:")
-                            .size(STATUS_TEXT_SIZE)
-                            .color(TEXT_SECONDARY),
-                    ));
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&self.status.message)
-                                .size(STATUS_TEXT_SIZE)
-                                .color(self.status.kind.color()),
-                        )
-                        .truncate(),
-                    );
-                });
-            });
+    }
+
+    /// MC003: ステータスバーのために下端に確保する高さ（残りの領域の下端から枠の上端まで。`pin_bottom` に渡す）
+    ///
+    /// ふつうは、枠の高さ（上下の余白と線 + 文字の行の高さ）と同じになる。
+    /// egui の Frame（0.38 の `Frame::begin`）は、残りの高さが枠の上下の余白より低いと、中身の領域が
+    /// 負の高さにならないよう、中身の下端を「残りの領域の上端 + 上の余白」まで上げる。枠の高さは変わらず、
+    /// 枠は残りの領域の下端より下へはみ出す。このとき枠の上端は、残りの領域の下端から
+    /// 「残りの高さ + 文字の行の高さ」だけ上になる（とても低いウィンドウ。UI-021 の 240×160 で起きる）。
+    /// 余白の分を残りの高さで頭打ちにして、その場合も実際の枠の上端に合わせる。
+    ///
+    /// # 事前条件
+    /// - `ui` は、この直後に `pin_bottom` を呼ぶ Ui（残りの領域が `pin_bottom` の領域と同じ）
+    ///
+    /// # 不変条件
+    /// - ui の配置を変更しない（スタイルとフォントから計算するだけ）
+    fn status_bar_height(ui: &egui::Ui) -> f32 {
+        let margin = Self::status_bar_frame().total_margin().sum().y;
+        let available = ui.available_rect_before_wrap().height();
+        margin.min(available) + text_row_height(ui, STATUS_TEXT_SIZE)
     }
 }
 
