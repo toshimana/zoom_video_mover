@@ -238,4 +238,34 @@ mod tests {
             "空でない値が削られた"
         );
     }
+
+    /// 項目 8（形式モデルの指摘の確認）: Secret が空の設定を読み込んでも `config_loaded` が真になる。
+    ///
+    /// - Lean: `Findings.lean` の `config_loaded_without_credentials`
+    /// - Rust: `load_config_from`（上）は `config_loaded = true` を無条件に設定する。
+    ///   `on_credentials_edited`（`src/gui/state.rs:256-262`）の事後条件
+    ///   「config_loaded == (client_id と client_secret がともに空でない)」と食い違う。
+    /// - 公開の入口は設定画面の「設定を読込」ボタンの描画中だけなので、同じモジュール内から `load_config_from` を呼ぶ。
+    ///   実サービス（`AppServices::default()`）が、Secret が空の実ファイルを読む経路で確かめる
+    ///   （Secret が空なら `restore_session` は何もしないので、保存済みトークンには触れない）。
+    ///
+    /// この挙動を直したら、このテストは `config_loaded` が偽になる（または読込が失敗する）ことを期待する形に書き換える。
+    #[test]
+    fn finding_config_loaded_without_credentials_reproduces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "client_id = \"abc\"\nclient_secret = \"\"\n").unwrap();
+
+        let mut app = ZoomDownloaderApp::new_with_services(AppServices::default());
+        app.load_config_from(path.to_str().unwrap());
+
+        assert_eq!(app.client_id, "abc");
+        assert_eq!(app.client_secret, "");
+        assert!(app.config_loaded(), "{}", app.status_message());
+        assert_eq!(app.status_message(), "Configuration loaded");
+
+        // 同じ状態で資格情報を編集すると、事後条件どおり偽になる
+        app.on_credentials_edited();
+        assert!(!app.config_loaded());
+    }
 }

@@ -1453,4 +1453,49 @@ mod tests {
             server.verify().await;
         }
     }
+
+    /// 項目 10(a): `requests_per_second = 0` だと、バーストのトークンを使い切った次の要求で
+    /// `Duration::from_secs_f64(inf)` がパニックする。
+    ///
+    /// - Rust: `TokenBucket::new`（`src/components/api.rs:272-279`）は `refill_rate = 0.0` を受け付ける。
+    ///   `time_until_next_token`（`:301-309`）は、トークンが 1 未満のとき `tokens_needed / self.refill_rate`
+    ///   （`:306`、= inf）を `Duration::from_secs_f64`（`:307`）に渡してパニックする。
+    ///   呼び出し元の `wait_for_rate_limit`（`:858-881`）は、`try_consume_token` が失敗した直後（`:872`）に呼ぶ。
+    ///   `max_wait_time` の確認（`:876`）はその後なので、間に合わない。
+    ///   `health_check`（`:908`）は `requests_per_second > 0` を見るが、`ApiComponent::new`（`:351`）・
+    ///   `update_config`（`:914`）では 0 を弾かない。
+    /// - 起きること: `burst_size` 回の要求は通り、次の要求でパニック（要求を処理するタスクが落ちる）。
+    ///   `burst_size = 0` なら最初の要求でパニックする。
+    /// - 本番で 0 になり得るか: `ApiConfig` / `RateLimitConfig` を作る本番のコードは
+    ///   `src/services_impl.rs:368-371` と `:1002-1005` の `ApiConfig { base_url, ..ApiConfig::default() }` だけ
+    ///   （`src/` を `RateLimitConfig`・`requests_per_second`・`burst_size` で検索して確認）で、
+    ///   値は既定の 10（`:73`）。設定ファイル・GUI にこの値の項目はない。ライブラリの公開 API
+    ///   （`ApiConfig` の公開フィールド）を直接組み立てれば 0 にできる、というだけ。
+    ///
+    /// この挙動を直したら（0 を弾く、または待ち時間に上限を付ける等）、このテストは期待する挙動に書き換える。
+    #[tokio::test]
+    async fn finding_zero_requests_per_second_panics_when_burst_exhausted_reproduces() {
+        let api = Arc::new(ApiComponent::new(ApiConfig {
+            rate_limit: RateLimitConfig {
+                requests_per_second: 0,
+                burst_size: 1,
+                max_wait_time: Duration::from_secs(1),
+            },
+            ..ApiConfig::default()
+        }));
+
+        // バースト分（1 回）は通る
+        api.wait_for_rate_limit().await.unwrap();
+
+        // 次はパニックする（`max_wait_time` による Err ではない）
+        let api2 = Arc::clone(&api);
+        let joined = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move { api2.wait_for_rate_limit().await }),
+        )
+        .await
+        .expect("止まり続けず、すぐにパニックする");
+        let err = joined.expect_err("タスクがパニックする");
+        assert!(err.is_panic());
+    }
 }
