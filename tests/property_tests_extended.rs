@@ -62,14 +62,16 @@ prop_compose! {
     fn arb_auth_token()
         (access_token in "[a-zA-Z0-9]{50,100}",
          refresh_token in "[a-zA-Z0-9]{50,100}",
-         expires_in_hours in 1i64..24i64,
+         // 期限（いまからのミリ秒）。期限切れも含め、秒未満の端数がある値も生成する。
+         // 実時計を読むので、生成から判定までに期限をまたがないよう、いまの前後 5 秒は避ける
+         expires_in_ms in prop_oneof![5_000i64..86_400_000i64, -86_400_000i64..-5_000i64],
          scopes in prop::collection::vec("[a-z:]{5,20}", 1..5))
         -> AuthToken
     {
         AuthToken {
             access_token,
             token_type: "Bearer".to_string(),
-            expires_at: Utc::now() + Duration::hours(expires_in_hours),
+            expires_at: Utc::now() + Duration::milliseconds(expires_in_ms),
             refresh_token: Some(refresh_token),
             scopes,
         }
@@ -204,7 +206,9 @@ proptest! {
         // Property 5: 存在しないスコープは確認されない
         prop_assert!(!token.has_scope("nonexistent:scope"));
 
-        // Property 6: 残り時間の一貫性
+        // Property 6: 残り時間の一貫性（有効なら正、期限切れなら 0）。
+        // 期限まで 1 秒未満の場合は、実時計では安定して作れないので `tests/lean_findings.rs` の
+        // `fixed_valid_token_has_positive_remaining` と、Lean の `valid_iff_remaining_pos` で扱う
         let remaining = token.remaining_seconds();
         if token.is_valid() {
             prop_assert!(remaining > 0);

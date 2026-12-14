@@ -20,10 +20,11 @@ def isValid (now expiresAt : Int) (tokenNonEmpty : Bool) : Bool :=
   decide (now < expiresAt) && tokenNonEmpty
 
 /--
-`AuthToken::remaining_seconds`: `(expires_at - now).num_seconds().max(0)`（秒未満は切り捨て）。
-負の値の丸め方（0 方向か、負の無限大方向か）は、`max(0)` で 0 になるので結果に影響しない。
+`AuthToken::remaining_seconds`: 期限までの残り時間を秒単位に切り上げる
+（Rust は、差が正なら `num_seconds()` に、秒未満の端数があれば 1 を足す。差が 0 以下なら 0）。
+差が負のときの丸め方は、`max 0` で 0 になるので結果に影響しない。
 -/
-def remainingSeconds (now expiresAt : Int) : Int := max ((expiresAt - now) / 1000) 0
+def remainingSeconds (now expiresAt : Int) : Int := max ((expiresAt - now + 999) / 1000) 0
 
 /-- `REFRESH_MARGIN_SECONDS` -/
 def refreshMarginSeconds : Int := 300
@@ -42,27 +43,37 @@ theorem lt_of_remaining_pos (now expiresAt : Int) (h : 0 < remainingSeconds now 
   unfold remainingSeconds at h
   omega
 
-/-- 有効（空でないトークン）で残り 0 秒になるのは、期限まで 1 秒未満のときに限る -/
-theorem valid_and_zero_remaining_iff (now expiresAt : Int) :
-    (isValid now expiresAt true = true ∧ remainingSeconds now expiresAt = 0) ↔
-      (0 < expiresAt - now ∧ expiresAt - now < 1000) := by
-  unfold isValid remainingSeconds
-  simp only [Bool.and_true, decide_eq_true_eq]
+/-- 残り時間が正になるのは、期限内のとき、かつそのときに限る -/
+theorem remaining_pos_iff (now expiresAt : Int) :
+    0 < remainingSeconds now expiresAt ↔ now < expiresAt := by
+  unfold remainingSeconds
   omega
 
 /--
-反例: 「有効なら残り時間は正」（`tests/property_tests_extended.rs` の Property 6）は、
-期限まで 1 秒未満のとき成り立たない。既存のテストは、1 時間以上先の期限しか生成しないので通っている。
+有効（空でないトークン）なのは、残り時間が正のとき、かつそのときに限る。
+反例 4（期限まで 1 秒未満のとき、有効なのに残り 0 秒）を直した後の性質。
 -/
-theorem valid_with_zero_remaining :
-    ∃ now expiresAt, isValid now expiresAt true = true ∧ remainingSeconds now expiresAt = 0 :=
-  ⟨0, 999, by decide⟩
+theorem valid_iff_remaining_pos (now expiresAt : Int) :
+    isValid now expiresAt true = true ↔ 0 < remainingSeconds now expiresAt := by
+  unfold isValid remainingSeconds
+  simp only [Bool.and_true, decide_eq_true_eq]
+  omega
 
 /-- 期限まで 5 分以上あれば、更新は試みない -/
 theorem no_refresh_when_fresh (now expiresAt : Int) (canAutoRefresh : Bool)
     (h : 300000 ≤ expiresAt - now) : shouldRefresh now expiresAt canAutoRefresh = false := by
   unfold shouldRefresh remainingSeconds refreshMarginSeconds
   simp only [Bool.and_eq_false_imp, decide_eq_true_eq]
+  omega
+
+/--
+自動更新できるとき、更新を試みるのは、期限まで 299 秒以下のとき、かつそのときに限る。
+残り秒数を切り上げるので、境目は 299,000 ミリ秒になる（切り捨てていたときは 300,000 ミリ秒未満）。
+-/
+theorem shouldRefresh_iff (now expiresAt : Int) :
+    shouldRefresh now expiresAt true = true ↔ expiresAt - now ≤ 299000 := by
+  unfold shouldRefresh remainingSeconds refreshMarginSeconds
+  simp only [Bool.and_true, decide_eq_true_eq]
   omega
 
 /-- 期限切れのトークンは、残り 0 秒で、更新の対象になる -/
@@ -110,17 +121,20 @@ def isMismatch (flows : Flows) (stateId : Nat) : Option Nat → Bool
   | some r => (flows.get stateId).map (·.csrf) != some r
   | none => false
 
-/-- `exchange_code_for_token`（state の扱いの部分）。結果と、呼び出し後の `pending_flows` を返す -/
+/--
+`exchange_code_for_token`（state の扱いの部分）。結果と、呼び出し後の `pending_flows` を返す。
+フローを取り除くのは、期限切れのときと、成功したときだけ（state の不一致と交換の失敗では残す）。
+-/
 def exchange (flows : Flows) (stateId : Nat) (returnedState : Option Nat) (now : Int)
     (exchangeOk : Bool) : ExchangeResult × Flows :=
   if isMismatch flows stateId returnedState then (.stateMismatch, flows)
   else
     match flows.get stateId with
-    | none => (.invalidState, flows.remove stateId)
+    | none => (.invalidState, flows)
     | some f =>
       if !flowValid now f then (.flowExpired, flows.remove stateId)
       else if exchangeOk then (.ok, flows.remove stateId)
-      else (.exchangeFailed, flows.remove stateId)
+      else (.exchangeFailed, flows)
 
 theorem get_remove (flows : Flows) (stateId : Nat) : (flows.remove stateId).get stateId = none := by
   induction flows with
@@ -148,35 +162,33 @@ theorem mismatch_keeps_flows (flows : Flows) (stateId : Nat) (returned : Option 
     | some f => cases hv : flowValid now f <;> cases ok <;> simp [hm, hg, hv] at h
   · simp
 
-/-- state の不一致以外の結果では、フローは必ず消費される -/
-theorem flow_consumed (flows : Flows) (stateId : Nat) (returned : Option Nat) (now : Int)
-    (ok : Bool) (h : (exchange flows stateId returned now ok).1 ≠ .stateMismatch) :
-    (exchange flows stateId returned now ok).2.get stateId = none := by
+/-- トークンの交換が失敗した場合は、フローを消費しない（認可コードの入力ミスを、同じフローでやり直せる） -/
+theorem failed_exchange_keeps_flows (flows : Flows) (stateId : Nat) (returned : Option Nat)
+    (now : Int) (ok : Bool) (h : (exchange flows stateId returned now ok).1 = .exchangeFailed) :
+    (exchange flows stateId returned now ok).2 = flows := by
   unfold exchange at *
   cases hm : isMismatch flows stateId returned
   · cases hg : flows.get stateId with
-    | none => simpa [hg] using get_remove flows stateId
-    | some f =>
-      cases hv : flowValid now f <;> cases ok <;> simpa [hg, hv] using get_remove flows stateId
-  · simp [hm] at h
+    | none => simp
+    | some f => cases hv : flowValid now f <;> cases ok <;> simp [hm, hg, hv] at h ⊢
+  · simp
 
 /--
-トークンの交換が失敗した後（認可コードの入力ミスなど）、同じフローでやり直すと、
-正しいコードを入れても必ず "Invalid or expired state" または "OAuth state mismatch" になる。
-`RealAuthService` は「入力ミスの再試行に備えて」保留中の認証を戻す（services_impl.rs:262-268）が、
-フローは最初の試行で消費されているので、その再試行は成功しない。
+呼び出し後に `stateId` のフローがなくなるのは、成功したときと、期限切れのときと、
+もともとなかったときに限る
 -/
-theorem retry_after_failed_exchange_fails (flows : Flows) (stateId : Nat)
-    (returned returned' : Option Nat) (now now' : Int) (ok' : Bool)
-    (h : (exchange flows stateId returned now false).1 = .exchangeFailed) :
-    let flows' := (exchange flows stateId returned now false).2
-    (exchange flows' stateId returned' now' ok').1 = .invalidState ∨
-      (exchange flows' stateId returned' now' ok').1 = .stateMismatch := by
-  intro flows'
-  have hgone : flows'.get stateId = none :=
-    flow_consumed flows stateId returned now false (by rw [h]; decide)
+theorem flow_removed_iff (flows : Flows) (stateId : Nat) (returned : Option Nat) (now : Int)
+    (ok : Bool) :
+    (exchange flows stateId returned now ok).2.get stateId = none ↔
+      ((exchange flows stateId returned now ok).1 = .ok ∨
+        (exchange flows stateId returned now ok).1 = .flowExpired ∨
+        flows.get stateId = none) := by
   unfold exchange
-  cases hm : isMismatch flows' stateId returned' <;> simp [hgone]
+  cases hm : isMismatch flows stateId returned
+  · cases hg : flows.get stateId with
+    | none => simp [hg]
+    | some f => cases hv : flowValid now f <;> cases ok <;> simp [hg, hv, get_remove]
+  · simp
 
 /-- 成功するのは、フローがあり、期限内で、（state が渡されたなら）一致し、交換が成功したときだけ -/
 theorem exchange_ok_iff (flows : Flows) (stateId : Nat) (returned : Option Nat) (now : Int)
@@ -194,5 +206,22 @@ theorem exchange_ok_iff (flows : Flows) (stateId : Nat) (returned : Option Nat) 
       by_cases hr : f.csrf = r
       · cases hv : flowValid now f <;> cases ok <;> simp [isMismatch, hget, hv, hr]
       · simp [isMismatch, hget, hr]
+
+/--
+トークンの交換が失敗した後（認可コードの入力ミスなど）、同じフローでやり直すと、
+フローが期限内で、（state が渡されたなら）一致し、交換が成功すれば、成功する。
+反例 5（やり直しが必ず失敗する）を直した後の性質。
+-/
+theorem retry_after_failed_exchange_succeeds (flows : Flows) (stateId : Nat)
+    (returned returned' : Option Nat) (now now' : Int) (ok ok' : Bool) (f : Flow)
+    (h : (exchange flows stateId returned now ok).1 = .exchangeFailed)
+    (hf : flows.get stateId = some f) (hv : flowValid now' f = true)
+    (hr : ∀ r, returned' = some r → f.csrf = r) (hok : ok' = true) :
+    let flows' := (exchange flows stateId returned now ok).2
+    (exchange flows' stateId returned' now' ok').1 = .ok := by
+  intro flows'
+  have hkeep : flows' = flows := failed_exchange_keeps_flows flows stateId returned now ok h
+  rw [hkeep]
+  exact (exchange_ok_iff flows stateId returned' now' ok').mpr ⟨f, hf, hv, hok, hr⟩
 
 end ZvmSpec.Auth

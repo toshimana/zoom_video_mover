@@ -27,9 +27,9 @@
 - 表のないモデル（コードを読んで写しただけで、実装との照合はしていないもの）:
   - `run_task` のリトライループ（`Control.runTask`）と、`send_with_retry` の試行回数（`Control.sendWithRetry`）
   - `get_valid_token` の更新判定（`Auth.shouldRefresh`）
-  - `exchange_code_for_token` の state の扱い（`Auth.exchange`）。反例 5 の再現テストが、1 つの経路だけを確かめている
+  - `exchange_code_for_token` の state の扱い（`Auth.exchange`）。項目 5 の回帰テストが、「交換の失敗 → 同じフローでやり直し → 成功 → もう一度は失敗」の経路だけを確かめている
   - タスク ID の作り方（`Selection.taskId`）
-- 時刻: 実装（`AuthToken::is_valid` など）は現在時刻を内部で読む。そのため `auth_time.tsv` の入力は、結果が変わる境目から 500 ミリ秒離してあり、境目ちょうど（`<` と `≤` の違い）は表では確かめられない。
+- 時刻: 実装（`AuthToken::is_valid` など）は現在時刻を内部で読む。そのため `auth_time.tsv` の入力は、結果が変わる境目から 500 ミリ秒離した値と、時間が経っても結果が変わらない側の境目（トークンの残り秒数が同じになる区間の右端と、その 1 ミリ秒手前。0 と -1 を含む）だけにしてある。境目のすぐ上（1・1001 ミリ秒など）は表では確かめられない。時刻の単位は、モデルがミリ秒、実装がナノ秒で、1 ミリ秒未満の差はモデルにない。
 - 浮動小数点: 進捗率は、Lean では (分子, 分母) の整数の組で表す。照合テストは、表の分子 ÷ 分母を f64 で計算して f32 にした値と、実装の戻り値を比べる。
 - 数の範囲: u64 / usize の溢れ（D）と、chrono が表せる日付の範囲の端（C）は扱わない。
 - 文字: 大文字化・小文字化は ASCII の範囲だけをモデルにしている（F）。Rust の `to_uppercase` / `to_lowercase` は Unicode 全体を扱うので、ASCII 以外で大文字・小文字だけが違うパスは、モデルでは別のパスになる。予約名の判定は、予約名の文字に大文字化される非 ASCII の文字がないので一致する見込みで、表に `ı`・`ſ` などを入れて確かめている。
@@ -245,14 +245,18 @@ formal/
 |---|---|---|
 | `remainingSeconds_nonneg` | 残り時間は 0 以上 | なし |
 | `lt_of_remaining_pos` | 残り時間が正なら、期限内 | なし |
-| `valid_and_zero_remaining_iff` | 有効（空でないトークン）で残り 0 秒になるのは、期限まで 1 秒未満のときに限る | なし |
+| `remaining_pos_iff` | 残り時間が正になるのは、期限内のとき、かつそのときに限る | なし |
+| `valid_iff_remaining_pos` | 有効（空でないトークン）なのは、残り時間が正のとき、かつそのときに限る | なし |
+| `shouldRefresh_iff` | 自動更新できるとき、更新を試みるのは、期限まで 299,000 ミリ秒以下のとき、かつそのときに限る | なし |
 | `no_refresh_when_fresh` | 更新は試みない | 期限まで 5 分以上ある |
 | `expired_needs_refresh` | 期限切れのトークンは無効で、更新の対象になる | なし |
 | `mismatch_keeps_flows` | state が一致しない場合は、フローを消費しない（正しい URL でやり直せる） | なし |
-| `flow_consumed` | state の不一致以外の結果では、フローは必ず消費される | なし |
+| `failed_exchange_keeps_flows` | トークンの交換が失敗した場合は、フローを消費しない（同じフローでやり直せる） | なし |
+| `flow_removed_iff` | 呼び出しの後にフローがなくなるのは、成功したとき、期限切れのとき、もともとなかったときに限る | なし |
 | `exchange_ok_iff` | 成功するのは、フローがあり、期限内で、（state が渡されたなら）一致し、交換が成功したときだけ | なし |
+| `retry_after_failed_exchange_succeeds` | 交換が失敗した後、同じフローでやり直すと成功する | やり直しの時点で、フローが期限内で、（state が渡されたなら）一致し、交換が成功する |
 
-反例は `valid_with_zero_remaining`、`retry_after_failed_exchange_fails`（「見つかった反例」の 4・5）。
+「見つかった反例」の 4・5 は直した。反例の定理は削除し、上の `valid_iff_remaining_pos`・`retry_after_failed_exchange_succeeds` などに置き換えた。
 
 ### H. 選択キーの解決（`Selection.lean`）
 
@@ -284,14 +288,14 @@ formal/
 | `app_trace.tsv` | 15,901 | 起動直後から始まる出来事の列 312 本。先頭の 6 本は反例の列。続く 305 本は、場面ごとに列挙した状態から出る遷移をすべて 1 回以上通る。末尾の 1 本は、場面の範囲の外にある遷移を通るために手で足した列（`AppTrace.extraWalks`） | `tests/gui_tests/app_trace_tests.rs` の `app_trace_matches_model` |
 | `sanitize_filename.tsv` | 18,203 | 短い文字列の全列挙、予約名とその変形、200 バイトの境界付近、擬似乱数（禁止文字・Unicode の空白と制御文字・アクセント付き文字を含む） | `tests/lean_conformance.rs` の `sanitize_filename_matches_lean_model` |
 | `unique_file_paths.tsv` | 1,388 | 反例の入力の全順列、同じ基本パスになる組、大文字・小文字だけが違う組、ファイル種別と拡張子の全種類、擬似乱数 | `tests/lean_conformance.rs` の `generate_unique_file_paths_matches_lean_model` |
-| `auth_time.tsv` | 44 | 期限・作成時刻と現在時刻の差（境目から 500 ミリ秒離した値） | `tests/lean_conformance.rs` の `auth_time_checks_match_lean_model` |
+| `auth_time.tsv` | 58 | 期限・作成時刻と現在時刻の差（境目から 500 ミリ秒離した値と、トークンの残り秒数が同じになる区間の右端・その 1 ミリ秒手前） | `tests/lean_conformance.rs` の `auth_time_checks_match_lean_model` |
 | `selection_resolve.tsv` | 3,039 | 手で選んだ 39 件（反例、重複、空、`-` を含む識別子）と、擬似乱数 3,000 件 | `src/services_impl.rs` の `resolve_selected_files_matches_lean_model` |
 
 `tests/gui_tests/` のテストは `test-support` フィーチャが必要なので、`--all-features` を付けて実行する。
 
 ### 照合が効いていることの確認
 
-表と照合テストが、モデルと実装の食い違いを実際に見つけられるかを、次の方法で確かめた（2026-12-15）。
+表と照合テストが、モデルと実装の食い違いを実際に見つけられるかを、次の方法で確かめた（2026-12-15）。下の結果は、反例を直す前のモデルと表でのもの。直した後のモデルでのやり直しは、まだしていない。
 
 - モデルの定義を 1 か所だけわざと書き換えて表を作り直し、その表で照合テストを実行する。テストが失敗すれば「検出」。書き換えは 60 通り（A 4、B 4、C 3、D 5、E 28、F 8、G 4、H 4）。
 - 結果: 56 通りを検出した。残りの 4 通りは次のとおり。
@@ -319,15 +323,17 @@ formal/
 
 ## 見つかった反例
 
-実装が満たしていない性質。Lean の定理はモデルの上での事実で、Rust のテストは同じ入力で実装でも起きることを確かめる。再現テストは**現在の挙動をそのまま assert する**ので、挙動を直したら「期待する挙動」の assert に書き換える。修正するかどうかは、まだ決めていない。
+実装が満たしていない性質。Lean の定理はモデルの上での事実で、Rust のテストは同じ入力で実装でも起きることを確かめる。再現テストは**現在の挙動をそのまま assert する**ので、挙動を直したら「期待する挙動」の assert に書き換える。
+
+すべて直すことに決めた（2026-12-15）。直した項目には【修正済み】と書き、定理の欄には直した後に成り立つ性質の定理を、テストの欄には回帰テスト（`fixed_*`。直す前の入力で、直した後の挙動を確かめる）を載せる。【修正済み】のない項目は、まだ直していない。
 
 | # | 内容 | Lean の定理 | Rust の再現テスト |
 |---|---|---|---|
 | 1 | `sanitize_filename` が、Windows の予約名を返すことがある（200 バイトを超える入力。切り詰めと末尾の `.` の除去の後は、予約名を確認し直さない） | `Paths.sanitize_reserved_counterexample` | `tests/lean_findings.rs` の `finding_sanitize_reserved_name_after_truncation_reproduces` |
 | 2 | `sanitize_filename` は冪等でない（連続する空白が 3 つ以上あると、1 回では詰め切れない。例: `"a   b"`） | `Paths.sanitize_not_idempotent` | `tests/lean_findings.rs` の `finding_sanitize_not_idempotent_reproduces` |
 | 3 | `generate_unique_file_paths` の結果は入力の順序に依存する。基本パスが他と衝突しないファイルにも、連番が付くことがある（doc コメントの事後条件と食い違う） | `Paths.order_dependent`、`Paths.base_path_not_kept` | `tests/lean_findings.rs` の `finding_unique_paths_order_dependent_reproduces` |
-| 4 | 有効なトークンなのに `remaining_seconds() == 0`（期限まで 1 秒未満のとき） | `Auth.valid_with_zero_remaining`、`Auth.valid_and_zero_remaining_iff` | `tests/lean_findings.rs` の `finding_valid_token_with_zero_remaining_reproduces` |
-| 5 | トークンの交換が失敗した後、同じフローでやり直すと、正しいコードを入れても必ず失敗する（フローが消費されている） | `Auth.retry_after_failed_exchange_fails` | `tests/lean_findings.rs` の `finding_retry_after_failed_exchange_fails_component_reproduces`、`finding_retry_after_failed_exchange_fails_service_reproduces` |
+| 4 | 【修正済み】有効なトークンなのに `remaining_seconds() == 0`（期限まで 1 秒未満のとき）。直し方: 残り秒数を切り上げる（期限内なら 1 以上） | `Auth.valid_iff_remaining_pos`、`Auth.remaining_pos_iff` | `tests/lean_findings.rs` の `fixed_valid_token_has_positive_remaining` |
+| 5 | 【修正済み】トークンの交換が失敗した後、同じフローでやり直すと、正しいコードを入れても必ず失敗する（フローが消費されている）。直し方: フローを取り除くのは、成功したときと期限切れのときだけにする | `Auth.retry_after_failed_exchange_succeeds`、`Auth.failed_exchange_keeps_flows`、`Auth.flow_removed_iff` | `tests/lean_findings.rs` の `fixed_retry_after_failed_exchange_succeeds_component`、`fixed_retry_after_failed_exchange_succeeds_service`。期限切れのフローが取り除かれることは `src/components/auth.rs` の `test_exchange_removes_expired_flow` |
 | 6 | ダウンロード中に別の操作（検索など）のエラーが届くと、ダウンロードは終わっていないのに「ダウンロード中でない」状態になり、キャンセルできない。その後、2 つ目のダウンロードを始められる | `Findings.orphan_reachable`、`Findings.two_batches_reachable` | `tests/lean_findings.rs` の `finding_error_during_download_orphans_batch_reproduces` |
 | 7 | 認証済みなのに認証中になる（セッションの復元の後に、認証 URL が届く） | `Findings.auth_overlap_reachable` | `tests/lean_findings.rs` の `finding_auth_url_after_session_restored_overlaps_reproduces` |
 | 8 | Client Secret が空の設定を読み込むと、資格情報が揃っていないのに `config_loaded = true` になる | `Findings.config_loaded_without_credentials` | `src/gui/config_io.rs` の `finding_config_loaded_without_credentials_reproduces` |
@@ -349,7 +355,7 @@ formal/
 
 - 証明が通らないとき: `sorry` は残さない。定理に仮定を足して弱めるか、反例を探す。弱めたら、対応表の「仮定」に書く。
 - 照合テストが失敗したとき: モデルは実装を写すものなので、まずモデルの誤りとして調べて直す。実装が doc コメントの契約に反している場合は、モデルは実装どおりにし、契約のほうを反例として記録して、再現テスト（`finding_*_reproduces`）を足す。
-- 反例の挙動を直したとき: 再現テストを「期待する挙動」の assert に書き換え、モデルも直す。`Findings.lean` などの該当の定理は成り立たなくなるので、成り立つ性質の証明に置き換える。
+- 反例の挙動を直したとき: 再現テストを「期待する挙動」の assert に書き換えて名前を `fixed_*` にし、モデルも直す。`Findings.lean` などの該当の定理は成り立たなくなるので、成り立つ性質の証明に置き換える。
 - `lake exe vectors` が「歩行 N に、起こり得ない出来事が含まれています」で止まったとき: 手で書いた出来事の列が、変えた後のモデルでは起こり得なくなっている（番号が 0〜5 なら `AppTrace.findingWalks` の反例の列、最後の番号なら `AppTrace.extraWalks`）。モデルの変更が意図どおりなら、その列を直す。
 
 ## CI

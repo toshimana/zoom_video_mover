@@ -368,11 +368,18 @@ def downloadViewTable : Table :=
 （0 と、1000 ミリ秒の倍数）ちょうどの入力は、テストで再現できない -/
 def offBoundaryMs (seconds : List Int) : List Int := seconds.map (· * 1000 + 500)
 
+/-- 残り秒数が同じになる区間（1000 ミリ秒ごと。左端を含まず、右端を含む）の右端と、その 1 ミリ秒手前
+（ミリ秒）。時間が経つと「有効期限 − 現在時刻」は減るだけなので、判定が 999 ミリ秒以内に終われば、
+実装が現在時刻を自分で読んでも結果は変わらない。境目のすぐ上（1・1001・299001・300001 ミリ秒）は、
+判定が 1 ミリ秒以内に終わらないと結果が変わるので、表には入れない。299000 は、更新の判定
+（残り 300 秒未満）の境目 -/
+def rightEndMs : List Int := [-1, 0, 999, 1000, 299000, 299999, 300000]
+
 def authTimeTable : Table :=
   let bit (x : Bool) : String := if x then "1" else "0"
   let tokenRows :=
     (offBoundaryMs [-86400, -3600, -301, -300, -2, -1, 0, 1, 2, 59, 60, 299, 300, 301, 3599, 3600,
-      86400]).flatMap fun d => [true, false].map fun nonEmpty =>
+      86400] ++ rightEndMs).flatMap fun d => [true, false].map fun nonEmpty =>
         tab ["token", toString d, bit nonEmpty, bit (ZvmSpec.Auth.isValid 0 d nonEmpty),
              toString (ZvmSpec.Auth.remainingSeconds 0 d)]
   let flowRows :=
@@ -384,7 +391,7 @@ def authTimeTable : Table :=
       [ "# 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.Auth.isValid / remainingSeconds / flowValid。手で編集しない。",
         "# 列: 種類, ミリ秒, トークンが空でないか, 期待する is_valid, 期待する remaining_seconds",
         "# token: ミリ秒 = 有効期限 − 現在時刻。flow: ミリ秒 = 現在時刻 − 作成時刻（トークンの列と remaining_seconds の列は -）",
-        "# ミリ秒の値は、結果が変わる境目から 500 ミリ秒離してある（実装は現在時刻を自分で読むため）" ] ++
+        "# ミリ秒の値は、結果が変わる境目から 500 ミリ秒離してある（実装は現在時刻を自分で読むため）。ただし token の末尾の 14 行は、残り秒数が同じになる区間の右端とその 1 ミリ秒手前（時間が経っても区間から出ない側）" ] ++
       tokenRows ++ flowRows }
 
 /-! ## app_trace -/

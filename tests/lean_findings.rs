@@ -2,9 +2,11 @@
 //!
 //! # 方針
 //! - 各テストは**現在の挙動をそのまま assert する**。不具合が再現するなら、テストは成功する。
-//! - 名前は `finding_..._reproduces`。挙動を直したら、該当テストを「期待する挙動」の assert に書き換えること。
-//! - 実装は直さない。非公開の関数に触れる項目（10(a)・11・8）は、該当モジュールの `#[cfg(test)]` 内にある
+//! - 名前は `finding_..._reproduces`。挙動を直したら、該当テストを「期待する挙動」の assert に書き換え、
+//!   名前を `fixed_...` にする（直した後の回帰テスト）。
+//! - 非公開の関数に触れる項目（10(a)・11・8）は、該当モジュールの `#[cfg(test)]` 内にある
 //!   （`src/components/api.rs`、`src/services_impl.rs`、`src/gui/config_io.rs`）。
+//! - 直した項目: 4・5（回帰テストは `fixed_...`）
 //!
 //! # 項目と置き場所
 //! 1〜4: このファイル（`sanitize_filename`・`generate_unique_file_paths`・`AuthToken`）
@@ -15,7 +17,7 @@
 //! 10(b): このファイル（`DownloadComponent`、`test-support` feature が必要）
 //! 11: `src/services_impl.rs`（`finding_selection_key_ambiguous_reproduces`）
 //!
-//! 再現しなかった項目はない（1〜11 すべて、現在の挙動の assert が成功する）。
+//! 再現しなかった項目はない。4・5 以外は、現在の挙動の assert が成功する。
 
 use chrono::{Duration as ChronoDuration, Utc};
 use zoom_video_mover_lib::components::api::{MeetingRecording, RecordingFile, RecordingFileType};
@@ -179,21 +181,21 @@ fn finding_unique_paths_order_dependent_reproduces() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. 有効なのに残り 0 秒
+// 4. 有効なのに残り 0 秒（直した）
 // ---------------------------------------------------------------------------
 
-/// 項目 4: `is_valid()` が真なのに `remaining_seconds()` が 0 を返す区間がある（残り 1 秒未満）。
-/// `is_valid` はミリ秒単位の比較、`remaining_seconds` は `num_seconds()`（切り捨て）なので、残り 0 < t < 1 秒でずれる。
+/// 項目 4 の回帰テスト: 期限まで 1 秒未満の有効なトークンで、`remaining_seconds()` は 1 を返す。
 ///
-/// - Lean: `Auth.lean` の `valid_with_zero_remaining`
-/// - Rust: `src/components/auth.rs:152`（`is_valid`）、`:210`（`remaining_seconds`）。
-///   `remaining_seconds` の doc は「期限切れの場合は 0」としか言っていないが、0 が「期限切れ」を意味すると読む呼び出し側は誤る。
+/// - 元の反例: 期限まで 500 ms のトークンで、`is_valid()` が真なのに `remaining_seconds()` が 0 だった
+///   （`remaining_seconds` が `num_seconds()` で秒未満を切り捨てていたため。直す前の Lean の定理は `valid_with_zero_remaining`（削除した）。
+///   入力は 現在時刻 0、期限 999 ミリ秒）。
+/// - 直した箇所: `src/components/auth.rs` の `AuthToken::remaining_seconds`。秒未満の端数を切り上げ、
+///   期限内なら 1 以上、期限切れなら 0 を返す。
+/// - Lean: `Auth.lean` の `remaining_pos_iff`、`valid_iff_remaining_pos`
 /// - 時刻に依存するので、判定の前後で `expires_at` を過ぎていないこと（= 判定の間ずっと残り 500 ms 以内）を確かめ、
 ///   過ぎていたらやり直す。
-///
-/// この挙動を直したら、このテストは「有効なら残り秒が 1 以上（または切り上げ）」を期待する形に書き換える。
 #[test]
-fn finding_valid_token_with_zero_remaining_reproduces() {
+fn fixed_valid_token_has_positive_remaining() {
     for _ in 0..50 {
         let expires_at = Utc::now() + ChronoDuration::milliseconds(500);
         let token = AuthToken {
@@ -210,14 +212,17 @@ fn finding_valid_token_with_zero_remaining_reproduces() {
             continue; // 実行が遅れて 500 ms を過ぎた。やり直す
         }
         assert!(valid, "期限前に評価したので有効なはず");
-        assert_eq!(remaining, 0, "残り 500 ms 以内なので 0 秒になる");
+        assert_eq!(
+            remaining, 1,
+            "残り 500 ms 以内なので、切り上げて 1 秒になる"
+        );
         return;
     }
     panic!("50 回試しても、500 ms 以内に判定が終わらなかった（環境が極端に遅い）");
 }
 
 // ---------------------------------------------------------------------------
-// 5. トークン交換の失敗後、同じフローで再試行すると必ず失敗する
+// 5. トークン交換の失敗後、同じフローでやり直すと成功する（直した）
 // ---------------------------------------------------------------------------
 
 mod token_exchange_retry {
@@ -260,17 +265,18 @@ mod token_exchange_retry {
         server
     }
 
-    /// 項目 5（コンポーネント）: トークンエンドポイントが 400 を返して交換に失敗した後、同じ `state_id` で
-    /// 正しいコードを渡しても "Invalid or expired state" になる。
+    /// 項目 5（コンポーネント）の回帰テスト: トークンエンドポイントが 400 を返して交換に失敗した後、
+    /// 同じ `state_id` で正しいコードを渡すと成功する。成功した後は、同じフローはもう使えない。
     ///
-    /// - Lean: `Auth.lean` の `retry_after_failed_exchange_fails`
-    /// - Rust: `src/components/auth.rs:425-470`。フローは交換の前に `pending_flows.remove`（`:453`）で消費され、
-    ///   交換が失敗しても戻らない。doc の事後条件は「失敗時: 適切なエラーが返される」としか言わない。
-    ///   （CSRF の state 不一致は、`remove` の前に判定するので、フローが残る。）
-    ///
-    /// この挙動を直したら、このテストは「2 回目が成功する」を期待する形に書き換える。
+    /// - 元の反例: 1 回目（"wrong_code"）が "Token exchange failed" になった後、2 回目（"right_code"）が
+    ///   "Invalid or expired state" になり、トークンエンドポイントに届きすらしなかった
+    ///   （フローを交換の前に `pending_flows.remove` で取り除いていたため。直す前の Lean の定理は `retry_after_failed_exchange_fails`（削除した））。
+    /// - 直した箇所: `src/components/auth.rs` の `AuthComponent::exchange_code_for_token`。フローを取り除くのは、
+    ///   成功したときと、期限切れのときだけにした（交換の失敗ではフローを残す）。
+    /// - Lean: `Auth.lean` の `failed_exchange_keeps_flows`、`flow_removed_iff`、`retry_after_failed_exchange_succeeds`
+    /// - 期限切れのフローが取り除かれることは、`src/components/auth.rs` の `test_exchange_removes_expired_flow` で確かめる。
     #[tokio::test]
-    async fn finding_retry_after_failed_exchange_fails_component_reproduces() {
+    async fn fixed_retry_after_failed_exchange_succeeds_component() {
         let server = token_server_400_then_200().await;
         let dir = tempfile::tempdir().unwrap();
         let mut auth = AuthComponent::with_storage_dir(config(), dir.path()).with_endpoints(
@@ -290,33 +296,50 @@ mod token_exchange_retry {
         );
 
         // 同じ state_id で、正しいコードを渡す（サーバーは 2 回目から 200 を返す）
-        let second = auth
+        let token = auth
+            .exchange_code_for_token("right_code", &state_id, None)
+            .await
+            .expect("2 回目は成功する");
+        assert_eq!(token.access_token, "at");
+        assert_eq!(
+            auth.get_current_token().map(|t| t.access_token.as_str()),
+            Some("at")
+        );
+
+        // 2 回目はトークンエンドポイントに届き、1 回目と同じ PKCE verifier を送っている
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "トークンエンドポイントへの要求は 2 回");
+        let verifier = |i: usize| {
+            let body = String::from_utf8(requests[i].body.clone()).unwrap();
+            body.split('&')
+                .find(|kv| kv.starts_with("code_verifier="))
+                .map(str::to_string)
+                .unwrap_or_else(|| panic!("{} 回目の要求に code_verifier がない: {body}", i + 1))
+        };
+        assert_eq!(verifier(0), verifier(1));
+
+        // 成功した後は、同じフローはもう使えない（トークンエンドポイントには届かない）
+        let third = auth
             .exchange_code_for_token("right_code", &state_id, None)
             .await
             .unwrap_err();
         assert!(
-            second.to_string().contains("Invalid or expired state"),
-            "2 回目: {second}"
+            third.to_string().contains("Invalid or expired state"),
+            "3 回目: {third}"
         );
-
-        // 2 回目はトークンエンドポイントに届いてすらいない
-        let requests = server.received_requests().await.unwrap();
-        assert_eq!(
-            requests.len(),
-            1,
-            "トークンエンドポイントへの要求は 1 回だけ"
-        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
-    /// 項目 5（サービス経由）: `RealAuthService` は「入力ミスの再試行に備えて」失敗時に保留中の認証を戻すが、
-    /// 戻した `AuthComponent` の `pending_flows` から該当フローは既に消えているので、再試行は必ず失敗する。
-    /// 利用者から見ると「コードを打ち間違えた後、正しいコードを入れても通らない」（認証をやり直す必要がある）。
+    /// 項目 5（サービス経由）の回帰テスト: `RealAuthService` は失敗時に保留中の認証を戻し、
+    /// 戻した `AuthComponent` にフローが残っているので、正しいコードでやり直すと成功する。
     ///
-    /// - Rust: `src/services_impl.rs:255-269`（戻す処理。戻すのは 263-267）、`src/components/auth.rs:453`（消費する処理）
-    ///
-    /// この挙動を直したら、このテストは「2 回目が成功する」を期待する形に書き換える。
+    /// - 元の反例: 2 回目（"right_code"）が "Invalid or expired state" になった
+    ///   （利用者から見ると「コードを打ち間違えた後、正しいコードを入れても通らない」）。
+    /// - 直した箇所: `src/components/auth.rs` の `AuthComponent::exchange_code_for_token`
+    ///   （サービス側の `src/services_impl.rs` の `RealAuthService::exchange_code_for_token` は変えていない）。
+    /// - 成功した後は保留中の認証が残らないので、3 回目は "No authentication in progress" になる。
     #[test]
-    fn finding_retry_after_failed_exchange_fails_service_reproduces() {
+    fn fixed_retry_after_failed_exchange_succeeds_service() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let server = rt.block_on(token_server_400_then_200());
         let dir = tempfile::tempdir().unwrap();
@@ -336,19 +359,22 @@ mod token_exchange_retry {
             "1 回目: {first}"
         );
 
-        // 保留中の認証は戻っている（"No authentication in progress" ではない）のに、再試行は失敗する
-        let second = service
+        // 保留中の認証は戻っていて、フローも残っているので、正しいコードでやり直すと成功する
+        let provider = service
             .exchange_code_for_token("cid", "csecret", "right_code")
-            .expect_err("2 回目も失敗する");
-        let msg = second.to_string();
-        assert!(msg.contains("Invalid or expired state"), "2 回目: {msg}");
-        assert!(!msg.contains("No authentication in progress"));
+            .unwrap_or_else(|e| panic!("2 回目は成功する: {e}"));
+        assert_eq!(rt.block_on(provider.access_token()).unwrap(), "at");
 
         let requests = rt.block_on(server.received_requests()).unwrap();
-        assert_eq!(
-            requests.len(),
-            1,
-            "2 回目はトークンエンドポイントに届かない"
+        assert_eq!(requests.len(), 2, "2 回目はトークンエンドポイントに届く");
+
+        // 成功した後は、保留中の認証は残らない
+        let third = service
+            .exchange_code_for_token("cid", "csecret", "right_code")
+            .expect_err("3 回目は失敗する");
+        assert!(
+            third.to_string().contains("No authentication in progress"),
+            "3 回目: {third}"
         );
     }
 }

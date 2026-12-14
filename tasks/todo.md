@@ -554,7 +554,12 @@
 
 担当は複雑さで選ぶ（G = Opus、H = Opus、項目 10 = Sonnet、F = Opus、E の Lean = Fable、E の Rust = Opus、文書 = Haiku、差分のレビュー = `code-review` スキル）。
 
-- [ ] Phase 1: G（項目 4・5。`auth.rs`、`Auth.lean`、表 `auth_time`）
+- [x] Phase 1: G（項目 4・5。`auth.rs`、`Auth.lean`、表 `auth_time`）
+  - 4: `remaining_seconds` を切り上げにした。Lean は `valid_iff_remaining_pos`・`remaining_pos_iff`。更新の判定の境目は 300,000 ミリ秒未満から 299,000 ミリ秒以下に変わる（`shouldRefresh_iff`）
+  - 5: フローを取り除くのは、成功したときと期限切れのときだけにした（交換には PKCE verifier の写しを渡す）。Lean は `failed_exchange_keeps_flows`・`flow_removed_iff`・`retry_after_failed_exchange_succeeds`
+  - 表 `auth_time.tsv` に、時間が経っても結果が変わらない側の境目（-1・0・999・1000・299000・299999・300000 ミリ秒）を足した（44 行 → 58 行）。境目のすぐ上（1・1001 ミリ秒など）は、実装が現在時刻を自分で読むので表に入れられない
+  - 確認: `lake build --wfail`、監査（公理は 3 つだけ）、禁止語 0 件、表の再生成で変わったのは `auth_time.tsv` だけ。`cargo fmt`・`clippy`（全機能と機能なし）、`cargo test`（全機能 277、機能なし 167、失敗 0）。修正を外すと、項目 4 は照合テストと回帰テストが、項目 5 は回帰テスト 2 件が失敗する
+  - Property 6（`tests/property_tests_extended.rs`）は、期限切れと秒未満の端数を含むように広げたが、実時計を読むので期限の前後 5 秒は生成しない。元の反例（期限まで 1 秒未満）は検出しない（回帰テストと Lean の定理で扱う）
 - [ ] Phase 2: H（項目 11。`Selection` 型、`Selection.lean`、表）と、項目 10（`NonZero`）
 - [ ] Phase 3: F（項目 1・2・3。`lib.rs`、`Paths.lean`、表 `sanitize`・`unique_file_paths`）
 - [ ] Phase 4: E（項目 6〜9 と 2 回押し。Lean のモデルの作り直し、`src/gui/` の作り替え、テストの修正）

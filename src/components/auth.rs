@@ -200,15 +200,22 @@ impl AuthToken {
     /// - expires_at が有効な DateTime<Utc> である
     ///
     /// # 事後条件
-    /// - 残り時間が秒単位で返される
-    /// - 期限切れの場合は 0 が返される
+    /// - 期限までの残り時間を、秒単位に切り上げて返す（秒未満の端数は 1 秒として数える）
+    /// - 期限内（現在時刻 < expires_at）なら 1 以上を返す
+    /// - 0 を返すのは、期限切れ（現在時刻 >= expires_at）のとき、かつそのときに限る
     /// - 負の値は返されない
     ///
     /// # 不変条件
     /// - self の状態は変更されない
-    /// - システムの現在時刻が基準となる
+    /// - システムの現在時刻が基準となる（`is_valid` とは別に現在時刻を読むので、
+    ///   期限の直前に両方を呼ぶと、間に期限を過ぎて食い違うことはある）
     pub fn remaining_seconds(&self) -> i64 {
-        (self.expires_at - Utc::now()).num_seconds().max(0)
+        let remaining = self.expires_at - Utc::now();
+        if remaining <= Duration::zero() {
+            return 0;
+        }
+        // 切り捨て（num_seconds）だと、期限まで 1 秒未満のとき、有効なのに 0 になる
+        remaining.num_seconds() + i64::from(remaining.subsec_nanos() > 0)
     }
 }
 
@@ -420,8 +427,12 @@ impl AuthComponent {
     ///
     /// # 事後条件
     /// - returned_state が Some でCSRFトークンと一致しない場合: 認証フローを保持したままエラー
-    /// - 成功時: generate_auth_url で生成したPKCE verifierで交換され、有効なトークンが設定される
-    /// - 失敗時: 適切なエラーが返される
+    /// - state_id の認証フローがない場合: "Invalid or expired state" のエラー
+    /// - 認証フローが期限切れの場合: フローを取り除いて "Authentication flow expired" のエラー
+    /// - トークンエンドポイントとの交換に失敗した場合: 認証フローを保持したまま "Token exchange failed" のエラー
+    ///   （認可コードの入力ミスなどを、同じフローでやり直せる）
+    /// - 成功時: generate_auth_url で生成したPKCE verifierで交換され、認証フローを取り除き、有効なトークンが設定される
+    /// - 認証フローを取り除くのは、成功したときと、期限切れのときだけ
     pub async fn exchange_code_for_token(
         &mut self,
         auth_code: &str,
@@ -450,23 +461,31 @@ impl AuthComponent {
             }
         }
 
-        let flow_state = self.pending_flows.remove(state_id).ok_or_else(|| {
+        let flow_state = self.pending_flows.get(state_id).ok_or_else(|| {
             AppError::authentication("Invalid or expired state", None::<std::io::Error>)
         })?;
 
         if !flow_state.is_valid() {
+            // 期限切れのフローでは、やり直しても成功しないので取り除く
+            self.pending_flows.remove(state_id);
             return Err(AppError::authentication(
                 "Authentication flow expired",
                 None::<std::io::Error>,
             ));
         }
 
+        // 交換に失敗したときにフローを残す（同じフローでやり直せる）ため、verifier の写しを渡す
+        let pkce_verifier = PkceCodeVerifier::new(flow_state.pkce_verifier.secret().clone());
+
         let token_result = oauth_client
             .exchange_code(AuthorizationCode::new(auth_code.to_string()))
-            .set_pkce_verifier(flow_state.pkce_verifier)
+            .set_pkce_verifier(pkce_verifier)
             .request_async(&oauth_http_client)
             .await
             .map_err(|e| AppError::authentication("Token exchange failed", Some(e)))?;
+
+        // 交換に成功したフローは、もう使えないので取り除く
+        self.pending_flows.remove(state_id);
 
         let expires_at = Utc::now()
             + Duration::seconds(
@@ -1324,6 +1343,45 @@ mod tests {
                 .await;
             assert!(result.is_err());
             assert!(auth.pending_flows.contains_key(&state_id));
+            assert!(auth.get_current_token().is_none());
+            server.verify().await;
+        }
+
+        /// 期限切れのフローは "Authentication flow expired" で拒否され、トークンエンドポイントは呼ばれず、
+        /// フローは取り除かれる（もう一度渡すと "Invalid or expired state"）
+        #[tokio::test]
+        async fn test_exchange_removes_expired_flow() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(token_response("at", "rt"))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut auth = initialized_component(&server, dir.path()).await;
+            let (_url, state_id) = auth.generate_auth_url().unwrap();
+            // 作成時刻を 10 分と 1 秒前にずらして、期限切れにする
+            auth.pending_flows.get_mut(&state_id).unwrap().created_at =
+                Utc::now() - Duration::minutes(10) - Duration::seconds(1);
+
+            let first = auth
+                .exchange_code_for_token("code", &state_id, None)
+                .await
+                .unwrap_err();
+            assert!(
+                first.to_string().contains("Authentication flow expired"),
+                "1 回目: {first}"
+            );
+            assert!(!auth.pending_flows.contains_key(&state_id));
+
+            let second = auth
+                .exchange_code_for_token("code", &state_id, None)
+                .await
+                .unwrap_err();
+            assert!(
+                second.to_string().contains("Invalid or expired state"),
+                "2 回目: {second}"
+            );
             assert!(auth.get_current_token().is_none());
             server.verify().await;
         }
