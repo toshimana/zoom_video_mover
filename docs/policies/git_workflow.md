@@ -43,6 +43,10 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 Co-Authored-By: Claude <noreply@anthropic.com>
 ```
 
+### 言語
+- **コミットメッセージは日本語で書く**（説明と詳細説明。2026-12-15 決定）
+- 変更カテゴリ（`feat` など）と、コード上の名前・技術用語は原語のままにする
+
 ### 変更カテゴリ
 - **feat**: 新しい機能の実装
 - **fix**: 不具合の修正
