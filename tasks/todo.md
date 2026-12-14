@@ -465,7 +465,7 @@
 - `.pre-commit-config.yaml` の `security-check` フックを削除した（"token" 等の単語で毎回止まるため）。代わりに gitleaks 等の導入を検討。
 - `docs/requirements/phase4_system_internal.md`、`rdra_sheets.md`、`rdra_analysis_models.md` に存在しない設定名・型名（`max_concurrent_downloads`、`ZoomVideoMoverError`）が残る。
 - 各フェーズの「手動確認が必要」の項目（実 GUI と実 Zoom アカウントでの確認）。
-- CI は一度も実行されていない（push していない）。push 後に、全ジョブ（Windows、Linux / macOS、`cargo audit`、`cargo deny`）の結果を確認する必要がある。
+- CI の最初の実行（2026-12-15、`ed32eb7` を push）: Windows、ubuntu、`cargo audit`、`cargo deny`、`lean` は成功した。macOS のジョブは始まらなかった（GitHub の注記: 「The job was not acquired by Runner of type hosted even after multiple attempts」。macOS のランナーの空きがなかった）。このジョブは `continue-on-error` だが、取り消しの扱いになり、実行全体の結果は failure と表示されている。コードが原因ではないので、設定は変えていない。繰り返すようなら、macOS のジョブの扱い（外す、ランナーの版を固定する）を決める必要がある。macOS でのビルドとテストは未確認のまま。
 - 追加計画（ツールチェーン・egui・依存の更新）の後に残る確認: OS の設定を実際にライトテーマにした状態での表示（タイトルバーの色を含む）、IME での日本語入力、今回押していないボタン（キャンセル、全解除、設定を読込、エラー画面のボタン）。更新後のウィンドウの表示、ライトテーマと同じ条件での表示、クリック・キー入力・コピー・貼り付け・最小化中の処理・「ブラウザで開く」は、「追加の確認: 実ウィンドウ」で確認した。
 - 追加計画で対象外にしたもの:
   - 自前のコードの chrono から別のクレート（jiff など）への移行。oauth2 が chrono への依存を外すまでは、移行しても依存からは消えない（勧告の除外の解除条件は `deny.toml` に記載）。
@@ -514,7 +514,7 @@
   - 【決定済み（2026-12-15）: 反映する。未着手】依存型による設計（`AppDesign.lean`）の Rust への反映。反映すると、反例 6〜9 と上の 2 回押しは、型の上で書けなくなる。変更は GUI のモジュール（`src/gui/`、約 3,100 行）に収まる見込み。対象のフィールドは、本体で約 90 か所、`tests/` で約 110 か所から使われている（テストはアクセサ経由なので、読み取りの多くはそのまま残せる。フラグをじかに設定しているテストは書き直しになる）。反映したら、モデル（`AppState.lean`）と表も作り直す。
   - 確かめられていないこと（`formal/README.md` の「確かめられないこと」）: 表にない入力での一致。表のないモデル（`run_task` のリトライループ、`send_with_retry` の試行回数、`get_valid_token` の更新判定、`exchange_code_for_token` の state の扱い、タスク ID）。時刻の境目ちょうど。HTTP・ファイル・暗号・描画・並行動作。モデルにないボタン（設定を保存、コピー、ブラウザで開く、ログ出力）と、ステータス行・ログの内容。ASCII 以外の大文字・小文字。
   - 定理の文が意図どおりか（仮定が強すぎないか、対象を取り違えていないか）は、機械では確かめられない。`formal/README.md` の対応表を、人が読んで確認する必要がある。
-  - CI の `lean` ジョブは、GitHub 上で実行されていない（push していない）。手元と Linux のコンテナで同じ手順を確かめただけ。Rust のビルドとテストも、Linux ではコンテナで通った（267 件）が、`other-os` ジョブの扱い（「未検証」として、失敗してもワークフローを失敗にしない）は変えていない。macOS は未確認。Lean の導入は、elan の公式のスクリプトを取得して実行する形にした（Lean 本体の版は `formal/lean-toolchain` で固定。スクリプト自体の版は固定していない）。公式のアクション（`leanprover/lean-action`）を使う方法もある。
+  - CI の `lean` ジョブは、GitHub 上で成功した（2026-12-15、`ed32eb7`。2 分 48 秒）。ubuntu のビルドとテストも GitHub 上で成功した。`other-os` ジョブの扱い（「未検証」として、失敗してもワークフローを失敗にしない）は変えていない。macOS は未確認（上の「CI の最初の実行」）。Lean の導入は、elan の公式のスクリプトを取得して実行する形にした（Lean 本体の版は `formal/lean-toolchain` で固定。スクリプト自体の版は固定していない）。公式のアクション（`leanprover/lean-action`）を使う方法もある。
   - 対照の実験の道具（書き換えの一覧と、実行するスクリプト）は、リポジトリに入れていない。モデルを大きく変えた後にやり直すには、作り直す必要がある。
   - `lake build` は、ファイルを足しただけでは公理の監査をやり直さない（変更のないファイルを作り直さないため）。CI は毎回じかに実行する。手元では `lake env lean ZvmSpec/Audit.lean` を実行する。
 
@@ -535,3 +535,32 @@
 - [x] Phase 6: 差分のレビュー、結果の記録
 
 結果は「レビュー」の「Lean 4 による依存型設計と、実装との整合の確認」、残ったものは「未解決（判断が必要）」に書いた。
+
+## 反例の修正と、依存型による設計の Rust への反映（2026-12-15 承認）
+
+ユーザーの指示（Lean による確認の報告への回答）: 反例は直す。依存型による設計（`AppDesign.lean`）は Rust に反映する。コミットメッセージは日本語。push する。「Rust の本体コードは変えない」という前回の方針は、反例の修正と設計の反映については解除された。
+
+方針: Lean のモデルを、直した後の実装を写すものにする。反例の定理は「その性質が成り立つ」定理に置き換える。GUI の状態は、設計と同じ形の和型で持つ（今の実装を写した `AppState.step` と、設計との差の定理は削除する）。フェーズごとに検証し、日本語のメッセージでコミットし、push して CI を確かめる。
+
+直し方（計画で承認されたもの）:
+
+- 1・2 `sanitize_filename`: 予約名の確認を切り詰めの後に行う（比較は ASCII の大文字・小文字を無視）。連続する空白をすべて 1 個に詰め、末尾の「空白と `.`」をまとめて除く（切り詰めの後も同じ）
+- 3 `generate_unique_file_paths`: 3 段にする（基本パスが衝突しないファイルを先に確定 → 衝突したファイルは `_<ID の先頭 8 文字>` → それでも衝突するものだけ、決まった順で連番）
+- 4 `remaining_seconds`: 切り上げ（期限内なら 1 以上）
+- 5 `exchange_code_for_token`: フローを取り除くのは、成功したときと期限切れのときだけ
+- 6〜9 と 2 回押し: GUI の状態を和型にする（`DownloadPhase`、認証の状態と画面の組 `View`、エラーの内容を持つエラー画面）。エラーは操作ごとに扱う。認証 URL の生成・認可コードの交換・検索は同時に 1 つまで。`config_loaded` は持たない
+- 10 `requests_per_second`・`burst_size`・`concurrent_downloads` を `NonZero` の型にする
+- 11 選択を型にする（`Selection::Meeting` / `Selection::File`）。`resolve_selected_files` は録画リストの順に走査する。タスク ID は通し番号を含めて一意にする
+
+担当は複雑さで選ぶ（G = Opus、H = Opus、項目 10 = Sonnet、F = Opus、E の Lean = Fable、E の Rust = Opus、文書 = Haiku、差分のレビュー = `code-review` スキル）。
+
+- [ ] Phase 1: G（項目 4・5。`auth.rs`、`Auth.lean`、表 `auth_time`）
+- [ ] Phase 2: H（項目 11。`Selection` 型、`Selection.lean`、表）と、項目 10（`NonZero`）
+- [ ] Phase 3: F（項目 1・2・3。`lib.rs`、`Paths.lean`、表 `sanitize`・`unique_file_paths`）
+- [ ] Phase 4: E（項目 6〜9 と 2 回押し。Lean のモデルの作り直し、`src/gui/` の作り替え、テストの修正）
+- [ ] Phase 5: 文書（`formal/README.md`、テスト戦略、開発ガイド、トレーサビリティ、要件文書の該当箇所）
+- [ ] Phase 6: 対照の実験のやり直し、差分のレビュー、結果の記録
+
+検証（フェーズごと）: `lake build --wfail`、公理の監査、禁止語、表の再生成と一致、`cargo fmt`・`clippy`（全機能と機能なし）・`cargo test`（全機能と機能なし）、修正を外すと回帰テストが失敗すること、push の後の CI。
+
+対象外（気づいた点。今回は変えない）: 検索し直しても前の選択が残る。認可コードの交換が失敗した後、認証画面ではコードを直せない。保存済みセッションの復元は単一実行にしない。
