@@ -285,7 +285,7 @@ impl ZoomDownloaderApp {
                         .corner_radius(egui::CornerRadius::same(8));
                 if ui
                     .add_enabled(
-                        !self.selected_recordings.is_empty() && !self.is_downloading,
+                        !self.selected_recordings.is_empty() && !self.download.is_downloading(),
                         dl_btn,
                     )
                     .clicked()

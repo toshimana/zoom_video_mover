@@ -73,6 +73,29 @@ fn one_recording() -> RecordingSearchResponse {
     }
 }
 
+/// 認証 URL を受け取って、コード待ち（認証中）にする
+fn await_code(app: &mut ZoomDownloaderApp) {
+    app.sender()
+        .send(AppMessage::AuthUrlGenerated(
+            "https://zoom.us/oauth/authorize?client_id=test".to_string(),
+        ))
+        .unwrap();
+    app.process_messages_for_test();
+    assert!(app.is_authenticating());
+}
+
+/// 指定の操作のエラーを受け取って処理する（ステータスは確かめない）
+fn send_error_from(app: &mut ZoomDownloaderApp, message: &str, retry: Option<RetryAction>) {
+    app.sender()
+        .send(AppMessage::Error(ErrorReport {
+            message: message.to_string(),
+            kind: ErrorKind::Network,
+            retry,
+        }))
+        .unwrap();
+    app.process_messages_for_test();
+}
+
 /// ダウンロードを開始できる状態のアプリを作る
 fn app_ready_to_download(download: MockDownloadService) -> ZoomDownloaderApp {
     let mut services = mock_services();
@@ -165,35 +188,45 @@ fn st004_download_progress_updates_state() {
 }
 
 /// ST-005: DownloadComplete処理
+///
+/// 進捗画面から戻る先は、認証済みなら録画リストの画面、そうでなければ認証画面
+/// （以前は認証の有無によらず録画リストの画面にしていた。未認証で録画リストの画面になるのは反例 9。
+/// Lean: `AppDesign.finishBatch`、`finish_on_progress_without_session`）。
 #[test]
 fn st005_download_complete_resets_state() {
-    let mut app = create_test_app();
-    app.set_is_downloading(true);
-    app.set_current_screen(AppScreen::Progress);
+    for (signed_in, expected) in [(true, AppScreen::Recordings), (false, AppScreen::Auth)] {
+        let mut app = create_test_app();
+        if signed_in {
+            app.set_auth_session(Some(test_session("token")));
+        }
+        app.set_is_downloading(true);
+        app.set_current_screen(AppScreen::Progress);
 
-    let files = vec!["file1.mp4".to_string(), "file2.mp4".to_string()];
-    app.sender()
-        .send(AppMessage::DownloadComplete(files))
-        .unwrap();
-    app.process_messages_for_test();
+        let files = vec!["file1.mp4".to_string(), "file2.mp4".to_string()];
+        app.sender()
+            .send(AppMessage::DownloadComplete(files))
+            .unwrap();
+        app.process_messages_for_test();
 
-    assert!(!app.is_downloading());
-    assert_eq!(app.current_screen(), &AppScreen::Recordings);
-    assert!(app.status_message().contains("2 files"));
+        assert!(!app.is_downloading());
+        assert_eq!(app.current_screen(), &expected, "認証済み: {signed_in}");
+        assert!(app.status_message().contains("2 files"));
+    }
 }
 
-/// ST-006: Error処理
+/// ST-006: Error処理（ダウンロードのエラー）
+///
+/// 以前は種類不明のエラー（`ErrorReport::general`）で確かめていたが、エラーはどの操作のエラーか
+/// （`retry`）で扱いを分けるようになったので、ダウンロードのエラーで確かめる
+/// （Lean: `AppDesign.onError`。種類不明のエラーは ST-034）。
 #[test]
 fn st006_error_resets_flags_and_shows_error() {
     let mut app = create_test_app();
-    app.set_is_authenticating(true);
+    await_code(&mut app);
     app.set_is_downloading(true);
 
-    let err = "Test error occurred".to_string();
-    app.sender()
-        .send(AppMessage::Error(ErrorReport::general(err.clone())))
-        .unwrap();
-    app.process_messages_for_test();
+    let err = "Test error occurred";
+    send_error_from(&mut app, err, Some(RetryAction::Download));
 
     assert!(!app.is_authenticating());
     assert!(!app.is_downloading());
@@ -228,9 +261,12 @@ fn st008_download_resumed_clears_flag() {
 }
 
 /// ST-009: DownloadCancelled処理
+///
+/// 録画リストの画面へ戻ることを確かめるので、認証済みにする（未認証なら認証画面へ戻る。ST-005）
 #[test]
 fn st009_download_cancelled_resets_state() {
     let mut app = create_test_app();
+    app.set_auth_session(Some(test_session("token")));
     app.set_is_downloading(true);
     app.set_current_screen(AppScreen::Progress);
 
@@ -259,20 +295,30 @@ fn st010_log_exported_updates_status() {
     assert!(app.status_message().contains(&filepath));
 }
 
-/// ST-011: Error後にauth/download状態リセット
+/// ST-011: Error で解けるのは、コード待ちと、そのエラーの操作だけ
+///
+/// コード待ちは、どの操作のエラーでも解ける。ダウンロードを終わらせるのは、ダウンロードのエラーだけ
+/// （以前は種類不明のエラーで両方が解けることを確かめていた。Lean: `AppDesign.onError`、`onError_download`）。
 #[test]
-fn st011_error_resets_both_auth_and_download() {
+fn st011_error_resets_auth_and_only_its_own_operation() {
     let mut app = create_test_app();
-    app.set_is_authenticating(true);
+    await_code(&mut app);
     app.set_is_downloading(true);
-
-    app.sender()
-        .send(AppMessage::Error(ErrorReport::general("test")))
-        .unwrap();
-    app.process_messages_for_test();
-
+    send_error_from(&mut app, "test", Some(RetryAction::Download));
     assert!(!app.is_authenticating());
     assert!(!app.is_downloading());
+
+    // 検索のエラーは、コード待ちを解くが、ダウンロードは終わらせない
+    let mut app = create_test_app();
+    await_code(&mut app);
+    app.set_is_downloading(true);
+    send_error_from(&mut app, "test", Some(RetryAction::FetchRecordings));
+    assert!(!app.is_authenticating());
+    assert!(app.is_downloading());
+    assert!(
+        app.download_control_state().is_some(),
+        "ハンドルを持ったまま"
+    );
 }
 
 /// ST-012: SearchProgress処理
@@ -316,18 +362,25 @@ fn st013_recordings_loaded_resets_is_searching() {
     assert!(app.recordings().is_some());
 }
 
-/// ST-014: Error時にis_searchingがリセットされる
+/// ST-014: 検索のエラーでis_searchingがリセットされる
+///
+/// 検索中を解くのは検索のエラーだけ（以前は種類不明のエラーで確かめていた。Lean: `onError_searching`）。
 #[test]
 fn st014_error_resets_is_searching() {
     let mut app = create_test_app();
     app.set_is_searching(true);
-
-    app.sender()
-        .send(AppMessage::Error(ErrorReport::general("search failed")))
-        .unwrap();
-    app.process_messages_for_test();
-
+    send_error_from(
+        &mut app,
+        "search failed",
+        Some(RetryAction::FetchRecordings),
+    );
     assert!(!app.is_searching()); // エラー時もリセット
+
+    // ほかの操作のエラーでは、検索中のまま（結果はまだ届く）
+    let mut app = create_test_app();
+    app.set_is_searching(true);
+    send_error_from(&mut app, "download failed", Some(RetryAction::Download));
+    assert!(app.is_searching());
 }
 
 /// ST-015: 連続メッセージ処理
@@ -637,20 +690,25 @@ fn st022_retry_reruns_failed_download() {
     assert_eq!(app.error_message(), "");
 }
 
-/// ST-023: 設定済みフラグは描画ではなく資格情報の編集・読込で更新される
+/// ST-023: 「認証」タブは、資格情報（Client ID と Secret）がともに空でないときだけ出る
+///
+/// 以前は「設定済み」のフラグ（`config_loaded`）を持ち、編集・読込のときに更新していた。
+/// フラグが資格情報と食い違う（反例 8）ので、フラグをなくし、描画のたびに資格情報から決めるようにした
+/// （Lean: `AppState.enabled` の `.clickTab .auth`）。
 #[test]
-fn st023_config_loaded_follows_credentials() {
+fn st023_auth_tab_follows_credentials() {
+    let auth_tab = |app: &mut ZoomDownloaderApp| {
+        let m = super::layout::Probe::new().frames(app, 2);
+        m.count(egui::accesskit::Role::Button, "認証") > 0
+    };
     let mut app = create_test_app();
+    assert!(!auth_tab(&mut app));
     app.set_credentials("id", "secret");
-    assert!(
-        !app.config_loaded(),
-        "rendering/setting fields alone does not flip it"
-    );
-    app.on_credentials_edited();
-    assert!(app.config_loaded());
+    assert!(auth_tab(&mut app));
     app.set_credentials("id", "");
-    app.on_credentials_edited();
-    assert!(!app.config_loaded());
+    assert!(!auth_tab(&mut app));
+    app.set_credentials("", "secret");
+    assert!(!auth_tab(&mut app));
 }
 
 /// ST-024: AI要約の権限警告は保持され、録画読込後のステータスに反映される
@@ -779,6 +837,8 @@ fn st026_search_panic_reports_error_and_leaves_searching() {
 #[test]
 fn st027_messages_are_applied_while_window_is_hidden() {
     let mut app = create_test_app();
+    // 録画リストの画面へ戻ることを確かめるので、認証済みにする（未認証なら認証画面へ戻る。ST-005）
+    app.set_auth_session(Some(test_session("token")));
     app.set_is_downloading(true);
     app.set_current_screen(AppScreen::Progress);
     app.sender()
@@ -835,16 +895,22 @@ fn st028_status_kind_follows_the_message_not_the_error_screen() {
     );
 }
 
-/// ST-028(c): タブでエラー画面を離れても `error_message` は残るが、その後の通常のメッセージは
-/// エラーとして扱われないこと
+/// ST-028(c): タブでエラー画面を離れた後の通常のメッセージは、エラーとして扱われないこと
+///
+/// エラーの内容はエラー画面が持つので、タブで離れると消える（以前は `error_message` が残っていた）。
+/// ステータスの `Error:` は、次のメッセージまで残る。
 #[test]
 fn st028_normal_message_after_leaving_the_error_screen_by_tab_is_not_an_error() {
     let mut app = super::fixtures::error_app();
     app.process_messages_for_test();
     app.set_current_screen(AppScreen::Config);
     assert!(
-        !app.error_message().is_empty(),
-        "前提: エラー画面用のメッセージが残っているはず"
+        app.error_message().is_empty(),
+        "エラーの内容はエラー画面と一緒に消える"
+    );
+    assert!(
+        app.status_is_error(),
+        "前提: ステータスはエラーのまま残っているはず"
     );
     app.sender()
         .send(AppMessage::SearchProgress("searching".into()))
@@ -894,7 +960,7 @@ fn st028_normal_status_is_painted_in_the_normal_color_after_leaving_the_error_sc
         .send(AppMessage::SearchProgress("searching".into()))
         .unwrap();
     app.process_messages_for_test();
-    assert!(!app.error_message().is_empty());
+    assert!(app.error_message().is_empty());
     assert!(!app.status_is_error());
     let painted = painted_status_color(&mut app);
     assert_eq!(painted, ready);
@@ -1343,7 +1409,7 @@ fn st032_log_export_failed_changes_only_status_and_log() {
     let mut app = create_test_app();
     app.set_current_screen(AppScreen::Config);
     app.set_is_searching(true);
-    app.set_is_authenticating(true);
+    await_code(&mut app);
     app.set_is_downloading(true);
     let logs_before = app.log_entries().len();
     app.sender()
@@ -1356,4 +1422,67 @@ fn st032_log_export_failed_changes_only_status_and_log() {
     assert_eq!(app.log_entries().last().unwrap().message, expected);
     assert_eq!(*app.current_screen(), AppScreen::Config);
     assert!(app.is_searching() && app.is_authenticating() && app.is_downloading());
+}
+
+/// ST-034: 操作を持たないエラー（`retry` が None）は、どの処理も止めず、リトライのないエラー画面を出すこと
+///
+/// 本体のコードは、操作を持たないエラーを送らない（`spawn_guarded` の呼び出し元は、すべて操作を渡す）。
+/// モデル（Lean の `AppDesign.onError`）にない出来事なので、処理中の印は下ろさず、
+/// ダウンロードも検索も止めない（結果のメッセージは、まだ届く）。コード待ちは、ほかのエラーと同じく解く。
+#[test]
+fn st034_error_without_operation_stops_nothing() {
+    let mut app = create_test_app();
+    await_code(&mut app);
+    app.set_is_searching(true);
+    app.set_is_downloading(true);
+
+    app.sender()
+        .send(AppMessage::Error(ErrorReport::general("general")))
+        .unwrap();
+    app.process_messages_for_test();
+
+    assert_eq!(app.current_screen(), &AppScreen::Error);
+    assert_eq!(app.error_message(), "general");
+    assert_eq!(app.error_retry(), None);
+    assert!(!app.is_authenticating());
+    assert!(app.is_searching());
+    assert!(app.is_downloading());
+    assert!(app.download_control_state().is_some());
+}
+
+/// ST-035: コード待ちのときに新しい認証 URL が届くと、表示中の URL を置き換え、認可コードの欄はそのままであること
+///
+/// 認証サービス（`RealAuthService::generate_auth_url`）は、待っているフローを 1 つだけ持ち、生成のたびに置き換える。
+/// 古い URL を見せ続けると、その URL で得たコードは必ず失敗するので、新しい URL を表示する。
+/// モデル（Lean の `dstep` の `.authUrlGenerated`）は URL の中身を持たないので、状態は「コード待ちのまま」で変わらない。
+#[test]
+fn st035_auth_url_while_awaiting_code_replaces_the_shown_url() {
+    let mut app = super::fixtures::auth_app(super::fixtures::AUTH_URL);
+    let mut probe = super::layout::Probe::new();
+    probe.frames(&mut app, 2);
+    assert!(app.is_authenticating());
+    assert!(app.auth_code_nonempty());
+
+    let new_url = "https://diag.invalid/oauth/authorize?state=second";
+    app.sender()
+        .send(AppMessage::AuthUrlGenerated(new_url.to_string()))
+        .unwrap();
+    let m = probe.frames(&mut app, 2);
+
+    assert!(app.is_authenticating());
+    assert!(app.auth_code_nonempty(), "認可コードの欄はそのまま");
+    assert!(!app.auth_url_requested());
+    assert_eq!(
+        m.count(egui::accesskit::Role::MultilineTextInput, new_url),
+        1,
+        "新しい URL が表示されていない"
+    );
+    assert_eq!(
+        m.count(
+            egui::accesskit::Role::MultilineTextInput,
+            super::fixtures::AUTH_URL
+        ),
+        0,
+        "古い URL が表示されたまま"
+    );
 }

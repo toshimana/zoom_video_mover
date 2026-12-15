@@ -1,9 +1,10 @@
 /-
 E-3. GUI の状態機械の照合用の表
 
-`AppState.lean` のモデルで、起動直後から始まる出来事の列（歩行）をいくつも作り、
-1 歩ごとの状態を書き出す。Rust のテストは、同じ出来事の列を実際の `ZoomDownloaderApp` に
-実物の画面の操作と実物のバックグラウンド処理で適用し、1 歩ごとに次の 3 つが一致することを確かめる。
+`AppDesign.lean` のモデル（状態 `DSys`、遷移 `dstep`、観測への写像 `flat`）と、`AppState.lean` の `enabled` で、
+起動直後から始まる出来事の列（歩行）をいくつも作り、1 歩ごとの観測を書き出す。
+Rust のテストは、同じ出来事の列を実際の `ZoomDownloaderApp` に、実物の画面の操作と実物のバックグラウンド処理で適用し、
+1 歩ごとに次の 3 つが一致することを確かめる。
 
 - アプリの状態（`App` の 17 項目）
 - 動いていて、まだ結果が処理されていない処理の数（`Env` の 5 項目）
@@ -12,19 +13,20 @@ E-3. GUI の状態機械の照合用の表
 歩行の作り方:
 - 場面（`Scenario`）ごとに、種の列で到達した状態から、その場面の出来事だけを使って幅優先で状態を列挙する。
 - 列挙した状態から出る、起こり得る遷移（状態 × 出来事）を、すべて 1 回以上通るように歩行を作る。
-- `Findings.lean` の反例の列は、そのまま歩行として加える。
+- 以前の実装で反例になっていた操作の列（`AppDesign.lean` の 4 節）は、歩行として加える（`fixedWalks`）。
+- 場面の探索の範囲の外にある遷移を通るための列を、手で足す（`extraWalks`）。
 
 ここにあるのは表を作るための計算だけで、定理はない。
 -/
 
 import Std.Data.HashMap
-import ZvmSpec.AppState
-import ZvmSpec.Findings
+import ZvmSpec.AppDesign
 
 namespace ZvmSpec.AppTrace
 
 open ZvmSpec.Control (ControlState)
 open ZvmSpec.AppState
+open ZvmSpec.AppDesign (DSys dstep flat)
 
 deriving instance Hashable for ControlState
 deriving instance Hashable for Screen
@@ -70,9 +72,9 @@ def eventToken : Event → String
   | .recordingsLoaded => "recordingsLoaded"
   | .searchFailed => "searchFailed"
   | .downloadProgress => "downloadProgress"
-  | .downloadComplete b => s!"downloadComplete:{boolToken b}"
-  | .downloadCancelled b => s!"downloadCancelled:{boolToken b}"
-  | .downloadFailed b => s!"downloadFailed:{boolToken b}"
+  | .downloadComplete => "downloadComplete"
+  | .downloadCancelled => "downloadCancelled"
+  | .downloadFailed => "downloadFailed"
 
 def controlToken : Option ControlState → String
   | none => "none"
@@ -89,31 +91,31 @@ def retryToken : Option Retry → String
 
 /-- アプリの状態の列の見出し（`appColumns` と同じ順） -/
 def appHeader : List String :=
-  ["screen", "credsFilled", "configLoaded", "authUrl", "hasAuthCode", "isAuthenticating",
-   "isDownloading", "isSearching", "isPaused", "isCancelling", "control", "authSession",
-   "recordings", "hasSelection", "hasDownloadLog", "errorRetry", "hasErrorMessage"]
+  ["screen", "credsFilled", "authUrl", "hasAuthCode", "isAuthenticating", "isDownloading",
+   "isSearching", "isPaused", "isCancelling", "control", "authSession", "authUrlRequested",
+   "exchanging", "recordings", "hasSelection", "hasDownloadLog", "errorRetry"]
 
 /-- アプリの状態を列に並べる -/
 def appColumns (a : App) : List String :=
-  [screenToken a.screen, boolToken a.credsFilled, boolToken a.configLoaded, boolToken a.authUrl,
-   boolToken a.hasAuthCode, boolToken a.isAuthenticating, boolToken a.isDownloading,
-   boolToken a.isSearching, boolToken a.isPaused, boolToken a.isCancelling,
-   controlToken a.control, boolToken a.authSession, boolToken a.recordings,
-   boolToken a.hasSelection, boolToken a.hasDownloadLog, retryToken a.errorRetry,
-   boolToken a.hasErrorMessage]
+  [screenToken a.screen, boolToken a.credsFilled, boolToken a.authUrl, boolToken a.hasAuthCode,
+   boolToken a.isAuthenticating, boolToken a.isDownloading, boolToken a.isSearching,
+   boolToken a.isPaused, boolToken a.isCancelling, controlToken a.control,
+   boolToken a.authSession, boolToken a.authUrlRequested, boolToken a.exchanging,
+   boolToken a.recordings, boolToken a.hasSelection, boolToken a.hasDownloadLog,
+   retryToken a.errorRetry]
 
 /-- 動いている処理の数の列の見出し（`envColumns` と同じ順） -/
 def envHeader : List String :=
-  ["pendingAuthUrl", "pendingExchange", "pendingSearch", "pendingRestore", "orphans"]
+  ["pendingAuthUrl", "pendingExchange", "pendingSearch", "pendingRestore", "pendingDownload"]
 
 /-- 動いている処理の数を列に並べる -/
 def envColumns (e : Env) : List String :=
   [toString e.pendingAuthUrl, toString e.pendingExchange, toString e.pendingSearch,
-   toString e.pendingRestore, toString e.orphans]
+   toString e.pendingRestore, toString e.pendingDownload]
 
 /--
 利用者の操作の名前と、その代表の出来事。
-引数つきの操作は、`enabled` の定義がその引数を見ないので、どの値でも押せるかどうかは同じ。
+引数つきの操作が押せるかどうかは、引数によらない（`AppState.enabled_ignores_args`）。
 -/
 def userActions : List (String × Event) :=
   [("clickTab:config", .clickTab .config), ("clickTab:auth", .clickTab .auth),
@@ -131,7 +133,7 @@ def enabledToken (s : Sys) : String :=
 
 /-! ## 場面ごとの状態の列挙 -/
 
-/-- すべての出来事（引数つきのものは、すべての値） -/
+/-- すべての出来事（引数つきのものは、すべての値。エラー画面のタブはないので、`clickTab .error` は入れない） -/
 def allEvents : List Event :=
   [.clickTab .config, .clickTab .auth, .clickTab .recordings, .clickTab .progress,
    .editCredentials false, .editCredentials true, .loadConfig false, .loadConfig true,
@@ -140,21 +142,7 @@ def allEvents : List Event :=
    .pause, .resume, .cancel, .retry false, .retry true, .backToConfig,
    .authUrlGenerated, .authUrlFailed, .authComplete, .exchangeFailed, .sessionRestored,
    .restoreNothing, .recordingsLoaded, .searchFailed, .downloadProgress,
-   .downloadComplete true, .downloadComplete false, .downloadCancelled true,
-   .downloadCancelled false, .downloadFailed true, .downloadFailed false]
-
-/-- 動いている処理の数の上限（同じボタンの連打で状態が増え続けるのを抑える） -/
-structure Caps where
-  authUrl : Nat
-  exchange : Nat
-  search : Nat
-  restore : Nat
-  orphans : Nat
-
-def Caps.ok (c : Caps) (s : Sys) : Bool :=
-  s.env.pendingAuthUrl ≤ c.authUrl && s.env.pendingExchange ≤ c.exchange &&
-    s.env.pendingSearch ≤ c.search && s.env.pendingRestore ≤ c.restore &&
-    s.env.orphans ≤ c.orphans
+   .downloadComplete, .downloadCancelled, .downloadFailed]
 
 /-- 場面: 種の列で到達した状態から、`alphabet` の出来事だけを使って列挙する -/
 structure Scenario where
@@ -162,31 +150,41 @@ structure Scenario where
   /-- 起動直後からこの列を適用した状態を、列挙の出発点にする（すべて起こり得る出来事であること） -/
   seed : List Event
   alphabet : List Event
-  caps : Caps
+  /--
+  同時に動く保存済みセッションの復元の数の上限（「設定を読込」の連打で状態が増え続けるのを抑える）。
+  ほかの処理は、モデルの側で同時に 1 つまで。
+  -/
+  maxRestore : Nat
   /-- 列挙する状態の数の上限 -/
   maxStates : Nat
 
-/-- 出来事の列を順に適用する（起こり得るかどうかは確かめない） -/
-def applyAll (s : Sys) (events : List Event) : Sys := events.foldl step s
+/-- 場面の範囲に入る状態か -/
+def Scenario.inRange (sc : Scenario) (d : DSys) : Bool := d.pendingRestore ≤ sc.maxRestore
 
-/-- 幅優先で、出発点から到達できる状態を `maxStates` 個まで列挙する。見つけた順の配列と、状態から番号への対応 -/
-def explore (sc : Scenario) (start : Sys) : Array Sys × Std.HashMap Sys Nat := Id.run do
-  let mut states : Array Sys := #[start]
-  let mut index : Std.HashMap Sys Nat := (∅ : Std.HashMap Sys Nat).insert start 0
+/-- 出来事の列を順に適用する（起こり得るかどうかは確かめない） -/
+def applyAll (d : DSys) (events : List Event) : DSys := events.foldl dstep d
+
+/--
+幅優先で、出発点から到達できる状態を `maxStates` 個まで列挙する。見つけた順の配列と、状態から番号への対応。
+状態は、観測（`flat`）で見分ける。`flat` は単射（`AppDesign.flat_injective`）なので、観測が同じなら状態も同じ。
+-/
+def explore (sc : Scenario) (start : DSys) : Array DSys × Std.HashMap Sys Nat := Id.run do
+  let mut states : Array DSys := #[start]
+  let mut index : Std.HashMap Sys Nat := (∅ : Std.HashMap Sys Nat).insert (flat start) 0
   for i in [0:sc.maxStates] do
     if i ≥ states.size then break
-    let s := states.getD i start
+    let d := states.getD i start
     for e in sc.alphabet do
-      if enabled s e && states.size < sc.maxStates then
-        let t := step s e
-        if sc.caps.ok t && !index.contains t then
-          index := index.insert t states.size
+      if enabled (flat d) e && states.size < sc.maxStates then
+        let t := dstep d e
+        if sc.inRange t && !index.contains (flat t) then
+          index := index.insert (flat t) states.size
           states := states.push t
   return (states, index)
 
 /-- 列挙した状態から出る遷移の行き先 -/
 inductive Edge where
-  /-- 起こり得ない、または行き先が上限を超える（通らない） -/
+  /-- 起こり得ない、または行き先が場面の範囲の外（通らない） -/
   | off
   /-- 列挙した状態（番号）へ -/
   | inside (target : Nat)
@@ -194,13 +192,13 @@ inductive Edge where
   | outside
 
 /-- 状態ごと・出来事ごとの行き先 -/
-def edges (sc : Scenario) (states : Array Sys) (index : Std.HashMap Sys Nat) : Array (Array Edge) :=
-  states.map fun s =>
+def edges (sc : Scenario) (states : Array DSys) (index : Std.HashMap Sys Nat) : Array (Array Edge) :=
+  states.map fun d =>
     sc.alphabet.toArray.map fun e =>
-      if enabled s e then
-        let t := step s e
-        if sc.caps.ok t then
-          match index[t]? with
+      if enabled (flat d) e then
+        let t := dstep d e
+        if sc.inRange t then
+          match index[flat t]? with
           | some i => .inside i
           | none => .outside
         else .off
@@ -283,23 +281,23 @@ def pathToUncovered (g : Array (Array Edge)) (covered : Array (Array Bool)) (cur
     return some (path, target)
 
 /-- 列挙していない状態 `t` から、2 手以内で列挙した状態に戻る道（出来事の列, 戻った先の番号） -/
-def returnPath (sc : Scenario) (index : Std.HashMap Sys Nat) (t : Sys) : Option (List Event × Nat) :=
-  let next (s : Sys) : List (Event × Sys) :=
+def returnPath (sc : Scenario) (index : Std.HashMap Sys Nat) (t : DSys) : Option (List Event × Nat) :=
+  let next (d : DSys) : List (Event × DSys) :=
     sc.alphabet.filterMap fun e =>
-      if enabled s e && sc.caps.ok (step s e) then some (e, step s e) else none
+      if enabled (flat d) e && sc.inRange (dstep d e) then some (e, dstep d e) else none
   let first := next t
-  match first.findSome? fun (e, u) => (index[u]?).map fun i => ([e], i) with
+  match first.findSome? fun (e, u) => (index[flat u]?).map fun i => ([e], i) with
   | some r => some r
   | none =>
     first.findSome? fun (e1, u) =>
-      (next u).findSome? fun (e2, v) => (index[v]?).map fun i => ([e1, e2], i)
+      (next u).findSome? fun (e2, v) => (index[flat v]?).map fun i => ([e1, e2], i)
 
 /--
 場面の歩行: 列挙した状態から出る遷移（`Edge.off` 以外）を、すべて 1 回以上通る。
 各歩行は種の列から始まり、長さは `maxLen` 程度まで。
 -/
 def coverWalks (sc : Scenario) (maxLen maxWalks : Nat) : List (List Event) := Id.run do
-  let start := applyAll Sys.init sc.seed
+  let start := applyAll DSys.init sc.seed
   let (states, index) := explore sc start
   let alphabet := sc.alphabet.toArray
   let g := edges sc states index
@@ -320,7 +318,7 @@ def coverWalks (sc : Scenario) (maxLen maxWalks : Nat) : List (List Event) := Id
         | .inside t => cur := t
         | _ =>
           -- 列挙していない状態に出た。2 手以内で戻れるなら戻って続ける
-          match returnPath sc index (step (states.getD cur start) e) with
+          match returnPath sc index (dstep (states.getD cur start) e) with
           | some (back, i) =>
             walk := walk ++ back.toArray
             cur := i
@@ -350,7 +348,7 @@ def scenarios : List Scenario :=
     { name := "shallow"
       seed := []
       alphabet := allEvents
-      caps := { authUrl := 1, exchange := 1, search := 1, restore := 1, orphans := 1 }
+      maxRestore := 1
       maxStates := 150 },
     -- 認証（認証 URL の生成、認可コードの交換、保存済みセッションの復元、サインアウト、リトライ）
     { name := "auth"
@@ -360,66 +358,134 @@ def scenarios : List Scenario :=
          .editAuthCode false, .editAuthCode true, .completeAuth, .signOut, .retry true,
          .backToConfig, .authUrlGenerated, .authUrlFailed, .authComplete, .exchangeFailed,
          .sessionRestored, .restoreNothing]
-      caps := { authUrl := 2, exchange := 1, search := 0, restore := 1, orphans := 0 }
+      maxRestore := 1
       maxStates := 250 },
-    -- 検索と選択（日付の不正、検索の重なり、検索中のサインアウト、リトライ）
+    -- 検索と選択（日付の不正、検索中のサインアウト、リトライ）
     { name := "search"
       seed := signedInSeed
       alphabet :=
         [.clickTab .config, .clickTab .auth, .clickTab .recordings, .signOut, .search false,
          .search true, .setSelection false, .setSelection true, .retry false, .retry true,
          .backToConfig, .recordingsLoaded, .searchFailed]
-      caps := { authUrl := 0, exchange := 0, search := 2, restore := 0, orphans := 0 }
+      maxRestore := 0
       maxStates := 300 },
-    -- ダウンロード（一時停止・再開・キャンセル、終わり方、ダウンロード中の検索の失敗、2 つ目のバッチ、検索の重なり）
+    -- ダウンロード（一時停止・再開・キャンセル、終わり方、ダウンロード中の検索の失敗、リトライ）
     { name := "download"
       seed := selectedSeed
       alphabet :=
         [.clickTab .recordings, .clickTab .progress, .search true, .setSelection false,
          .setSelection true, .startDownload, .pause, .resume, .cancel, .retry true, .backToConfig,
-         .recordingsLoaded, .searchFailed, .downloadProgress, .downloadComplete true,
-         .downloadComplete false, .downloadCancelled true, .downloadCancelled false,
-         .downloadFailed true, .downloadFailed false]
-      caps := { authUrl := 0, exchange := 0, search := 2, restore := 0, orphans := 2 }
+         .recordingsLoaded, .searchFailed, .downloadProgress, .downloadComplete,
+         .downloadCancelled, .downloadFailed]
+      maxRestore := 0
       maxStates := 350 },
     -- ダウンロード中から、すべての出来事で浅く（ダウンロード中の認証・設定の操作）
     { name := "downloading"
       seed := selectedSeed ++ [.startDownload]
       alphabet := allEvents
-      caps := { authUrl := 1, exchange := 1, search := 1, restore := 1, orphans := 1 }
-      maxStates := 100 } ]
-
-/-- `Findings.lean` の反例の列（そのまま歩行にする） -/
-def findingWalks : List (List Event) :=
-  [ Findings.twoBatchesTrace,
-    Findings.authOverlapTrace,
-    [.loadConfig true, .clickTab .auth, .startAuth, .startAuth],
-    [.loadConfig false],
-    Findings.recordingsWithoutSessionTrace,
-    Findings.recordingsWithoutSessionTrace2 ]
+      maxRestore := 1
+      maxStates := 100 },
+    -- 検索中にサインアウトして、認証をやり直す
+    -- （認証の途中で届く検索の結果、検索中に届く認証のエラー、未認証での検索のリトライ）
+    { name := "reauthSearch"
+      seed := signedInSeed ++ [.search true, .clickTab .auth, .signOut]
+      alphabet :=
+        [.clickTab .auth, .clickTab .recordings, .startAuth, .editAuthCode false,
+         .editAuthCode true, .completeAuth, .signOut, .search true, .retry false, .retry true,
+         .backToConfig, .authUrlGenerated, .authUrlFailed, .authComplete, .exchangeFailed,
+         .recordingsLoaded, .searchFailed]
+      maxRestore := 0
+      maxStates := 300 },
+    -- ダウンロード中にサインアウトして、認証をやり直す
+    -- （認証の途中で届くダウンロードの結果、ダウンロード中に届く認証のエラー、未認証でのダウンロードのリトライ）
+    { name := "reauthDownload"
+      seed := selectedSeed ++ [.startDownload, .clickTab .auth, .signOut]
+      alphabet :=
+        [.clickTab .auth, .clickTab .recordings, .clickTab .progress, .startAuth,
+         .editAuthCode true, .completeAuth, .signOut, .startDownload, .pause, .cancel,
+         .retry true, .backToConfig, .authUrlGenerated, .authUrlFailed, .authComplete,
+         .exchangeFailed, .downloadComplete, .downloadCancelled, .downloadFailed]
+      maxRestore := 0
+      maxStates := 300 } ]
 
 /--
-場面の探索の範囲（`caps`）の外にある遷移を通るために、手で足す歩行。
+以前の実装で反例になっていた操作の列（`AppDesign.lean` の 4 節）。直した挙動を通る。
+起こり得なくなった操作（ダウンロード中の「ダウンロード」、2 回目の「認証開始」・「認証完了」）は歩行に入れられないので、
+その手前の行の「押せる操作」の列に、その操作がないことで確かめる。
+その先は、動いていた処理が 1 つだけだったことが分かるところまで続ける。
+-/
+def fixedWalks : List (List Event) :=
+  [ -- ダウンロード中に検索が失敗しても、バッチを見失わない。「ダウンロード」は押せず、進捗の画面からキャンセルできる
+    AppDesign.twoBatchesTrace ++ [.clickTab .progress, .cancel, .downloadCancelled],
+    -- 認証済みになった後で認証 URL が届いても、認証済みのまま
+    AppDesign.authOverlapTrace,
+    -- 認証 URL の生成中は「認証開始」を押せない。届く認証 URL は 1 つ
+    AppDesign.doubleAuthUrlTrace ++ [.authUrlGenerated],
+    -- 認可コードの交換中は「認証完了」を押せない。届く結果は 1 つ
+    AppDesign.doubleExchangeTrace ++ [.authComplete],
+    -- 資格情報が空の設定を読み込んでも、「認証」タブは出ない
+    AppDesign.emptyConfigTrace,
+    -- 未認証で検索の「リトライ」を押すと、認証画面になる
+    AppDesign.recordingsWithoutSessionTrace,
+    -- 未認証で、進捗の画面でダウンロードが完了すると、認証画面になる
+    AppDesign.recordingsWithoutSessionTrace2 ]
 
-1 本目: 「認証完了」を結果が届く前に 2 回押し、1 つ目の成功の後にサインアウトしてから、2 つ目の失敗が届く。
-このとき認証 URL はもうないので、リトライしても認証中にはならない（`retryLastOperation` の `.exchangeToken` の
-`isAuthenticating := authUrl`）。場面はどれも交換を同時に 1 つまでしか動かさないので、この遷移を通らない。
-モデルのこの箇所を `true` に書き換えても表が変わらなかったので、足した。
+/--
+検索中にサインアウトして認証をやり直し、認可コードの交換が動いている間に、検索の失敗でコード待ちが解け、
+「設定を読込」で起動した保存済みセッションの復元で認証済みになる（交換は動いたまま。設定画面にいる）
+-/
+def restoredWhileExchangingSeed : List Event :=
+  signedInSeed ++
+    [.search true, .clickTab .auth, .signOut, .startAuth, .authUrlGenerated, .editAuthCode true,
+     .completeAuth, .searchFailed, .backToConfig, .loadConfig true, .sessionRestored]
+
+/-- ダウンロードと検索が動いている間にサインアウトして、「認証開始」を押す -/
+def startAuthWhileBusySeed : List Event :=
+  [.clickTab .recordings, .search true, .clickTab .auth, .signOut, .startAuth]
+
+/--
+場面の探索の範囲の外にある遷移を通るために、手で足す歩行。
+場面はどれも、認可コードの交換の結果が、認証の状態が別の理由で変わった後に届く場合と、
+コード待ちのまま設定画面・エラー画面にいる間にダウンロードが終わる場合を通らない。
 -/
 def extraWalks : List (List Event) :=
-  [ [.loadConfig true, .restoreNothing, .clickTab .auth, .startAuth, .authUrlGenerated,
-     .editAuthCode true, .completeAuth, .completeAuth, .authComplete, .clickTab .auth, .signOut,
-     .exchangeFailed, .retry true] ]
+  [ -- 認証済みで録画リストの画面にいるときに、交換の成功が届く
+    restoredWhileExchangingSeed ++ [.clickTab .recordings, .authComplete],
+    -- サインアウトの後で、交換の成功が届く（認証済みになり、録画リストの画面になる）
+    restoredWhileExchangingSeed ++ [.clickTab .auth, .signOut, .authComplete],
+    -- サインアウトの後で、交換の失敗が届く。認証 URL はもうないので、リトライしてもコード待ちにならない
+    restoredWhileExchangingSeed ++ [.clickTab .auth, .signOut, .exchangeFailed, .retry true],
+    -- 認証済みのときに、交換の失敗が届く。リトライしても、認証済みのまま
+    restoredWhileExchangingSeed ++ [.exchangeFailed, .retry true],
+    -- コード待ちで設定画面にいるときに、ダウンロードが完了する・キャンセルで終わる（画面は変わらない）
+    selectedSeed ++
+      [.startDownload, .clickTab .auth, .signOut, .startAuth, .authUrlGenerated, .clickTab .config,
+       .downloadComplete],
+    selectedSeed ++
+      [.startDownload, .cancel, .clickTab .auth, .signOut, .startAuth, .authUrlGenerated,
+       .clickTab .config, .downloadCancelled],
+    -- エラー画面にいるときに認証 URL が届いてコード待ちになり、その後でダウンロードが完了する・キャンセルで終わる
+    selectedSeed ++ [.startDownload] ++ startAuthWhileBusySeed ++
+      [.searchFailed, .authUrlGenerated, .downloadComplete],
+    selectedSeed ++ [.startDownload, .cancel] ++ startAuthWhileBusySeed ++
+      [.searchFailed, .authUrlGenerated, .downloadCancelled],
+    -- コード待ちが検索の失敗で解けた後（認証 URL は残り、認可コードは空）で、ダウンロードが失敗する
+    selectedSeed ++ [.startDownload] ++ startAuthWhileBusySeed ++
+      [.authUrlGenerated, .searchFailed, .downloadFailed],
+    -- 進捗の画面にいるときに、保存済みセッションの復元で認証済みになる（画面は変わらない）
+    selectedSeed ++
+      [.startDownload, .clickTab .auth, .signOut, .clickTab .config, .loadConfig true,
+       .clickTab .progress, .sessionRestored] ]
 
 /-- 1 つの歩行の長さの目安 -/
 def maxWalkLen : Nat := 120
 
 /-- 表に載せるすべての歩行（手で足した歩行は末尾。場面の歩行の番号を変えないため） -/
 def walks : List (List Event) :=
-  findingWalks ++ (scenarios.flatMap fun sc => coverWalks sc maxWalkLen 2000) ++ extraWalks
+  fixedWalks ++ (scenarios.flatMap fun sc => coverWalks sc maxWalkLen 2000) ++ extraWalks
 
 /-- 歩行の出来事が、すべて起こり得るか（表の作り方の誤りを見つけるための確認） -/
-def walkValid (events : List Event) : Bool := (run events).isSome
+def walkValid (events : List Event) : Bool := (AppDesign.run events).isSome
 
 /-! ## 表の行 -/
 
@@ -431,12 +497,12 @@ def row (walk stepNo : Nat) (event : String) (s : Sys) : String :=
 
 /-- 1 つの歩行の行。0 歩目は起動直後の状態（出来事は `-`） -/
 def walkLines (walk : Nat) (events : List Event) : List String := Id.run do
-  let mut s := Sys.init
-  let mut out : Array String := #[row walk 0 "-" s]
+  let mut d := DSys.init
+  let mut out : Array String := #[row walk 0 "-" (flat d)]
   let mut stepNo := 1
   for e in events do
-    s := step s e
-    out := out.push (row walk stepNo (eventToken e) s)
+    d := dstep d e
+    out := out.push (row walk stepNo (eventToken e) (flat d))
     stepNo := stepNo + 1
   return out.toList
 
@@ -447,7 +513,7 @@ def lines : List String :=
 /-- 場面ごとの規模（表の見出しに書く）: 名前, 列挙した状態の数, 通る遷移の数, 歩行の数, 歩数の合計 -/
 def scenarioStats : List String :=
   scenarios.map fun sc =>
-    let start := applyAll Sys.init sc.seed
+    let start := applyAll DSys.init sc.seed
     let (states, index) := explore sc start
     let g := edges sc states index
     let transitions :=

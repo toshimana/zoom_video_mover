@@ -4,7 +4,8 @@ use crate::gui::theme::{
     button_height, button_row, card_frame, error_card_frame, pin_bottom, screen_scroll, BTN_LOAD,
     ERROR, ERROR_TEXT, PRIMARY, TEXT_EDIT_MARGIN, TEXT_ON_PRIMARY, TEXT_PRIMARY,
 };
-use crate::gui::{AppScreen, ZoomDownloaderApp};
+use crate::gui::view::Screen;
+use crate::gui::ZoomDownloaderApp;
 use crate::messages::ErrorKind;
 use eframe::egui;
 
@@ -36,8 +37,12 @@ impl ZoomDownloaderApp {
         ));
         ui.add_space(8.0);
 
+        // エラー画面はエラーの内容を持つ（型で保証。エラー画面のときだけ呼ばれる）
+        let Some(error) = self.view.error() else {
+            return;
+        };
         // エラー種別（エラー発生元の型から判定済み）
-        let error_kind = self.error_kind;
+        let error_kind = error.kind;
         let error_type = error_kind.label();
 
         // エラー詳細カード（赤枠）
@@ -65,7 +70,7 @@ impl ZoomDownloaderApp {
             ));
             // 1行の高さから始め、内容に合わせて伸びる
             ui.add(
-                egui::TextEdit::multiline(&mut self.error_message.clone())
+                egui::TextEdit::multiline(&mut error.message.clone())
                     .margin(TEXT_EDIT_MARGIN)
                     .desired_width(f32::INFINITY)
                     .desired_rows(1),
@@ -78,7 +83,7 @@ impl ZoomDownloaderApp {
                 egui::RichText::new("詳細情報").color(ERROR_TEXT).size(14.0),
             ));
             ui.add(
-                egui::TextEdit::multiline(&mut self.error_details.clone())
+                egui::TextEdit::multiline(&mut error.details.clone())
                     .margin(TEXT_EDIT_MARGIN)
                     .desired_width(f32::INFINITY)
                     .desired_rows(1),
@@ -120,7 +125,7 @@ impl ZoomDownloaderApp {
     fn render_error_actions(&mut self, ui: &mut egui::Ui) {
         button_row(ui, |ui| {
             // 失敗した操作を再実行できる場合のみ表示する
-            if self.error_retry.is_some() {
+            if self.view.error().is_some_and(|e| e.retry.is_some()) {
                 let retry_btn =
                     egui::Button::new(egui::RichText::new("リトライ").color(TEXT_ON_PRIMARY))
                         .fill(PRIMARY)
@@ -136,9 +141,8 @@ impl ZoomDownloaderApp {
                 .stroke(egui::Stroke::new(1.0, PRIMARY))
                 .min_size(egui::vec2(120.0, 0.0));
             if ui.add(back_btn).clicked() {
-                self.error_message.clear();
-                self.error_details.clear();
-                self.current_screen = AppScreen::Config;
+                // エラーの内容はエラー画面と一緒に消える
+                self.view.set_screen(Screen::Config);
             }
 
             let log_button =

@@ -1,4 +1,5 @@
-//! 状態機械の照合テスト: Lean のモデル（`formal/ZvmSpec/AppState.lean`）が計算した表
+//! 状態機械の照合テスト: Lean のモデル（`formal/ZvmSpec/AppDesign.lean` の `dstep`・`flat` と、
+//! `formal/ZvmSpec/AppState.lean` の `enabled`）が計算した表
 //! `formal/vectors/app_trace.tsv` と、実物の `ZoomDownloaderApp` の挙動を比べる。
 //!
 //! 表の書式は `formal/ZvmSpec/AppTrace.lean` を参照。歩行（起動直後からの出来事の列）ごとに新しいアプリを作り、
@@ -6,7 +7,7 @@
 //!
 //! - (A) アプリの状態 17 列（テスト用アクセサで読む）
 //! - (B) 動いている処理の数 5 列（下の「台帳」で止まっている、サービスの呼び出しの数）
-//! - (C) 押せる操作の集合（実際に描画したフレームの accesskit ツリーから求める）
+//! - (C) 押せる操作の集合（実際に描画したフレームの accesskit ツリーから求める。無効のボタンは押せると数えない）
 //!
 //! 利用者の操作は、前の歩の後に描画したフレームからボタンを探して `Probe::click` で押す。
 //! バックグラウンドの処理（`spawn_guarded` / `thread::spawn` が呼ぶサービス）は、手書きのサービスが
@@ -41,11 +42,10 @@ const TABLE: &str = include_str!(concat!(
     "/formal/vectors/app_trace.tsv"
 ));
 
-/// アプリの状態の列の名前（表の 4〜20 列目と同じ順）
+/// アプリの状態の列の名前（表の 4〜20 列目と同じ順。`AppTrace.appHeader`）
 const APP_HEADER: [&str; 17] = [
     "screen",
     "credsFilled",
-    "configLoaded",
     "authUrl",
     "hasAuthCode",
     "isAuthenticating",
@@ -55,15 +55,16 @@ const APP_HEADER: [&str; 17] = [
     "isCancelling",
     "control",
     "authSession",
+    "authUrlRequested",
+    "exchanging",
     "recordings",
     "hasSelection",
     "hasDownloadLog",
     "errorRetry",
-    "hasErrorMessage",
 ];
 
-/// 表に現れるはずの出来事の表記（`AppTrace.allEvents` の 39 個）
-const ALL_EVENT_TOKENS: [&str; 39] = [
+/// 表に現れるはずの出来事の表記（`AppTrace.allEvents` の 36 個）
+const ALL_EVENT_TOKENS: [&str; 36] = [
     "clickTab:config",
     "clickTab:auth",
     "clickTab:recordings",
@@ -97,12 +98,9 @@ const ALL_EVENT_TOKENS: [&str; 39] = [
     "recordingsLoaded",
     "searchFailed",
     "downloadProgress",
-    "downloadComplete:1",
-    "downloadComplete:0",
-    "downloadCancelled:1",
-    "downloadCancelled:0",
-    "downloadFailed:1",
-    "downloadFailed:0",
+    "downloadComplete",
+    "downloadCancelled",
+    "downloadFailed",
 ];
 
 /// どの画面もスクロールなしで全部入るウィンドウ
@@ -127,22 +125,15 @@ struct Row {
     step: usize,
     event: String,
     app: Vec<String>,
-    /// pendingAuthUrl, pendingExchange, pendingSearch, pendingRestore, orphans
+    /// pendingAuthUrl, pendingExchange, pendingSearch, pendingRestore, pendingDownload
     env: [usize; 5],
-    control_some: bool,
     actions: BTreeSet<String>,
 }
 
 impl Row {
     /// 台帳で止まっているはずの呼び出しの数（種類の順: AuthUrl, Exchange, Search, Restore, Download）
     fn pending(&self) -> [usize; 5] {
-        [
-            self.env[0],
-            self.env[1],
-            self.env[2],
-            self.env[3],
-            self.env[4] + usize::from(self.control_some),
-        ]
+        self.env
     }
 }
 
@@ -166,7 +157,6 @@ fn parse_table() -> Vec<Vec<Row>> {
             event: cols[2].to_string(),
             app: cols[3..20].iter().map(|s| s.to_string()).collect(),
             env: [num(20), num(21), num(22), num(23), num(24)],
-            control_some: cols[13] != "none",
             actions: cols[25].split(',').map(str::to_string).collect(),
         };
         match walks.last_mut() {
@@ -228,7 +218,7 @@ impl Kind {
             Kind::Exchange => "pendingExchange",
             Kind::Search => "pendingSearch",
             Kind::Restore => "pendingRestore",
-            Kind::Download => "pendingDownload(orphans+control)",
+            Kind::Download => "pendingDownload",
         }
     }
 }
@@ -264,12 +254,9 @@ impl Reply {
 enum Pick {
     /// いちばん古いもの
     Oldest,
-    /// アプリがハンドルを持つバッチ（最後に始まったもの。ハンドルがなければ食い違い）
+    /// アプリがハンドルを持つバッチ（最後に始まったもの。ハンドルがなければ食い違い）。
+    /// モデルではバッチは同時に 1 つまでで、動いている間はアプリがハンドルを持つ（`AppDesign.flat_noOrphan`）
     Current,
-    /// アプリがハンドルを持たないバッチ（ハンドルがあれば最後のもの以外で、いちばん古いもの）
-    Orphan,
-    /// ハンドルがあれば最後に始まったもの、なければいちばん古いもの
-    AnyBatch,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -303,10 +290,6 @@ impl Ev {
             Some("0") => Some(false),
             _ => None,
         };
-        let batch = |reply| {
-            let pick = if flag()? { Pick::Current } else { Pick::Orphan };
-            Some(Ev::Reply(Kind::Download, pick, reply))
-        };
         let ev = match name {
             "clickTab" => Ev::ClickTab(match arg? {
                 "config" => "設定",
@@ -337,10 +320,10 @@ impl Ev {
             "restoreNothing" => Ev::Reply(Kind::Restore, Pick::Oldest, Reply::Nothing),
             "recordingsLoaded" => Ev::Reply(Kind::Search, Pick::Oldest, Reply::Succeed),
             "searchFailed" => Ev::Reply(Kind::Search, Pick::Oldest, Reply::Fail),
-            "downloadProgress" => Ev::Reply(Kind::Download, Pick::AnyBatch, Reply::Progress),
-            "downloadComplete" => return batch(Reply::Complete),
-            "downloadCancelled" => return batch(Reply::Cancel),
-            "downloadFailed" => return batch(Reply::Fail),
+            "downloadProgress" => Ev::Reply(Kind::Download, Pick::Current, Reply::Progress),
+            "downloadComplete" => Ev::Reply(Kind::Download, Pick::Current, Reply::Complete),
+            "downloadCancelled" => Ev::Reply(Kind::Download, Pick::Current, Reply::Cancel),
+            "downloadFailed" => Ev::Reply(Kind::Download, Pick::Current, Reply::Fail),
             _ => return None,
         };
         // 引数のない出来事に引数が付いていたら読めない
@@ -542,14 +525,8 @@ impl Ledger {
 
     /// テストから: `kind` の止まっている呼び出しの 1 つに返事をする
     ///
-    /// `newest` が真なら最後に始まったもの。偽なら、`skip_newest` が真のときは最後のもの以外で、いちばん古いもの。
-    fn reply(
-        &self,
-        kind: Kind,
-        newest: bool,
-        skip_newest: bool,
-        reply: Reply,
-    ) -> Result<(), String> {
+    /// `newest` が真なら最後に始まったもの。偽なら、いちばん古いもの。
+    fn reply(&self, kind: Kind, newest: bool, reply: Reply) -> Result<(), String> {
         let mut s = self.lock();
         let seqs: Vec<u64> = s
             .calls
@@ -557,18 +534,9 @@ impl Ledger {
             .filter(|c| c.kind == kind)
             .map(|c| c.seq)
             .collect();
-        let seq = if newest {
-            seqs.last()
-        } else if skip_newest {
-            seqs.split_last().and_then(|(_, rest)| rest.first())
-        } else {
-            seqs.first()
-        };
+        let seq = if newest { seqs.last() } else { seqs.first() };
         let Some(&seq) = seq else {
-            return Err(format!(
-                "{kind:?} の止まっている呼び出しがない（止まっている数 {}、最後のものを除く: {skip_newest}）",
-                seqs.len()
-            ));
+            return Err(format!("{kind:?} の止まっている呼び出しがない"));
         };
         let call = s.calls.iter_mut().find(|c| c.seq == seq).expect("登録済み");
         if call.reply.is_some() {
@@ -837,7 +805,6 @@ fn app_columns(app: &ZoomDownloaderApp) -> Vec<String> {
     vec![
         screen.to_string(),
         bit(app.credentials_filled()),
-        bit(app.config_loaded()),
         bit(app.auth_url_present()),
         bit(app.auth_code_nonempty()),
         bit(app.is_authenticating()),
@@ -847,11 +814,12 @@ fn app_columns(app: &ZoomDownloaderApp) -> Vec<String> {
         bit(app.is_cancelling()),
         control.to_string(),
         bit(app.is_authenticated()),
+        bit(app.auth_url_requested()),
+        bit(app.exchanging()),
         bit(app.recordings().is_some()),
         bit(app.has_selection()),
         bit(!app.download_progress_log().is_empty()),
         retry.to_string(),
-        bit(!app.error_message().is_empty()),
     ]
 }
 
@@ -921,7 +889,7 @@ fn enabled_actions(m: &Measured, window: egui::Rect) -> Result<BTreeSet<String>,
         }
         match label {
             "設定を読込" => add("loadConfig"),
-            "認証開始" => add("startAuth"),
+            "認証開始" if enabled => add("startAuth"),
             "認証完了" if enabled => add("completeAuth"),
             "Reset Authentication" => add("signOut"),
             "検索実行" => add("search"),
@@ -933,7 +901,7 @@ fn enabled_actions(m: &Measured, window: egui::Rect) -> Result<BTreeSet<String>,
             "キャンセル" if enabled => add("cancel"),
             "リトライ" => add("retry"),
             "設定に戻る" => add("backToConfig"),
-            "認証完了" | "ダウンロード" | "一時停止" | "再開" | "キャンセル" =>
+            "認証開始" | "認証完了" | "ダウンロード" | "一時停止" | "再開" | "キャンセル" =>
                 {}
             l if KNOWN_EXTRA_BUTTONS.contains(&l) => {}
             l => {
@@ -1021,7 +989,6 @@ fn apply(
                 return Err("「Client ID」の欄がない".to_string());
             }
             app.set_credentials("id", if filled { "secret" } else { "" });
-            app.on_credentials_edited();
             Ok(())
         }
         Ev::LoadConfig(filled) => {
@@ -1063,22 +1030,19 @@ fn apply(
         }
         Ev::BackToConfig => click_label(probe, app, m, "設定に戻る"),
         Ev::Reply(kind, pick, reply) => {
-            let has_handle = app.download_control_state().is_some();
-            let (newest, skip_newest) = match pick {
-                Pick::Oldest => (false, false),
+            let newest = match pick {
+                Pick::Oldest => false,
                 Pick::Current => {
-                    if !has_handle {
+                    if app.download_control_state().is_none() {
                         return Err(
                             "アプリがダウンロードのハンドルを持っていない（download_control_state() が None）"
                                 .to_string(),
                         );
                     }
-                    (true, false)
+                    true
                 }
-                Pick::Orphan => (false, has_handle),
-                Pick::AnyBatch => (has_handle, false),
             };
-            ledger.reply(kind, newest, skip_newest, reply)
+            ledger.reply(kind, newest, reply)
         }
     }
 }
@@ -1430,12 +1394,12 @@ fn app_trace_matches_model() {
         );
     }
 
-    // 素通りしていないこと
-    assert!(walks.len() >= 300, "歩行が少ない: {}", walks.len());
-    assert!(checked >= 15_000, "照合した歩数が少ない: {checked}");
+    // 素通りしていないこと（表は 242 本・17,033 行）
+    assert!(walks.len() >= 240, "歩行が少ない: {}", walks.len());
+    assert!(checked >= 16_500, "照合した歩数が少ない: {checked}");
     assert_eq!(checked, total_rows, "表のすべての歩を照合していない");
     let all: BTreeSet<&str> = ALL_EVENT_TOKENS.iter().copied().collect();
-    assert_eq!(table_tokens, all, "表に現れる出来事が 39 種類でない");
+    assert_eq!(table_tokens, all, "表に現れる出来事が 36 種類でない");
     let executed_ref: BTreeSet<&str> = executed.iter().map(String::as_str).collect();
     assert_eq!(executed_ref, all, "実行していない出来事がある");
 }
@@ -1446,7 +1410,6 @@ fn app_trace_matches_model() {
 fn app_trace_reads_disabled_buttons() {
     let mut app = ZoomDownloaderApp::new_with_services(mock_services());
     app.set_credentials("id", "secret");
-    app.set_config_loaded(true);
     app.set_current_screen(AppScreen::Auth);
     app.sender()
         .send(AppMessage::AuthUrlGenerated(
@@ -1481,14 +1444,121 @@ fn app_trace_reads_disabled_buttons() {
     assert!(actions.contains("completeAuth"), "{actions:?}");
 }
 
-/// 照合の仕組みの確認: 設定画面の入力欄に実際に文字を打つと `on_credentials_edited` が呼ばれること
-/// （照合では `editCredentials` を `set_credentials` + `on_credentials_edited` の直接呼び出しで代用している）
+/// 照合の仕組みの確認: 処理中に押せない表示になるボタン（認証 URL の生成中の「認証開始」、
+/// 認可コードの交換中の「認証完了」）は `disabled == true` と読め、押せる操作に数えないこと。
+/// 無効のボタンを押しても、2 つ目の処理は始まらない（サービスは 1 回ずつしか呼ばれない）
+///
+/// Lean: `AppState.enabled` の `.startAuth`・`.completeAuth`、`enabled_single_flight`
 #[test]
-fn app_trace_typing_credentials_calls_on_credentials_edited() {
+fn app_trace_reads_buttons_disabled_while_in_flight() {
+    use std::sync::mpsc;
+    use zoom_video_mover_lib::services::MockAuthService;
+
+    // サービスの返事は、テストが合図（送信側を drop）するまで止めておく
+    let (url_gate, url_wait) = mpsc::channel::<()>();
+    let (exchange_gate, exchange_wait) = mpsc::channel::<()>();
+    let url_wait = Mutex::new(url_wait);
+    let exchange_wait = Mutex::new(exchange_wait);
+    let mut auth = MockAuthService::new();
+    auth.expect_generate_auth_url()
+        .times(1)
+        .returning(move |_, _| {
+            let _ = url_wait.lock().unwrap().recv();
+            Ok("https://example.invalid/oauth/authorize".to_string())
+        });
+    auth.expect_exchange_code_for_token()
+        .times(1)
+        .returning(move |_, _, _| {
+            let _ = exchange_wait.lock().unwrap().recv();
+            Err("forced failure".into())
+        });
+    let mut services = mock_services();
+    services.auth_service = Arc::new(auth);
+    let mut app = ZoomDownloaderApp::new_with_services(services);
+    app.set_credentials("id", "secret");
+    app.set_current_screen(AppScreen::Auth);
+    let mut probe = Probe::with_window(window_rect());
+    let button = |m: &Measured, label: &str| -> Node {
+        let hits: Vec<&Node> = m
+            .all(Role::Button)
+            .into_iter()
+            .filter(|n| n.label.as_deref() == Some(label))
+            .collect();
+        assert_eq!(hits.len(), 1, "ボタン {label:?}");
+        hits[0].clone()
+    };
+    let wait_frames = |probe: &mut Probe,
+                       app: &mut ZoomDownloaderApp,
+                       what: &str,
+                       done: &dyn Fn(&ZoomDownloaderApp) -> bool| {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        loop {
+            let m = probe.frames(app, 1);
+            if done(app) {
+                return m;
+            }
+            assert!(Instant::now() < deadline, "待ちきれなかった: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // 「認証開始」: 生成中は無効
+    let m = probe.frames(&mut app, 2);
+    assert!(!button(&m, "認証開始").disabled);
+    assert!(enabled_actions(&m, window_rect())
+        .unwrap()
+        .contains("startAuth"));
+    let start = button(&m, "認証開始").rect.center();
+    probe.click(&mut app, start);
+    let m = probe.frames(&mut app, 2);
+    assert!(app.auth_url_requested());
+    assert!(button(&m, "認証開始").disabled, "認証 URL の生成中は無効");
+    let actions = enabled_actions(&m, window_rect()).unwrap();
+    assert!(!actions.contains("startAuth"), "{actions:?}");
+    probe.click(&mut app, start); // 無効なので、2 つ目の生成は始まらない
+    drop(url_gate);
+    wait_frames(&mut probe, &mut app, "認証 URL", &|a| {
+        a.is_authenticating()
+    });
+    assert!(!app.auth_url_requested());
+
+    // 「認証完了」: 交換中は無効
+    app.set_auth_code("code");
+    let m = probe.frames(&mut app, 2);
+    assert!(!button(&m, "認証完了").disabled);
+    let complete = button(&m, "認証完了").rect.center();
+    probe.click(&mut app, complete);
+    let m = probe.frames(&mut app, 2);
+    assert!(app.exchanging());
+    assert!(app.is_authenticating(), "結果が届くまでコード待ちのまま");
+    assert!(button(&m, "認証完了").disabled, "認可コードの交換中は無効");
+    let actions = enabled_actions(&m, window_rect()).unwrap();
+    assert!(!actions.contains("completeAuth"), "{actions:?}");
+    assert!(actions.contains("editAuthCode"), "{actions:?}");
+    probe.click(&mut app, complete); // 無効なので、2 つ目の交換は始まらない
+    drop(exchange_gate);
+    wait_frames(&mut probe, &mut app, "交換の失敗", &|a| {
+        a.current_screen() == &AppScreen::Error
+    });
+    assert!(!app.exchanging());
+    assert_eq!(app.error_retry(), Some(RetryAction::ExchangeToken));
+}
+
+/// 照合の仕組みの確認: 設定画面の入力欄に実際に文字を打つと、資格情報が変わり、
+/// 次のフレームの「認証」タブの表示がそれに従うこと
+/// （照合では `editCredentials` を `set_credentials` の直接呼び出しで代用している。
+/// 「認証」タブは、資格情報がともに空でないときだけ出る。Lean: `enabled` の `.clickTab .auth`）
+#[test]
+fn app_trace_typing_credentials_toggles_auth_tab() {
     let mut app = ZoomDownloaderApp::new_with_services(mock_services());
     let mut probe = Probe::with_window(window_rect());
     let m = probe.frames(&mut app, 2);
-    assert!(!app.config_loaded());
+    let auth_tab = |m: &Measured| {
+        enabled_actions(m, window_rect())
+            .unwrap()
+            .contains("clickTab:auth")
+    };
+    assert!(!auth_tab(&m));
 
     // Client ID の欄: 「Client ID」のラベルと同じ行にある 1 行の入力欄
     let label_y = m.label(CLIENT_ID_LABEL).center().y;
@@ -1505,18 +1575,18 @@ fn app_trace_typing_credentials_calls_on_credentials_edited() {
 
     probe.click(&mut app, id_pos);
     probe.type_text(&mut app, "id");
-    probe.frames(&mut app, 2);
-    assert!(app.credentials_filled() == app.config_loaded());
-    assert!(!app.config_loaded(), "Secret が空なので偽");
+    let m = probe.frames(&mut app, 2);
+    assert!(!app.credentials_filled(), "Secret が空");
+    assert!(!auth_tab(&m), "Secret が空なので「認証」タブは出ない");
 
     probe.click(&mut app, secret_pos);
     probe.type_text(&mut app, "s");
-    probe.frames(&mut app, 2);
+    let m = probe.frames(&mut app, 2);
     assert!(app.credentials_filled(), "ID と Secret が入った");
-    assert!(app.config_loaded(), "両方入力すると真");
+    assert!(auth_tab(&m), "両方入力すると「認証」タブが出る");
 
     probe.key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE);
-    probe.frames(&mut app, 2);
+    let m = probe.frames(&mut app, 2);
     assert!(!app.credentials_filled(), "Secret を消した");
-    assert!(!app.config_loaded(), "片方を消すと偽");
+    assert!(!auth_tab(&m), "片方を消すと「認証」タブは消える");
 }

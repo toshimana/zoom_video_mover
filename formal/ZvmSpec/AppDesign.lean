@@ -1,32 +1,50 @@
 /-
-E-2. 依存型による設計
+E-2. GUI の状態機械: 状態と遷移（モデルの本体）
 
-`AppState.lean` の現状モデルは、bool と Option を並べた直積型で、矛盾した組合せも値として書ける。
-ここでは、矛盾した組合せを**値として書けない**型を定義し、次を示す。
+位置づけ:
+- GUI の状態機械のモデル。Rust の `ZoomDownloaderApp` は、ここの `DApp` と同じ形の和型で状態を持ち、
+  `dstep` のとおりに遷移する（Rust の GUI の状態の、仕様に当たる）。
+- 外から読む項目（`AppState.App`・`AppState.Env`）への対応は `flat`。出来事が起こり得る条件は `AppState.enabled`。
+- 照合用の表（`vectors/app_trace.tsv`）は、`AppTrace.lean` が `dstep`・`flat`・`enabled` から作る。
 
-1. 設計の型のどの値も、現状モデルに写す（`flat`）と、`Findings.lean` で破れていた性質を満たす。
-   証明は到達可能性によらない（型の作りから従う）。
-2. 現状の実装と設計の遷移は、列挙した場合（`differs`）を除いて一致する（`step_agrees`）。
-   列挙した場合には、実際に食い違う（`step_differs`）。つまり `differs` は過不足がない（`step_agrees_iff`）。
-   `differs` の各場合が、現状の実装に固有の振る舞いで、設計が直している箇所に当たる。
+対象（Rust）:
+- `src/gui/mod.rs` の `ZoomDownloaderApp`（状態の型）
+- `src/gui/state.rs` の `apply_message`（メッセージによる遷移。ダウンロードの終了とエラーの処理を含む）と
+  `on_credentials_edited`
+- `src/gui/actions.rs` の `start_authentication` / `complete_authentication` / `sign_out` / `restore_session` /
+  `fetch_recordings` / `start_download` / `pause_download` / `resume_download` / `cancel_download` /
+  `retry_last_operation`
+- `src/gui/config_io.rs` の `load_config_from`
 
-設計の要点:
+状態の型（矛盾した組合せを、値として書けない）:
 - ダウンロードの状態は 1 つの和型（`DownloadPhase`）。3 つの bool と制御のハンドルは、そこから決まる。
 - 認証の状態も 1 つの和型（`AuthPhase`）。「認証中かつ認証済み」は書けない。
 - 画面は認証の状態で添字づけた型（`ScreenD`）。録画リストの画面は、認証済みのときにしか作れない。
-  エラーの内容とリトライは、エラー画面の値が持つ。
-- `config_loaded` は持たない（資格情報が揃っているかどうかから決まる）。
-- エラーは、どの操作のエラーかで扱いを分ける（ダウンロードを終わらせるのは、ダウンロードのエラーだけ）。
-- 認証 URL の生成と検索は、同時に 1 つまで（数ではなく、あるかないかで持つ）。
+  リトライできる操作は、エラー画面の値が持つ。
+- 「設定を読み込んだか」は持たない（「認証」タブを出すかどうかは、資格情報が揃っているかどうかで決まる）。
+- 認証 URL の生成・認可コードの交換・検索は、動いているかどうかの印で持つ（それぞれ同時に 1 つまで）。
+  ダウンロードも同時に 1 つまで（`DownloadPhase` は 1 つ）。印は、ボタンの有効・無効と、関数の入口の確認に使う。
+  保存済みセッションの復元だけは、同時にいくつでも動く（数で持つ）。
 
-この設計に合わせて Rust を作り替えることは、この作業の範囲外。
+遷移の要点:
+- 処理中の印は、その処理の結果の出来事でだけ下りる。
+- エラーは、どの操作のエラーかで扱いを分ける（ダウンロードを終わらせるのはダウンロードのエラーだけ、
+  検索中を解くのは検索のエラーだけ）。
+- 認証 URL が届いても、認証済み・コード待ちなら、認証の状態を変えない。
+- 録画リストの画面へ行く遷移は、認証済みでなければ認証画面にする。
+
+定理の構成:
+1. 型の作りから従う性質（`flat d` について。到達可能性によらない）
+2. 遷移（`dstep`）そのものの性質
+3. 到達可能な状態（起動直後から、起こり得る出来事だけで到達できる状態）についての性質
+4. 以前の実装で反例になっていた操作の列での確認
 -/
 
 import ZvmSpec.AppState
 
 namespace ZvmSpec.AppDesign
 
-open ZvmSpec.Control (ControlState)
+open ZvmSpec.Control (ControlState applyOp)
 open ZvmSpec.AppState
 
 /-! ## 部品の型 -/
@@ -59,18 +77,6 @@ def control : DownloadPhase → Option ControlState
   | .running => some .running
   | .paused => some .paused
   | .cancelling => some .cancelled
-
-def pause : DownloadPhase → DownloadPhase
-  | .running => .paused
-  | p => p
-
-def resume : DownloadPhase → DownloadPhase
-  | .paused => .running
-  | p => p
-
-def cancel : DownloadPhase → DownloadPhase
-  | .idle => .idle
-  | _ => .cancelling
 
 end DownloadPhase
 
@@ -145,44 +151,60 @@ def recordingsOrAuth : (a : AuthPhase) → ScreenD a
 
 end ScreenD
 
-/-- 設計でのアプリの状態 -/
+/-! ## 状態 -/
+
+/-- アプリの状態 -/
 structure DApp where
   auth : AuthPhase
   screen : ScreenD auth
   credsFilled : Bool
   download : DownloadPhase
-  /-- 検索中か（検索の処理が動いていることと同じ） -/
+  /-- 認証 URL の生成が動いている -/
+  authUrlRequested : Bool
+  /-- 認可コードの交換が動いている -/
+  exchanging : Bool
+  /-- 検索が動いている -/
   searching : Bool
   recordings : Bool
   hasSelection : Bool
   hasDownloadLog : Bool
 
-/-- 設計でのバックグラウンドの処理 -/
-structure DEnv where
-  /-- 認証 URL の生成が動いているか（同時に 1 つまで） -/
-  authUrlRequest : Bool
-  pendingExchange : Nat
-  pendingRestore : Nat
-
+/-- アプリと、アプリが数えていないバックグラウンドの処理 -/
 structure DSys where
   app : DApp
-  env : DEnv
+  /-- 保存済みセッションの復元（結果がまだ処理されていないものの数。単一実行ではない） -/
+  pendingRestore : Nat
+
+/-- 起動直後のアプリ -/
+def DApp.init : DApp where
+  auth := .signedOut false false
+  screen := .config
+  credsFilled := false
+  download := .idle
+  authUrlRequested := false
+  exchanging := false
+  searching := false
+  recordings := false
+  hasSelection := false
+  hasDownloadLog := false
+
+/-- 起動直後 -/
+def DSys.init : DSys := { app := DApp.init, pendingRestore := 0 }
 
 /-- 認証の状態を変える（画面は移し替える） -/
-def DApp.setAuth (d : DApp) (b : AuthPhase) : DApp :=
-  { d with auth := b, screen := d.screen.cast b }
+def DApp.setAuth (a : DApp) (b : AuthPhase) : DApp :=
+  { a with auth := b, screen := a.screen.cast b }
 
 /-- 画面だけを変える -/
-def DApp.setScreen (d : DApp) (s : ScreenD d.auth) : DApp := { d with screen := s }
+def DApp.setScreen (a : DApp) (s : ScreenD a.auth) : DApp := { a with screen := s }
 
-/-! ## 現状モデルへの写像 -/
+/-! ## 外から読む項目への写像 -/
 
-/-- 設計の状態を、現状モデルの状態に写す -/
+/-- 状態を、外から読む項目（`AppState.Sys`）に写す -/
 def flat (d : DSys) : Sys where
   app :=
     { screen := d.app.screen.toScreen
       credsFilled := d.app.credsFilled
-      configLoaded := d.app.credsFilled
       authUrl := d.app.auth.authUrl
       hasAuthCode := d.app.auth.hasAuthCode
       isAuthenticating := d.app.auth.isAuthenticating
@@ -192,46 +214,80 @@ def flat (d : DSys) : Sys where
       isCancelling := d.app.download.isCancelling
       control := d.app.download.control
       authSession := d.app.auth.authSession
+      authUrlRequested := d.app.authUrlRequested
+      exchanging := d.app.exchanging
       recordings := d.app.recordings
       hasSelection := d.app.hasSelection
       hasDownloadLog := d.app.hasDownloadLog
-      errorRetry := d.app.screen.retry
-      hasErrorMessage := d.app.screen.toScreen == .error }
+      errorRetry := d.app.screen.retry }
   env :=
-    { pendingAuthUrl := if d.env.authUrlRequest then 1 else 0
-      pendingExchange := d.env.pendingExchange
+    -- 復元のほかは、アプリの印から決まる（アプリが知らない処理は動いていない）
+    { pendingAuthUrl := if d.app.authUrlRequested then 1 else 0
+      pendingExchange := if d.app.exchanging then 1 else 0
       pendingSearch := if d.app.searching then 1 else 0
-      pendingRestore := d.env.pendingRestore
-      orphans := 0 }
+      pendingRestore := d.pendingRestore
+      pendingDownload := if d.app.download.isDownloading then 1 else 0 }
 
-/-! ## 型の作りから従う性質（到達可能性によらない） -/
-
-/-- 放置されたダウンロードのバッチはない -/
-theorem flat_noOrphan (d : DSys) : NoOrphan (flat d) := rfl
-
-/-- 同時に動くダウンロードのバッチは 1 つまで -/
-theorem flat_singleBatch (d : DSys) : SingleBatch (flat d) := by
-  cases h : d.app.download.control.isSome <;> simp [SingleBatch, Sys.inFlight, flat, h]
+/-! ## 1. 型の作りから従う性質（到達可能性によらない） -/
 
 /-- 認証中と認証済みは同時に成り立たない -/
-theorem flat_authExclusive (d : DSys) : AuthExclusive (flat d) := by
-  obtain ⟨⟨auth, _, _, _, _, _, _, _⟩, _⟩ := d
-  cases auth <;> simp [AuthExclusive, flat, AuthPhase.isAuthenticating, AuthPhase.authSession]
-
-/-- `config_loaded` は資格情報が揃っていることと一致する -/
-theorem flat_configLoaded (d : DSys) : ConfigLoadedMeansFilled (flat d) := rfl
+theorem flat_authExclusive (d : DSys) :
+    ¬ ((flat d).app.isAuthenticating = true ∧ (flat d).app.authSession = true) := by
+  obtain ⟨⟨auth, _, _, _, _, _, _, _, _, _⟩, _⟩ := d
+  cases auth <;> simp [flat, AuthPhase.isAuthenticating, AuthPhase.authSession]
 
 /-- 録画リストの画面は、認証済みのときだけ -/
-theorem flat_recordingsNeedsSession (d : DSys) : RecordingsNeedsSession (flat d) := by
-  obtain ⟨⟨auth, screen, _, _, _, _, _, _⟩, _⟩ := d
-  cases screen <;> simp [RecordingsNeedsSession, flat, ScreenD.toScreen, AuthPhase.authSession]
+theorem flat_recordingsNeedsSession (d : DSys) :
+    (flat d).app.screen = .recordings → (flat d).app.authSession = true := by
+  obtain ⟨⟨auth, screen, _, _, _, _, _, _, _, _⟩, _⟩ := d
+  cases screen <;> simp [flat, ScreenD.toScreen, AuthPhase.authSession]
 
-/-- 認証 URL の生成は、同時に 1 つまで -/
-theorem flat_singleAuthUrlRequest (d : DSys) : SingleAuthUrlRequest (flat d) := by
-  simp only [SingleAuthUrlRequest, flat]
+/-- 「認証」タブが出る ⇔ 資格情報が揃っている -/
+theorem flat_authTab_iff_credsFilled (d : DSys) :
+    enabled (flat d) (.clickTab .auth) = true ↔ d.app.credsFilled = true :=
+  Iff.rfl
+
+/--
+見失ったダウンロードのバッチはない:
+ダウンロードのバッチが動いている ⇔ アプリが制御のハンドルを持っている ⇔ ダウンロード中である
+-/
+theorem flat_noOrphan (d : DSys) :
+    (0 < (flat d).env.pendingDownload ↔ (flat d).app.control.isSome = true) ∧
+    ((flat d).app.control.isSome = true ↔ (flat d).app.isDownloading = true) := by
+  obtain ⟨⟨_, _, _, download, _, _, _, _, _, _⟩, _⟩ := d
+  cases download <;> simp [flat, DownloadPhase.isDownloading, DownloadPhase.control]
+
+/-- 同時に動くダウンロードのバッチは 1 つまで -/
+theorem flat_singleBatch (d : DSys) : (flat d).env.pendingDownload ≤ 1 := by
+  simp only [flat]
   split <;> omega
 
-/-- 現状モデルの不変条件のうち、フラグどうしの関係は、設計のどの値でも成り立つ -/
+/-- 認証 URL の生成は、同時に 1 つまで -/
+theorem flat_singleAuthUrlRequest (d : DSys) : (flat d).env.pendingAuthUrl ≤ 1 := by
+  simp only [flat]
+  split <;> omega
+
+/-- 認可コードの交換は、同時に 1 つまで -/
+theorem flat_singleExchange (d : DSys) : (flat d).env.pendingExchange ≤ 1 := by
+  simp only [flat]
+  split <;> omega
+
+/-- 検索は、同時に 1 つまで -/
+theorem flat_singleSearch (d : DSys) : (flat d).env.pendingSearch ≤ 1 := by
+  simp only [flat]
+  split <;> omega
+
+/-- 処理が動いている ⇔ アプリの印が立っている（アプリが知らないまま動いている処理はない） -/
+theorem flat_pending_iff_flag (d : DSys) :
+    (0 < (flat d).env.pendingAuthUrl ↔ (flat d).app.authUrlRequested = true) ∧
+    (0 < (flat d).env.pendingExchange ↔ (flat d).app.exchanging = true) ∧
+    (0 < (flat d).env.pendingSearch ↔ (flat d).app.isSearching = true) ∧
+    (0 < (flat d).env.pendingDownload ↔ (flat d).app.isDownloading = true) := by
+  obtain ⟨⟨_, _, _, download, req, exch, sr, _, _, _⟩, _⟩ := d
+  cases download <;> cases req <;> cases exch <;> cases sr <;>
+    simp [flat, DownloadPhase.isDownloading]
+
+/-- フラグどうしの関係は、どの状態でも成り立つ -/
 theorem flat_flags_consistent (d : DSys) :
     let s := flat d
     (s.app.isPaused = true → s.app.isDownloading = true) ∧
@@ -240,16 +296,28 @@ theorem flat_flags_consistent (d : DSys) :
     (s.app.isDownloading = true ↔ s.app.control.isSome = true) ∧
     (∀ c, s.app.control = some c → c = expectedControl s.app) ∧
     (s.app.isAuthenticating = true → s.app.authUrl = true) ∧
-    (s.app.isSearching = true → 0 < s.env.pendingSearch) ∧
-    (s.app.screen = .error → s.app.hasErrorMessage = true) := by
-  obtain ⟨⟨auth, screen, _, download, searching, _, _, _⟩, _⟩ := d
+    (s.app.isSearching = true → 0 < s.env.pendingSearch) := by
+  obtain ⟨⟨auth, screen, _, download, _, _, searching, _, _, _⟩, _⟩ := d
   cases auth <;> cases download <;> cases searching <;>
     simp [flat, DownloadPhase.isDownloading, DownloadPhase.isPaused, DownloadPhase.isCancelling,
       DownloadPhase.control, AuthPhase.isAuthenticating, AuthPhase.authUrl, expectedControl]
 
 /--
+使われない値は持たない:
+認証済みなら、認証 URL と認可コードはない。エラー画面でなければ、リトライの操作はない。
+-/
+theorem flat_unused_values_absent (d : DSys) :
+    ((flat d).app.authSession = true →
+      (flat d).app.authUrl = false ∧ (flat d).app.hasAuthCode = false) ∧
+    ((flat d).app.screen ≠ .error → (flat d).app.errorRetry = none) := by
+  obtain ⟨⟨auth, screen, _, _, _, _, _, _, _, _⟩, _⟩ := d
+  cases auth <;> cases screen <;>
+    simp [flat, AuthPhase.authSession, AuthPhase.authUrl, AuthPhase.hasAuthCode, ScreenD.toScreen,
+      ScreenD.retry]
+
+/--
 ダウンロードの 3 つの bool と制御のハンドルの組合せ（2 × 2 × 2 × 4 = 32 通り）のうち、
-設計の型が表すのは 4 通りだけで、それは現状モデルの不変条件を満たす組合せとちょうど一致する。
+型が表すのは 4 通りだけで、それはフラグどうしの関係を満たす組合せとちょうど一致する。
 -/
 theorem downloadPhase_exact (dl paused cancelling : Bool) (control : Option ControlState) :
     (∃ p : DownloadPhase,
@@ -280,12 +348,47 @@ theorem downloadPhase_exact (dl paused cancelling : Bool) (control : Option Cont
         | exact ⟨.cancelling, by decide⟩
         | (exfalso; revert h1 h2 h3 h4 h5'; decide)
 
-/-! ## 設計での遷移 -/
+/--
+外から読む項目は、状態を過不足なく決める（`flat` は単射）。
+照合テストが項目をすべて比べることは、状態そのものを比べることと同じ。
+-/
+theorem flat_injective (d₁ d₂ : DSys) (h : flat d₁ = flat d₂) : d₁ = d₂ := by
+  obtain ⟨⟨auth₁, screen₁, cf₁, dl₁, req₁, exch₁, sr₁, rec₁, sel₁, hl₁⟩, pr₁⟩ := d₁
+  obtain ⟨⟨auth₂, screen₂, cf₂, dl₂, req₂, exch₂, sr₂, rec₂, sel₂, hl₂⟩, pr₂⟩ := d₂
+  simp only [flat, Sys.mk.injEq, App.mk.injEq, Env.mk.injEq] at h
+  obtain ⟨⟨hscreen, hcf, hurl, hcode, hauthing, -, hsr, -, -, hctl, hses, hreq, hexch, hrec, hsel,
+    hhl, hretry⟩, -, -, -, hpr, -⟩ := h
+  have hauth : auth₁ = auth₂ := by
+    cases auth₁ <;> cases auth₂ <;>
+      simp_all [AuthPhase.authUrl, AuthPhase.hasAuthCode, AuthPhase.isAuthenticating,
+        AuthPhase.authSession]
+  subst hauth
+  have hscr : screen₁ = screen₂ := by
+    cases screen₁ <;> cases screen₂ <;> simp_all [ScreenD.toScreen, ScreenD.retry]
+  have hdl : dl₁ = dl₂ := by
+    cases dl₁ <;> cases dl₂ <;> simp_all [DownloadPhase.control]
+  subst hscr hdl hcf hsr hreq hexch hrec hsel hhl hpr
+  rfl
 
-/-- 設計でのエラーの処理。どの操作のエラーかで扱いを分ける -/
+/-! ## 遷移 -/
+
+/-- 認証 URL の生成を始める（同時に 1 つまで。動いていれば、何も変わらない） -/
+def DApp.requestAuthUrl (a : DApp) : DApp := { a with authUrlRequested := true }
+
+/--
+認可コードの交換を始める（同時に 1 つまで。動いていれば、何も変わらない）。
+始めるのは、コード待ちで、認可コードが入っているときだけ。
+-/
+def DApp.startExchange (a : DApp) : DApp :=
+  match a.auth with
+  | .awaitingCode true => { a with exchanging := true }
+  | _ => a
+
+/-- エラーの処理。どの操作のエラーかで扱いを分ける。認証 URL の生成と交換の印は、呼び出す側が下ろす -/
 def onError (d : DSys) (source : Retry) : DSys :=
   let auth' : AuthPhase :=
     match d.app.auth with
+    -- コード待ちは解く（認証 URL と認可コードは残す）
     | .awaitingCode code => .signedOut true code
     | a => a
   { d with
@@ -295,13 +398,15 @@ def onError (d : DSys) (source : Retry) : DSys :=
         credsFilled := d.app.credsFilled
         -- ダウンロードを終わらせるのは、ダウンロードのエラーだけ
         download := if source = .download then .idle else d.app.download
-        -- 検索中を解除するのは、検索のエラーだけ
+        authUrlRequested := d.app.authUrlRequested
+        exchanging := d.app.exchanging
+        -- 検索中を解くのは、検索のエラーだけ
         searching := if source = .fetchRecordings then false else d.app.searching
         recordings := d.app.recordings
         hasSelection := d.app.hasSelection
         hasDownloadLog := d.app.hasDownloadLog } }
 
-/-- 検索を始める（認証済みで、検索中でないときだけ） -/
+/-- 検索を始める（日付が妥当で、認証済みで、検索中でないときだけ） -/
 def fetchRecordingsD (d : DSys) (datesOk : Bool) : DSys :=
   if datesOk && d.app.auth.authSession && !d.app.searching then
     { d with app := { d.app with searching := true } }
@@ -316,6 +421,8 @@ def startDownloadD (d : DSys) : DSys :=
           screen := .progress
           credsFilled := d.app.credsFilled
           download := .running
+          authUrlRequested := d.app.authUrlRequested
+          exchanging := d.app.exchanging
           searching := d.app.searching
           recordings := d.app.recordings
           hasSelection := d.app.hasSelection
@@ -333,36 +440,30 @@ def finishBatch (d : DSys) : DSys :=
           | s => s
         credsFilled := d.app.credsFilled
         download := .idle
+        authUrlRequested := d.app.authUrlRequested
+        exchanging := d.app.exchanging
         searching := d.app.searching
         recordings := d.app.recordings
         hasSelection := d.app.hasSelection
         hasDownloadLog := true } }
 
-/-- 認証 URL の生成を始める（動いていなければ） -/
-def requestAuthUrl (d : DSys) : DSys := { d with env := { d.env with authUrlRequest := true } }
-
 /-- エラー画面の「リトライ」 -/
 def retryD (d : DSys) (datesOk : Bool) : DSys :=
   match d.app.screen.retry with
   | none => d
-  | some .generateAuthUrl => requestAuthUrl { d with app := d.app.setScreen .auth }
+  | some .generateAuthUrl => { d with app := (d.app.setScreen .auth).requestAuthUrl }
   | some .exchangeToken =>
     match d.app.auth with
+    -- 認証 URL が残っていれば、コード待ちに戻して、入力済みの認可コードで交換をやり直す
     | .signedOut true code =>
-      let d1 : DSys := { d with app := (d.app.setScreen .auth).setAuth (.awaitingCode code) }
-      if code then { d1 with env := { d1.env with pendingExchange := d1.env.pendingExchange + 1 } }
-      else d1
-    | .awaitingCode code =>
-      let d1 : DSys := { d with app := d.app.setScreen .auth }
-      if code then { d1 with env := { d1.env with pendingExchange := d1.env.pendingExchange + 1 } }
-      else d1
-    | _ => { d with app := d.app.setScreen .auth }
+      { d with app := ((d.app.setScreen .auth).setAuth (.awaitingCode code)).startExchange }
+    | _ => { d with app := (d.app.setScreen .auth).startExchange }
   | some .fetchRecordings =>
     fetchRecordingsD { d with app := d.app.setScreen (ScreenD.recordingsOrAuth d.app.auth) } datesOk
   | some .download =>
     startDownloadD { d with app := d.app.setScreen (ScreenD.recordingsOrAuth d.app.auth) }
 
-/-- 設計での遷移 -/
+/-- 出来事 1 つによる遷移 -/
 def dstep (d : DSys) : Event → DSys
   | .clickTab .config => { d with app := d.app.setScreen .config }
   | .clickTab .auth => { d with app := d.app.setScreen .auth }
@@ -374,16 +475,15 @@ def dstep (d : DSys) : Event → DSys
   | .loadConfig filled =>
     let d1 : DSys := { d with app := { d.app with credsFilled := filled } }
     match d.app.auth with
-    | .signedOut _ _ =>
-      if filled then { d1 with env := { d1.env with pendingRestore := d1.env.pendingRestore + 1 } }
-      else d1
+    -- 未認証で、資格情報が揃っているときだけ、保存済みセッションの復元を 1 つ起動する
+    | .signedOut _ _ => if filled then { d1 with pendingRestore := d1.pendingRestore + 1 } else d1
     | _ => d1
-  | .startAuth => requestAuthUrl d
+  | .startAuth => { d with app := d.app.requestAuthUrl }
   | .editAuthCode nonEmpty =>
     match d.app.auth with
     | .awaitingCode _ => { d with app := d.app.setAuth (.awaitingCode nonEmpty) }
     | _ => d
-  | .completeAuth => { d with env := { d.env with pendingExchange := d.env.pendingExchange + 1 } }
+  | .completeAuth => { d with app := d.app.startExchange }
   | .signOut => { d with app := d.app.setAuth (.signedOut false false) }
   | .search datesOk => fetchRecordingsD d datesOk
   | .setSelection nonEmpty => { d with app := { d.app with hasSelection := nonEmpty } }
@@ -403,737 +503,620 @@ def dstep (d : DSys) : Event → DSys
   | .retry datesOk => retryD d datesOk
   | .backToConfig => { d with app := d.app.setScreen .config }
   | .authUrlGenerated =>
-    let d1 : DSys := { d with env := { d.env with authUrlRequest := false } }
+    let app : DApp := { d.app with authUrlRequested := false }
     match d.app.auth with
-    | .signedOut _ code => { d1 with app := d1.app.setAuth (.awaitingCode code) }
-    -- 認証済みなら、届いた URL は使わない
-    | _ => d1
+    | .signedOut _ code => { d with app := app.setAuth (.awaitingCode code) }
+    -- 認証済みなら、届いた URL は使わない。コード待ちなら、認証の状態は変わらない
+    -- （URL の中身はモデルにない。実装は、表示中の URL を届いたものに置き換える）
+    | _ => { d with app := app }
   | .authUrlFailed =>
-    onError { d with env := { d.env with authUrlRequest := false } } .generateAuthUrl
+    onError { d with app := { d.app with authUrlRequested := false } } .generateAuthUrl
   | .authComplete =>
-    let d1 : DSys := { d with env := { d.env with pendingExchange := d.env.pendingExchange - 1 } }
-    { d1 with app := (d1.app.setAuth .signedIn).setScreen .recordings }
-  | .exchangeFailed =>
-    onError { d with env := { d.env with pendingExchange := d.env.pendingExchange - 1 } }
-      .exchangeToken
+    let app : DApp := { d.app with exchanging := false }
+    { d with app := (app.setAuth .signedIn).setScreen .recordings }
+  | .exchangeFailed => onError { d with app := { d.app with exchanging := false } } .exchangeToken
   | .sessionRestored =>
-    let d1 : DSys := { d with env := { d.env with pendingRestore := d.env.pendingRestore - 1 } }
+    let d1 : DSys := { d with pendingRestore := d.pendingRestore - 1 }
     match d.app.auth with
     | .signedOut _ _ => { d1 with app := d1.app.setAuth .signedIn }
     | _ => d1
-  | .restoreNothing => { d with env := { d.env with pendingRestore := d.env.pendingRestore - 1 } }
+  | .restoreNothing => { d with pendingRestore := d.pendingRestore - 1 }
   | .recordingsLoaded => { d with app := { d.app with recordings := true, searching := false } }
   | .searchFailed => onError d .fetchRecordings
   | .downloadProgress => { d with app := { d.app with hasDownloadLog := true } }
-  | .downloadComplete _ => finishBatch d
-  | .downloadCancelled _ => finishBatch d
-  | .downloadFailed _ => onError d .download
+  | .downloadComplete => finishBatch d
+  | .downloadCancelled => finishBatch d
+  | .downloadFailed => onError d .download
 
-/-! ## 現状の実装との対応 -/
+/-! ## 到達可能な状態 -/
 
-/--
-現状モデルの状態から、表示にも動作にも使われない値を消す。
-- 認証済みのときの認証 URL と認可コード（認証済みの間は使われない）
-- エラー画面でないときのリトライ（エラー画面に入るたびに設定し直される）
-- エラーの内容の有無（エラー画面でだけ意味を持つ）
--/
-def norm (s : Sys) : Sys :=
-  { s with
-    app :=
-      { s.app with
-        authUrl := if s.app.authSession then false else s.app.authUrl
-        hasAuthCode := if s.app.authSession then false else s.app.hasAuthCode
-        errorRetry := if s.app.screen = .error then s.app.errorRetry else none
-        hasErrorMessage := s.app.screen == .error } }
+/-- 出来事の列を、起こり得るものだけ順に適用する（起こり得ない出来事があれば `none`） -/
+def runFrom (d : DSys) : List Event → Option DSys
+  | [] => some d
+  | e :: rest => if enabled (flat d) e then runFrom (dstep d e) rest else none
 
-/--
-現状の実装と設計で、遷移の結果が異なる場合。
-それぞれが、現状の実装に固有の振る舞い（設計が直している箇所）に当たる。
--/
-def differs (d : DSys) : Event → Bool
-  -- 資格情報が揃っていない設定を読み込む（現状は `config_loaded = true` にする）
-  | .loadConfig filled => !filled
-  -- 認証 URL の生成中に、もう一度「認証開始」（現状は 2 つ目を起動する）
-  | .startAuth => d.env.authUrlRequest
-  -- 認証済みのときに認証 URL が届く（現状は認証中にする）
-  | .authUrlGenerated => d.app.auth.authSession
-  -- ダウンロード中・検索中に、別の操作のエラーが届く（現状はどちらも解除する）
-  | .authUrlFailed => d.app.download.isDownloading || d.app.searching
-  | .exchangeFailed => d.app.download.isDownloading || d.app.searching
-  | .searchFailed => d.app.download.isDownloading
-  | .downloadFailed _ => d.app.searching
-  -- 認証していないときに、進捗画面でダウンロードが終わる（現状は録画リストの画面にする）
-  | .downloadComplete _ => d.app.screen.toScreen == .progress && !d.app.auth.authSession
-  | .downloadCancelled _ => d.app.screen.toScreen == .progress && !d.app.auth.authSession
-  | .retry datesOk =>
-    match d.app.screen.retry with
-    -- 認証 URL の生成中のリトライ（現状は 2 つ目を起動する）
-    | some .generateAuthUrl => d.env.authUrlRequest
-    -- 認証していないときのリトライ（現状は録画リストの画面にする）。検索中の検索のリトライ（現状は 2 つ目を起動する）
-    | some .fetchRecordings => !d.app.auth.authSession || (datesOk && d.app.searching)
-    | some .download => !d.app.auth.authSession
-    | _ => false
-  | _ => false
+/-- 起動直後から出来事の列を適用する -/
+def run (events : List Event) : Option DSys := runFrom DSys.init events
 
-/-- 定義を展開して単純化する（対応の証明用） -/
-local macro "agree_simp" : tactic => `(tactic|
-  (simp_all [step, dstep, enabled, differs, flat, norm, onError, fetchRecordingsD, startDownloadD,
-      finishBatch, requestAuthUrl, retryD, DApp.setAuth, DApp.setScreen, ScreenD.cast,
-      ScreenD.recordingsOrAuth, ScreenD.toScreen, ScreenD.retry, DownloadPhase.isDownloading,
-      DownloadPhase.isPaused, DownloadPhase.isCancelling, DownloadPhase.control,
-      AuthPhase.authSession, AuthPhase.isAuthenticating, AuthPhase.authUrl, AuthPhase.hasAuthCode,
-      App.finishDownload, App.onError, App.errorDropsHandle, startAuthentication,
-      completeAuthentication, restoreSession, fetchRecordings, startDownload, App.pause,
-      App.resume, App.cancel, retryLastOperation, orphansAfterBatchEnd,
-      ZvmSpec.Control.applyOp]))
+/-- 到達可能な状態: 起動直後から、起こり得る出来事だけで到達できる状態 -/
+inductive Reachable : DSys → Prop where
+  | init : Reachable DSys.init
+  | step {d : DSys} (e : Event) :
+    Reachable d → enabled (flat d) e = true → Reachable (dstep d e)
 
-/-- 単純化して閉じる（閉じなければ失敗する） -/
-local macro "agree_close" : tactic => `(tactic|
-  first
-  | done
-  | (agree_simp; done)
-  | (agree_simp; omega)
-  | (agree_simp; grind))
+/-- 到達可能な状態から `runFrom` で進んだ先も到達可能 -/
+theorem reachable_of_runFrom (events : List Event) (d t : DSys) (hd : Reachable d)
+    (h : runFrom d events = some t) : Reachable t := by
+  induction events generalizing d with
+  | nil =>
+    simp only [runFrom, Option.some.injEq] at h
+    exact h ▸ hd
+  | cons e rest ih =>
+    simp only [runFrom] at h
+    split at h
+    · rename_i he
+      exact ih (dstep d e) (Reachable.step e hd he) h
+    · exact absurd h (by simp)
 
-/-! 出来事ごとの対応（`step_agrees` の部品。証明が大きくなりすぎないよう、出来事ごとに分ける） -/
+/-- `run` が返す状態は到達可能 -/
+theorem reachable_of_run (events : List Event) (d : DSys) (h : run events = some d) :
+    Reachable d :=
+  reachable_of_runFrom events DSys.init d Reachable.init h
 
-set_option maxHeartbeats 4000000
+/-! ## 2. 遷移（`dstep`）そのものの性質 -/
 
-theorem agree_clickTab_config (d : DSys) (he : enabled (flat d) (.clickTab .config) = true)
-    (hd : differs d (.clickTab .config) = false) :
-    norm (step (flat d) (.clickTab .config)) = flat (dstep d (.clickTab .config)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+/-! ### 証明用の道具 -/
 
-theorem agree_clickTab_auth (d : DSys) (he : enabled (flat d) (.clickTab .auth) = true)
-    (hd : differs d (.clickTab .auth) = false) :
-    norm (step (flat d) (.clickTab .auth)) = flat (dstep d (.clickTab .auth)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_clickTab_recordings (d : DSys) (he : enabled (flat d) (.clickTab .recordings) = true)
-    (hd : differs d (.clickTab .recordings) = false) :
-    norm (step (flat d) (.clickTab .recordings)) = flat (dstep d (.clickTab .recordings)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_clickTab_progress (d : DSys) (he : enabled (flat d) (.clickTab .progress) = true)
-    (hd : differs d (.clickTab .progress) = false) :
-    norm (step (flat d) (.clickTab .progress)) = flat (dstep d (.clickTab .progress)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_clickTab_error (d : DSys) (he : enabled (flat d) (.clickTab .error) = true)
-    (hd : differs d (.clickTab .error) = false) :
-    norm (step (flat d) (.clickTab .error)) = flat (dstep d (.clickTab .error)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_startAuth (d : DSys) (he : enabled (flat d) (.startAuth) = true)
-    (hd : differs d (.startAuth) = false) :
-    norm (step (flat d) (.startAuth)) = flat (dstep d (.startAuth)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_completeAuth (d : DSys) (he : enabled (flat d) (.completeAuth) = true)
-    (hd : differs d (.completeAuth) = false) :
-    norm (step (flat d) (.completeAuth)) = flat (dstep d (.completeAuth)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_signOut (d : DSys) (he : enabled (flat d) (.signOut) = true)
-    (hd : differs d (.signOut) = false) :
-    norm (step (flat d) (.signOut)) = flat (dstep d (.signOut)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_startDownload (d : DSys) (he : enabled (flat d) (.startDownload) = true)
-    (hd : differs d (.startDownload) = false) :
-    norm (step (flat d) (.startDownload)) = flat (dstep d (.startDownload)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_pause (d : DSys) (he : enabled (flat d) (.pause) = true)
-    (hd : differs d (.pause) = false) :
-    norm (step (flat d) (.pause)) = flat (dstep d (.pause)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_resume (d : DSys) (he : enabled (flat d) (.resume) = true)
-    (hd : differs d (.resume) = false) :
-    norm (step (flat d) (.resume)) = flat (dstep d (.resume)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_cancel (d : DSys) (he : enabled (flat d) (.cancel) = true)
-    (hd : differs d (.cancel) = false) :
-    norm (step (flat d) (.cancel)) = flat (dstep d (.cancel)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_backToConfig (d : DSys) (he : enabled (flat d) (.backToConfig) = true)
-    (hd : differs d (.backToConfig) = false) :
-    norm (step (flat d) (.backToConfig)) = flat (dstep d (.backToConfig)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_authUrlGenerated (d : DSys) (he : enabled (flat d) (.authUrlGenerated) = true)
-    (hd : differs d (.authUrlGenerated) = false) :
-    norm (step (flat d) (.authUrlGenerated)) = flat (dstep d (.authUrlGenerated)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_authUrlFailed (d : DSys) (he : enabled (flat d) (.authUrlFailed) = true)
-    (hd : differs d (.authUrlFailed) = false) :
-    norm (step (flat d) (.authUrlFailed)) = flat (dstep d (.authUrlFailed)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_authComplete (d : DSys) (he : enabled (flat d) (.authComplete) = true)
-    (hd : differs d (.authComplete) = false) :
-    norm (step (flat d) (.authComplete)) = flat (dstep d (.authComplete)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_exchangeFailed (d : DSys) (he : enabled (flat d) (.exchangeFailed) = true)
-    (hd : differs d (.exchangeFailed) = false) :
-    norm (step (flat d) (.exchangeFailed)) = flat (dstep d (.exchangeFailed)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_sessionRestored (d : DSys) (he : enabled (flat d) (.sessionRestored) = true)
-    (hd : differs d (.sessionRestored) = false) :
-    norm (step (flat d) (.sessionRestored)) = flat (dstep d (.sessionRestored)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_restoreNothing (d : DSys) (he : enabled (flat d) (.restoreNothing) = true)
-    (hd : differs d (.restoreNothing) = false) :
-    norm (step (flat d) (.restoreNothing)) = flat (dstep d (.restoreNothing)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_recordingsLoaded (d : DSys) (he : enabled (flat d) (.recordingsLoaded) = true)
-    (hd : differs d (.recordingsLoaded) = false) :
-    norm (step (flat d) (.recordingsLoaded)) = flat (dstep d (.recordingsLoaded)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_searchFailed (d : DSys) (he : enabled (flat d) (.searchFailed) = true)
-    (hd : differs d (.searchFailed) = false) :
-    norm (step (flat d) (.searchFailed)) = flat (dstep d (.searchFailed)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_downloadProgress (d : DSys) (he : enabled (flat d) (.downloadProgress) = true)
-    (hd : differs d (.downloadProgress) = false) :
-    norm (step (flat d) (.downloadProgress)) = flat (dstep d (.downloadProgress)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_editCredentials_false (d : DSys) (he : enabled (flat d) (.editCredentials false) = true)
-    (hd : differs d (.editCredentials false) = false) :
-    norm (step (flat d) (.editCredentials false)) = flat (dstep d (.editCredentials false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_editCredentials_true (d : DSys) (he : enabled (flat d) (.editCredentials true) = true)
-    (hd : differs d (.editCredentials true) = false) :
-    norm (step (flat d) (.editCredentials true)) = flat (dstep d (.editCredentials true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_loadConfig_false (d : DSys) (he : enabled (flat d) (.loadConfig false) = true)
-    (hd : differs d (.loadConfig false) = false) :
-    norm (step (flat d) (.loadConfig false)) = flat (dstep d (.loadConfig false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_loadConfig_true (d : DSys) (he : enabled (flat d) (.loadConfig true) = true)
-    (hd : differs d (.loadConfig true) = false) :
-    norm (step (flat d) (.loadConfig true)) = flat (dstep d (.loadConfig true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_editAuthCode_false (d : DSys) (he : enabled (flat d) (.editAuthCode false) = true)
-    (hd : differs d (.editAuthCode false) = false) :
-    norm (step (flat d) (.editAuthCode false)) = flat (dstep d (.editAuthCode false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_editAuthCode_true (d : DSys) (he : enabled (flat d) (.editAuthCode true) = true)
-    (hd : differs d (.editAuthCode true) = false) :
-    norm (step (flat d) (.editAuthCode true)) = flat (dstep d (.editAuthCode true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_search_false (d : DSys) (he : enabled (flat d) (.search false) = true)
-    (hd : differs d (.search false) = false) :
-    norm (step (flat d) (.search false)) = flat (dstep d (.search false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_search_true (d : DSys) (he : enabled (flat d) (.search true) = true)
-    (hd : differs d (.search true) = false) :
-    norm (step (flat d) (.search true)) = flat (dstep d (.search true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_setSelection_false (d : DSys) (he : enabled (flat d) (.setSelection false) = true)
-    (hd : differs d (.setSelection false) = false) :
-    norm (step (flat d) (.setSelection false)) = flat (dstep d (.setSelection false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_setSelection_true (d : DSys) (he : enabled (flat d) (.setSelection true) = true)
-    (hd : differs d (.setSelection true) = false) :
-    norm (step (flat d) (.setSelection true)) = flat (dstep d (.setSelection true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_retry_false (d : DSys) (he : enabled (flat d) (.retry false) = true)
-    (hd : differs d (.retry false) = false) :
-    norm (step (flat d) (.retry false)) = flat (dstep d (.retry false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;>
-    (cases screen with
-      | error r =>
-        rcases r with _ | (_ | _ | _ | _) <;> cases dl <;> cases sr <;> cases req <;>
-          first
-          | agree_close
-          | (cases rec <;> agree_close)
-      | _ => simp [enabled, flat, ScreenD.toScreen] at he)
-
-theorem agree_retry_true (d : DSys) (he : enabled (flat d) (.retry true) = true)
-    (hd : differs d (.retry true) = false) :
-    norm (step (flat d) (.retry true)) = flat (dstep d (.retry true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;>
-    (cases screen with
-      | error r =>
-        rcases r with _ | (_ | _ | _ | _) <;> cases dl <;> cases sr <;> cases req <;>
-          first
-          | agree_close
-          | (cases rec <;> agree_close)
-      | _ => simp [enabled, flat, ScreenD.toScreen] at he)
-
-theorem agree_downloadComplete_false (d : DSys) (he : enabled (flat d) (.downloadComplete false) = true)
-    (hd : differs d (.downloadComplete false) = false) :
-    norm (step (flat d) (.downloadComplete false)) = flat (dstep d (.downloadComplete false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_downloadComplete_true (d : DSys) (he : enabled (flat d) (.downloadComplete true) = true)
-    (hd : differs d (.downloadComplete true) = false) :
-    norm (step (flat d) (.downloadComplete true)) = flat (dstep d (.downloadComplete true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_downloadCancelled_false (d : DSys) (he : enabled (flat d) (.downloadCancelled false) = true)
-    (hd : differs d (.downloadCancelled false) = false) :
-    norm (step (flat d) (.downloadCancelled false)) = flat (dstep d (.downloadCancelled false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_downloadCancelled_true (d : DSys) (he : enabled (flat d) (.downloadCancelled true) = true)
-    (hd : differs d (.downloadCancelled true) = false) :
-    norm (step (flat d) (.downloadCancelled true)) = flat (dstep d (.downloadCancelled true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_downloadFailed_false (d : DSys) (he : enabled (flat d) (.downloadFailed false) = true)
-    (hd : differs d (.downloadFailed false) = false) :
-    norm (step (flat d) (.downloadFailed false)) = flat (dstep d (.downloadFailed false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem agree_downloadFailed_true (d : DSys) (he : enabled (flat d) (.downloadFailed true) = true)
-    (hd : differs d (.downloadFailed true) = false) :
-    norm (step (flat d) (.downloadFailed true)) = flat (dstep d (.downloadFailed true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
+/-- 遷移の定義を展開する -/
+local macro "dstep_simp" : tactic => `(tactic|
+  simp_all [dstep, enabled, flat, onError, fetchRecordingsD, startDownloadD, finishBatch, retryD,
+    DApp.requestAuthUrl, DApp.startExchange, DApp.setAuth, DApp.setScreen, ScreenD.cast,
+    ScreenD.recordingsOrAuth, ScreenD.toScreen, ScreenD.retry, DownloadPhase.isDownloading,
+    DownloadPhase.isPaused, DownloadPhase.isCancelling, DownloadPhase.control,
+    AuthPhase.authSession, AuthPhase.isAuthenticating, AuthPhase.authUrl, AuthPhase.hasAuthCode,
+    Env.pending, Event.finishes])
 
 /--
-対応: 設計のどの状態からでも、起こり得る出来事について、`differs` の場合を除き、
-現状の実装の遷移（使われない値を消したもの）と設計の遷移は一致する。
+状態を必要なところまで場合分けして、`c` で閉じる（場合分けは、`c` で閉じなかったときだけ進める）。
+引数は、認証の状態、画面、ダウンロードの状態、検索中の印、録画リストの有無。
 -/
-theorem step_agrees (d : DSys) (e : Event) (he : enabled (flat d) e = true)
-    (hd : differs d e = false) : norm (step (flat d) e) = flat (dstep d e) := by
-  cases e <;> (try (rename_i p; cases p)) <;>
+local macro "split_state " a:ident s:ident dl:ident sr:ident rec:ident " => " c:tacticSeq : tactic =>
+  `(tactic|
     first
-    | exact agree_clickTab_config d he hd
-    | exact agree_clickTab_auth d he hd
-    | exact agree_clickTab_recordings d he hd
-    | exact agree_clickTab_progress d he hd
-    | exact agree_clickTab_error d he hd
-    | exact agree_startAuth d he hd
-    | exact agree_completeAuth d he hd
-    | exact agree_signOut d he hd
-    | exact agree_startDownload d he hd
-    | exact agree_pause d he hd
-    | exact agree_resume d he hd
-    | exact agree_cancel d he hd
-    | exact agree_backToConfig d he hd
-    | exact agree_authUrlGenerated d he hd
-    | exact agree_authUrlFailed d he hd
-    | exact agree_authComplete d he hd
-    | exact agree_exchangeFailed d he hd
-    | exact agree_sessionRestored d he hd
-    | exact agree_restoreNothing d he hd
-    | exact agree_recordingsLoaded d he hd
-    | exact agree_searchFailed d he hd
-    | exact agree_downloadProgress d he hd
-    | exact agree_editCredentials_false d he hd
-    | exact agree_editCredentials_true d he hd
-    | exact agree_loadConfig_false d he hd
-    | exact agree_loadConfig_true d he hd
-    | exact agree_editAuthCode_false d he hd
-    | exact agree_editAuthCode_true d he hd
-    | exact agree_search_false d he hd
-    | exact agree_search_true d he hd
-    | exact agree_setSelection_false d he hd
-    | exact agree_setSelection_true d he hd
-    | exact agree_retry_false d he hd
-    | exact agree_retry_true d he hd
-    | exact agree_downloadComplete_false d he hd
-    | exact agree_downloadComplete_true d he hd
-    | exact agree_downloadCancelled_false d he hd
-    | exact agree_downloadCancelled_true d he hd
-    | exact agree_downloadFailed_false d he hd
-    | exact agree_downloadFailed_true d he hd
-
-/-! `differs` の各場合に、実際に食い違うこと（出来事ごと。`step_differs` の部品） -/
-
-theorem differ_loadConfig_false (d : DSys) (he : enabled (flat d) (.loadConfig false) = true)
-    (hd : differs d (.loadConfig false) = true) :
-    norm (step (flat d) (.loadConfig false)) ≠ flat (dstep d (.loadConfig false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_startAuth (d : DSys) (he : enabled (flat d) (.startAuth) = true)
-    (hd : differs d (.startAuth) = true) :
-    norm (step (flat d) (.startAuth)) ≠ flat (dstep d (.startAuth)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_authUrlGenerated (d : DSys) (he : enabled (flat d) (.authUrlGenerated) = true)
-    (hd : differs d (.authUrlGenerated) = true) :
-    norm (step (flat d) (.authUrlGenerated)) ≠ flat (dstep d (.authUrlGenerated)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_authUrlFailed (d : DSys) (he : enabled (flat d) (.authUrlFailed) = true)
-    (hd : differs d (.authUrlFailed) = true) :
-    norm (step (flat d) (.authUrlFailed)) ≠ flat (dstep d (.authUrlFailed)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_exchangeFailed (d : DSys) (he : enabled (flat d) (.exchangeFailed) = true)
-    (hd : differs d (.exchangeFailed) = true) :
-    norm (step (flat d) (.exchangeFailed)) ≠ flat (dstep d (.exchangeFailed)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_searchFailed (d : DSys) (he : enabled (flat d) (.searchFailed) = true)
-    (hd : differs d (.searchFailed) = true) :
-    norm (step (flat d) (.searchFailed)) ≠ flat (dstep d (.searchFailed)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_downloadFailed_false (d : DSys) (he : enabled (flat d) (.downloadFailed false) = true)
-    (hd : differs d (.downloadFailed false) = true) :
-    norm (step (flat d) (.downloadFailed false)) ≠ flat (dstep d (.downloadFailed false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_downloadFailed_true (d : DSys) (he : enabled (flat d) (.downloadFailed true) = true)
-    (hd : differs d (.downloadFailed true) = true) :
-    norm (step (flat d) (.downloadFailed true)) ≠ flat (dstep d (.downloadFailed true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_downloadComplete_false (d : DSys) (he : enabled (flat d) (.downloadComplete false) = true)
-    (hd : differs d (.downloadComplete false) = true) :
-    norm (step (flat d) (.downloadComplete false)) ≠ flat (dstep d (.downloadComplete false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_downloadComplete_true (d : DSys) (he : enabled (flat d) (.downloadComplete true) = true)
-    (hd : differs d (.downloadComplete true) = true) :
-    norm (step (flat d) (.downloadComplete true)) ≠ flat (dstep d (.downloadComplete true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_downloadCancelled_false (d : DSys) (he : enabled (flat d) (.downloadCancelled false) = true)
-    (hd : differs d (.downloadCancelled false) = true) :
-    norm (step (flat d) (.downloadCancelled false)) ≠ flat (dstep d (.downloadCancelled false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_downloadCancelled_true (d : DSys) (he : enabled (flat d) (.downloadCancelled true) = true)
-    (hd : differs d (.downloadCancelled true) = true) :
-    norm (step (flat d) (.downloadCancelled true)) ≠ flat (dstep d (.downloadCancelled true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  cases auth <;> cases screen <;> cases dl <;>
-    first
-    | agree_close
-    | (cases sr <;> cases req <;> agree_close)
-    | (cases sr <;> cases req <;> cases rec <;> agree_close)
-
-theorem differ_retry_false (d : DSys) (he : enabled (flat d) (.retry false) = true)
-    (hd : differs d (.retry false) = true) :
-    norm (step (flat d) (.retry false)) ≠ flat (dstep d (.retry false)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;>
-    (cases screen with
-      | error r =>
-        rcases r with _ | (_ | _ | _ | _) <;> cases dl <;> cases sr <;> cases req <;>
-          first
-          | agree_close
-          | (cases rec <;> agree_close)
-      | _ => simp [enabled, flat, ScreenD.toScreen] at he)
-
-theorem differ_retry_true (d : DSys) (he : enabled (flat d) (.retry true) = true)
-    (hd : differs d (.retry true) = true) :
-    norm (step (flat d) (.retry true)) ≠ flat (dstep d (.retry true)) := by
-  obtain ⟨⟨auth, screen, cf, dl, sr, rec, sel, hl⟩, ⟨req, pe, pr⟩⟩ := d
-  rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;>
-    (cases screen with
-      | error r =>
-        rcases r with _ | (_ | _ | _ | _) <;> cases dl <;> cases sr <;> cases req <;>
-          first
-          | agree_close
-          | (cases rec <;> agree_close)
-      | _ => simp [enabled, flat, ScreenD.toScreen] at he)
+    | ($c)
+    | (rcases $a:ident with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;> cases $s:ident <;>
+        first
+        | ($c)
+        | (cases $dl:ident <;> cases $sr:ident <;> cases $rec:ident <;> ($c))))
 
 /--
-`differs` の場合、現状の実装の遷移（使われない値を消したもの）と設計の遷移は、実際に食い違う。
-つまり `differs` は、食い違う場合を過不足なく挙げている。
+「リトライ」の場合分け。エラー画面なら、リトライの操作と状態を場合分けして、`c` で閉じる。
+ほかの画面では何も変わらないので、そのまま `c` で閉じる。
+引数は `split_state` のものと、日付の検証の結果 `b`。
 -/
-theorem step_differs (d : DSys) (e : Event) (he : enabled (flat d) e = true)
-    (hd : differs d e = true) : norm (step (flat d) e) ≠ flat (dstep d e) := by
-  cases e <;> (try (rename_i p; cases p)) <;>
-    first
-    | exact differ_loadConfig_false d he hd
-    | exact differ_startAuth d he hd
-    | exact differ_authUrlGenerated d he hd
-    | exact differ_authUrlFailed d he hd
-    | exact differ_exchangeFailed d he hd
-    | exact differ_searchFailed d he hd
-    | exact differ_downloadFailed_false d he hd
-    | exact differ_downloadFailed_true d he hd
-    | exact differ_downloadComplete_false d he hd
-    | exact differ_downloadComplete_true d he hd
-    | exact differ_downloadCancelled_false d he hd
-    | exact differ_downloadCancelled_true d he hd
-    | exact differ_retry_false d he hd
-    | exact differ_retry_true d he hd
-    | simp [differs] at hd
+local macro "split_retry " a:ident s:ident dl:ident sr:ident rec:ident b:ident " => "
+    c:tacticSeq : tactic =>
+  `(tactic|
+    cases $s:ident with
+    | error r =>
+      rcases r with _ | (_ | _ | _ | _) <;> rcases $a:ident with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;>
+        first
+        | ($c)
+        | (cases $b:ident <;> cases $dl:ident <;> cases $sr:ident <;> cases $rec:ident <;> ($c))
+    | _ => ($c))
 
-/-- 対応（必要十分）: 起こり得る出来事について、現状の実装と設計の遷移が一致するのは、`differs` でないとき、かつそのときに限る -/
-theorem step_agrees_iff (d : DSys) (e : Event) (he : enabled (flat d) e = true) :
-    norm (step (flat d) e) = flat (dstep d e) ↔ differs d e = false := by
-  constructor
-  · intro h
-    cases hd : differs d e with
-    | false => rfl
-    | true => exact absurd h (step_differs d e he hd)
-  · exact step_agrees d e he
+/-- 印が変わっていないなら、「偽だった印が真になった」は起こらない -/
+local macro "flag_same" : tactic =>
+  `(tactic| (intro h0 h1; exact absurd (h0.symm.trans h1) Bool.false_ne_true))
+
+/-! ### エラーは、どの操作のものかで扱いを分ける -/
+
+/-- ダウンロードのエラーでなければ、ダウンロードの状態は変わらない -/
+theorem onError_download (d : DSys) (source : Retry) (h : source ≠ .download) :
+    (onError d source).app.download = d.app.download := by
+  simp [onError, h]
+
+/-- 検索のエラーでなければ、検索中の印は変わらない -/
+theorem onError_searching (d : DSys) (source : Retry) (h : source ≠ .fetchRecordings) :
+    (onError d source).app.searching = d.app.searching := by
+  simp [onError, h]
+
+/-- 認証 URL の生成・認可コードの交換・検索の失敗は、ダウンロードの状態を変えない -/
+theorem other_errors_keep_download (d : DSys) :
+    (dstep d .authUrlFailed).app.download = d.app.download ∧
+    (dstep d .exchangeFailed).app.download = d.app.download ∧
+    (dstep d .searchFailed).app.download = d.app.download :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- 認証 URL の生成・認可コードの交換・ダウンロードの失敗は、検索中の印を変えない -/
+theorem other_errors_keep_searching (d : DSys) :
+    (dstep d .authUrlFailed).app.searching = d.app.searching ∧
+    (dstep d .exchangeFailed).app.searching = d.app.searching ∧
+    (dstep d .downloadFailed).app.searching = d.app.searching :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- 処理の失敗が届くと、その処理の「リトライ」を持つエラー画面になる -/
+theorem failure_shows_retry (d : DSys) :
+    ((flat (dstep d .authUrlFailed)).app.screen = .error ∧
+      (flat (dstep d .authUrlFailed)).app.errorRetry = some .generateAuthUrl) ∧
+    ((flat (dstep d .exchangeFailed)).app.screen = .error ∧
+      (flat (dstep d .exchangeFailed)).app.errorRetry = some .exchangeToken) ∧
+    ((flat (dstep d .searchFailed)).app.screen = .error ∧
+      (flat (dstep d .searchFailed)).app.errorRetry = some .fetchRecordings) ∧
+    ((flat (dstep d .downloadFailed)).app.screen = .error ∧
+      (flat (dstep d .downloadFailed)).app.errorRetry = some .download) :=
+  ⟨⟨rfl, rfl⟩, ⟨rfl, rfl⟩, ⟨rfl, rfl⟩, ⟨rfl, rfl⟩⟩
+
+/-! ### 同時に 1 つまで（関数の入口での確認） -/
+
+/-- 認証 URL の生成中の「認証開始」は、何も変えない -/
+theorem startAuth_noop_while_requested (d : DSys) (h : d.app.authUrlRequested = true) :
+    dstep d .startAuth = d := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases h
+  rfl
+
+/-- 認可コードの交換中の「認証完了」は、何も変えない -/
+theorem completeAuth_noop_while_exchanging (d : DSys) (h : d.app.exchanging = true) :
+    dstep d .completeAuth = d := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases h
+  rcases auth with ⟨_, _⟩ | ⟨_ | _⟩ | _ <;> rfl
+
+/-- 検索中の「検索実行」は、何も変えない -/
+theorem search_noop_while_searching (d : DSys) (datesOk : Bool) (h : d.app.searching = true) :
+    dstep d (.search datesOk) = d := by
+  simp [dstep, fetchRecordingsD, h]
+
+/-- ダウンロード中の「ダウンロード」は、何も変えない（2 つ目のバッチは始まらない） -/
+theorem startDownload_noop_while_downloading (d : DSys) (h : d.app.download ≠ .idle) :
+    dstep d .startDownload = d := by
+  simp [dstep, startDownloadD, h]
+
+/-- 「認証開始」を 2 回続けても、1 回と同じ -/
+theorem startAuth_idempotent (d : DSys) :
+    dstep (dstep d .startAuth) .startAuth = dstep d .startAuth := rfl
+
+/-- 「認証完了」を 2 回続けても、1 回と同じ -/
+theorem completeAuth_idempotent (d : DSys) :
+    dstep (dstep d .completeAuth) .completeAuth = dstep d .completeAuth := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  rcases auth with ⟨_, _⟩ | ⟨_ | _⟩ | _ <;> rfl
+
+/-- 「検索実行」を 2 回続けても、1 回と同じ -/
+theorem search_idempotent (d : DSys) (datesOk : Bool) :
+    dstep (dstep d (.search datesOk)) (.search datesOk) = dstep d (.search datesOk) := by
+  simp only [dstep, fetchRecordingsD]
+  split <;> simp_all
+
+/-- 「ダウンロード」を 2 回続けても、1 回と同じ -/
+theorem startDownload_idempotent (d : DSys) :
+    dstep (dstep d .startDownload) .startDownload = dstep d .startDownload := by
+  simp only [dstep, startDownloadD]
+  split <;> simp_all
+
+/-! ### 処理が始まるのは、始める操作で、条件を満たすときだけ -/
+
+set_option maxHeartbeats 1000000 in
+/--
+処理中の印が立つ（動いていなかった処理が始まる）のは、その処理を始める操作のときだけ
+（出来事が起こり得るかどうかによらない）。
+検索は、日付の検証に通ったときだけ始まる。
+-/
+theorem starts_only_by_request (d : DSys) (e : Event) :
+    ((flat d).app.authUrlRequested = false → (flat (dstep d e)).app.authUrlRequested = true →
+      e = .startAuth ∨ ∃ b, e = .retry b) ∧
+    ((flat d).app.exchanging = false → (flat (dstep d e)).app.exchanging = true →
+      e = .completeAuth ∨ ∃ b, e = .retry b) ∧
+    ((flat d).app.isSearching = false → (flat (dstep d e)).app.isSearching = true →
+      e = .search true ∨ e = .retry true) ∧
+    ((flat d).app.isDownloading = false → (flat (dstep d e)).app.isDownloading = true →
+      e = .startDownload ∨ ∃ b, e = .retry b) := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  refine ⟨?_, ?_, ?_, ?_⟩ <;>
+    cases e with
+    | retry datesOk =>
+      first
+      | (intro _ _; exact Or.inr ⟨_, rfl⟩)
+      | (split_retry auth screen dl sr rec datesOk =>
+          first
+          | flag_same
+          | (intro _ _; exact Or.inr rfl)
+          | (intro _ h1; cases h1; done)
+          | (intro h0 _; cases h0; done))
+    | _ =>
+      (try (rename_i arg; cases arg)) <;>
+        first
+        | (intro _ _; exact Or.inl rfl)
+        | (split_state auth screen dl sr rec =>
+            first
+            | flag_same
+            | (intro _ h1; cases h1; done)
+            | (intro h0 _; cases h0; done))
+
+set_option maxHeartbeats 1000000 in
+/--
+処理が始まるのは、条件を満たすときだけ（「リトライ」から始まる場合も同じ）:
+- 認可コードの交換: コード待ちで、認可コードが入っている
+- 検索: 認証済み
+- ダウンロード: 認証済みで、録画リストがある
+-/
+theorem starts_only_when_allowed (d : DSys) (e : Event) :
+    ((flat d).app.exchanging = false → (flat (dstep d e)).app.exchanging = true →
+      (flat (dstep d e)).app.isAuthenticating = true ∧ (flat (dstep d e)).app.hasAuthCode = true) ∧
+    ((flat d).app.isSearching = false → (flat (dstep d e)).app.isSearching = true →
+      (flat (dstep d e)).app.authSession = true) ∧
+    ((flat d).app.isDownloading = false → (flat (dstep d e)).app.isDownloading = true →
+      (flat (dstep d e)).app.authSession = true ∧ (flat (dstep d e)).app.recordings = true) := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  refine ⟨?_, ?_, ?_⟩ <;>
+    cases e with
+    | retry datesOk =>
+      split_retry auth screen dl sr rec datesOk =>
+        first
+        | flag_same
+        | (intro _ _; exact ⟨rfl, rfl⟩)
+        | (intro _ _; rfl)
+        | (intro _ h1; cases h1; done)
+        | (intro h0 _; cases h0; done)
+    | _ =>
+      (try (rename_i arg; cases arg)) <;>
+        split_state auth screen dl sr rec =>
+          first
+          | flag_same
+          | (intro _ _; exact ⟨rfl, rfl⟩)
+          | (intro _ _; rfl)
+          | (intro _ h1; cases h1; done)
+          | (intro h0 _; cases h0; done)
+
+set_option maxHeartbeats 1000000 in
+/--
+保存済みセッションの復元が始まる（動いている数が増える）のは、未認証（コード待ちでもない）のときに、
+資格情報が揃った設定を読み込んだときだけ。
+-/
+theorem restore_starts_only_by_loadConfig (d : DSys) (e : Event)
+    (h : (flat d).env.pendingRestore < (flat (dstep d e)).env.pendingRestore) :
+    e = .loadConfig true ∧ (flat d).app.authSession = false ∧
+      (flat d).app.isAuthenticating = false := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases e with
+  | retry datesOk =>
+    split_retry auth screen dl sr rec datesOk =>
+      exact absurd h (Nat.lt_irrefl _)
+  | _ =>
+    (try (rename_i arg; cases arg)) <;>
+      split_state auth screen dl sr rec =>
+        first
+        | exact absurd h (Nat.lt_irrefl _)
+        | exact absurd h (Nat.not_lt.mpr (Nat.sub_le _ _))
+        | exact ⟨rfl, rfl, rfl⟩
+
+/-! ### 処理の数は、その処理の結果の出来事でだけ減る -/
+
+/--
+動いている処理の数は、その処理の結果でない出来事では減らない
+（処理中の印が下りるのは、その処理の結果の出来事だけ。出来事が起こり得るかどうかによらない）。
+-/
+theorem pending_drops_only_by_result (d : DSys) (e : Event) (j : Job) (h : e.finishes ≠ some j) :
+    (flat d).env.pending j ≤ (flat (dstep d e)).env.pending j := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases e <;> (try (rename_i arg; cases arg)) <;> cases j <;>
+    first
+    | exact Nat.le_refl _
+    | exact absurd rfl h
+    | (rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;> exact Nat.le_refl _)
+    | grind [dstep, flat, Env.pending, onError, fetchRecordingsD, startDownloadD, finishBatch, retryD,
+        DApp.requestAuthUrl, DApp.startExchange, DApp.setAuth, DApp.setScreen, ScreenD.retry,
+        DownloadPhase.isDownloading, AuthPhase.authSession]
+
+/-- 処理の結果の出来事は、その処理をちょうど 1 つ終わらせる -/
+theorem result_finishes_one (d : DSys) (e : Event) (j : Job) (h : e.finishes = some j)
+    (he : enabled (flat d) e = true) :
+    (flat (dstep d e)).env.pending j + 1 = (flat d).env.pending j := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases e <;> simp only [Event.finishes, Option.some.injEq, reduceCtorEq] at h <;> subst h <;>
+    cases auth <;> cases dl <;> first | (dstep_simp; done) | (dstep_simp; omega)
+
+/-- 処理の結果の出来事が起こり得るのは、その処理が動いているときだけ -/
+theorem result_needs_pending (d : DSys) (e : Event) (j : Job) (h : e.finishes = some j)
+    (he : enabled (flat d) e = true) : 0 < (flat d).env.pending j := by
+  have := result_finishes_one d e j h he
+  omega
+
+/-- 処理中の印が下りるのは、その処理の結果の出来事だけ -/
+theorem flags_cleared_only_by_result (d : DSys) (e : Event) :
+    ((flat d).app.authUrlRequested = true → (flat (dstep d e)).app.authUrlRequested = false →
+      e.finishes = some .authUrl) ∧
+    ((flat d).app.exchanging = true → (flat (dstep d e)).app.exchanging = false →
+      e.finishes = some .exchange) ∧
+    ((flat d).app.isSearching = true → (flat (dstep d e)).app.isSearching = false →
+      e.finishes = some .search) ∧
+    ((flat d).app.isDownloading = true → (flat (dstep d e)).app.isDownloading = false →
+      e.finishes = some .download) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> intro h1 h2 <;> refine Decidable.byContradiction fun hne => ?_
+  · have := pending_drops_only_by_result d e .authUrl hne
+    simp only [flat, Env.pending] at this h1 h2
+    simp [h1, h2] at this
+  · have := pending_drops_only_by_result d e .exchange hne
+    simp only [flat, Env.pending] at this h1 h2
+    simp [h1, h2] at this
+  · have := pending_drops_only_by_result d e .search hne
+    simp only [flat, Env.pending] at this h1 h2
+    simp [h1, h2] at this
+  · have := pending_drops_only_by_result d e .download hne
+    simp only [flat, Env.pending] at this h1 h2
+    simp [h1, h2] at this
+
+/-! ### 認証 -/
+
+/-- 認証済みのときに認証 URL が届いても、認証の状態は変わらない（生成中の印だけが下りる） -/
+theorem authUrlGenerated_keeps_signedIn (d : DSys) (h : d.app.auth = .signedIn) :
+    dstep d .authUrlGenerated = { d with app := { d.app with authUrlRequested := false } } := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases h
+  rfl
+
+/-- コード待ちのときに認証 URL が届いても、認証の状態は変わらない（生成中の印だけが下りる） -/
+theorem authUrlGenerated_keeps_awaitingCode (d : DSys) (code : Bool)
+    (h : d.app.auth = .awaitingCode code) :
+    dstep d .authUrlGenerated = { d with app := { d.app with authUrlRequested := false } } := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases h
+  rfl
+
+/-! ### 録画リストの画面へ行く遷移 -/
+
+/--
+未認証で、検索またはダウンロードの「リトライ」を押すと、認証画面になる。検索もダウンロードも始まらない。
+-/
+theorem retry_without_session (d : DSys) (datesOk : Bool)
+    (hr : d.app.screen.retry = some .fetchRecordings ∨ d.app.screen.retry = some .download)
+    (hs : d.app.auth.authSession = false) :
+    (flat (dstep d (.retry datesOk))).app.screen = .auth ∧
+    (dstep d (.retry datesOk)).app.searching = d.app.searching ∧
+    (dstep d (.retry datesOk)).app.download = d.app.download := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases auth <;> cases screen <;> simp [ScreenD.retry, AuthPhase.authSession] at hr hs <;>
+    rcases hr with rfl | rfl <;> cases datesOk <;> cases dl <;> exact ⟨rfl, rfl, rfl⟩
+
+/-- 未認証で、進捗の画面でダウンロードが終わると、認証画面になる -/
+theorem finish_on_progress_without_session (d : DSys)
+    (hp : (flat d).app.screen = .progress) (hs : d.app.auth.authSession = false) :
+    (flat (dstep d .downloadComplete)).app.screen = .auth ∧
+    (flat (dstep d .downloadCancelled)).app.screen = .auth := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases auth <;> cases screen <;> dstep_simp
+
+/-! ### ダウンロードの制御と終わり方 -/
+
+/--
+一時停止・再開・キャンセルの後のハンドルの制御状態は、`Control.applyOp` のとおり
+（ハンドルを持っていなければ、持たないまま）。
+-/
+theorem control_follows_op (d : DSys) :
+    (flat (dstep d .pause)).app.control = (flat d).app.control.map (applyOp · .pause) ∧
+    (flat (dstep d .resume)).app.control = (flat d).app.control.map (applyOp · .resume) ∧
+    (flat (dstep d .cancel)).app.control = (flat d).app.control.map (applyOp · .cancel) := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases dl <;> simp [dstep, flat, DownloadPhase.control, applyOp]
+
+/--
+ダウンロードが完了・キャンセルで終わると、ダウンロードのログが残る（「進捗」タブは出たまま）。
+失敗で終わったときは、ログは変わらない。
+-/
+theorem finish_leaves_log (d : DSys) :
+    (flat (dstep d .downloadComplete)).app.hasDownloadLog = true ∧
+    (flat (dstep d .downloadCancelled)).app.hasDownloadLog = true ∧
+    (flat (dstep d .downloadFailed)).app.hasDownloadLog = (flat d).app.hasDownloadLog :=
+  ⟨rfl, rfl, rfl⟩
+
+/-! ## 3. 到達可能な状態についての性質 -/
+
+set_option maxHeartbeats 1000000 in
+/-- 起こり得る出来事は、「選択があるなら、録画リストがある」を保つ -/
+theorem selection_needs_recordings_step (d : DSys) (e : Event)
+    (h : (flat d).app.hasSelection = true → (flat d).app.recordings = true)
+    (he : enabled (flat d) e = true) :
+    (flat (dstep d e)).app.hasSelection = true → (flat (dstep d e)).app.recordings = true := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases e <;> (try (rename_i arg; cases arg)) <;>
+    first
+    | exact h
+    | (rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;> exact h)
+    | (cases auth <;> cases screen <;> first | exact h | (dstep_simp; done) | (dstep_simp; grind))
+
+/--
+到達可能なすべての状態で、選択があるなら、録画リストがある
+（選択は表示された一覧からしか作れず、一覧は一度届くと消えない）。
+このため、`enabled` の `.startDownload` にある「録画リストがある」は、到達可能な状態では「選択がある」から従う。
+-/
+theorem selection_needs_recordings (d : DSys) (h : Reachable d) :
+    (flat d).app.hasSelection = true → (flat d).app.recordings = true := by
+  induction h with
+  | init => decide
+  | step e _ he ih => exact selection_needs_recordings_step _ e ih he
+
+set_option maxHeartbeats 1000000 in
+/-- どの出来事も（起こり得るかどうかによらず）、「エラー画面なら、リトライの操作がある」を保つ -/
+theorem error_screen_has_retry_step (d : DSys) (e : Event)
+    (h : (flat d).app.screen = .error → (flat d).app.errorRetry.isSome = true) :
+    (flat (dstep d e)).app.screen = .error → (flat (dstep d e)).app.errorRetry.isSome = true := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases e with
+  | retry datesOk =>
+    split_retry auth screen dl sr rec datesOk =>
+      first
+      | exact h
+      | (intro hc; cases hc; done)
+  | _ =>
+    (try (rename_i arg; cases arg)) <;>
+      split_state auth screen dl sr rec =>
+        first
+        | exact h
+        | (intro hc; cases hc; done)
+        | (intro _; rfl)
+        | (dstep_simp; done)
+
+/--
+到達可能なすべての状態で、エラー画面なら、リトライの操作がある
+（エラー画面に入るのは、エラーを処理したときだけで、そのとき必ずリトライの操作を持たせる）。
+このため、`enabled` の `.retry` にある「リトライの操作がある」は、到達可能な状態では「エラー画面である」から従う。
+-/
+theorem error_screen_has_retry (d : DSys) (h : Reachable d) :
+    (flat d).app.screen = .error → (flat d).app.errorRetry.isSome = true := by
+  induction h with
+  | init => decide
+  | step e _ _ ih => exact error_screen_has_retry_step _ e ih
+
+set_option maxHeartbeats 1000000 in
+/-- 起こり得る出来事は、「進捗の画面なら、ダウンロード中か、ログがある」を保つ -/
+theorem progress_screen_has_download_or_log_step (d : DSys) (e : Event)
+    (h : (flat d).app.screen = .progress →
+      (flat d).app.isDownloading = true ∨ (flat d).app.hasDownloadLog = true)
+    (he : enabled (flat d) e = true) :
+    (flat (dstep d e)).app.screen = .progress →
+      (flat (dstep d e)).app.isDownloading = true ∨ (flat (dstep d e)).app.hasDownloadLog = true := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases e with
+  | retry datesOk =>
+    split_retry auth screen dl sr rec datesOk =>
+      first
+      | exact h
+      | (intro hc; cases hc; done)
+      | (intro _; exact Or.inl rfl)
+  | _ =>
+    (try (rename_i arg; cases arg)) <;>
+      split_state auth screen dl sr rec =>
+        first
+        | exact h
+        | (intro hc; cases hc; done)
+        | (intro _; exact Or.inl rfl)
+        | (intro _; exact Or.inr rfl)
+        | (dstep_simp; done)
+
+/--
+到達可能なすべての状態で、進捗の画面なら、ダウンロード中か、ダウンロードのログがある
+（「進捗」タブが出る条件と同じ。進捗の画面に、タブが出ていないまま居ることはない）。
+-/
+theorem progress_screen_has_download_or_log (d : DSys) (h : Reachable d) :
+    (flat d).app.screen = .progress →
+      (flat d).app.isDownloading = true ∨ (flat d).app.hasDownloadLog = true := by
+  induction h with
+  | init => decide
+  | step e _ he ih => exact progress_screen_has_download_or_log_step _ e ih he
+
+/-! ## 4. 以前の実装で反例になっていた操作の列
+
+以前の実装のモデルでは、次の操作の列で、成り立ってほしい性質が破れた。
+同じ操作の列を `dstep` に適用して、直した挙動になることを確かめる
+（性質そのものは、上の 1〜3 がすべての状態・すべての到達可能な状態について示している）。
+起こり得なくなった操作は、列から外して、「押せない」ことを確かめる。
+照合用の表には、ここの列を歩行として載せる（`AppTrace.fixedWalks`）。
+-/
+
+/-- 録画を 1 件選んで、ダウンロードを始める -/
+def startDownloadTrace : List Event :=
+  [.loadConfig true, .sessionRestored, .clickTab .recordings, .search true, .recordingsLoaded,
+   .setSelection true, .startDownload]
+
+/--
+ダウンロード中に、録画リストの画面で検索して、その検索が失敗する。
+以前は、ここでアプリが制御のハンドルを手放して、動いているバッチを見失った。
+-/
+def orphanTrace : List Event :=
+  startDownloadTrace ++ [.clickTab .recordings, .search true, .searchFailed]
+
+/-- 検索が失敗しても、ダウンロードは続いていて、アプリは制御のハンドルを持っている -/
+theorem orphanTrace_keeps_control :
+    ∃ d, run orphanTrace = some d ∧ (flat d).app.errorRetry = some .fetchRecordings ∧
+      (flat d).app.control = some .running ∧ (flat d).env.pendingDownload = 1 :=
+  ⟨_, rfl, rfl, rfl, rfl⟩
+
+/--
+続けて、エラー画面から設定に戻り、録画リストの画面を開く。
+以前は、ここで「ダウンロード」を押せて、2 つ目のバッチが始まった。
+-/
+def twoBatchesTrace : List Event := orphanTrace ++ [.backToConfig, .clickTab .recordings]
+
+/-- 「ダウンロード」は押せない。押せたとしても、何も変わらない -/
+theorem twoBatchesTrace_cannot_start_second :
+    ∃ d, run twoBatchesTrace = some d ∧ (flat d).app.screen = .recordings ∧
+      enabled (flat d) .startDownload = false ∧ dstep d .startDownload = d :=
+  ⟨_, rfl, rfl, rfl, rfl⟩
+
+/--
+認証 URL の生成中に、保存済みセッションの復元で認証済みになり、その後で認証 URL が届く。
+以前は、ここで「認証中かつ認証済み」になった。
+-/
+def authOverlapTrace : List Event :=
+  [.loadConfig true, .clickTab .auth, .startAuth, .sessionRestored, .authUrlGenerated]
+
+/-- 認証済みのまま。届いた認証 URL は使わない -/
+theorem authOverlapTrace_stays_signedIn :
+    ∃ d, run authOverlapTrace = some d ∧ (flat d).app.authSession = true ∧
+      (flat d).app.isAuthenticating = false ∧ (flat d).app.authUrl = false ∧
+      (flat d).app.authUrlRequested = false :=
+  ⟨_, rfl, rfl, rfl, rfl, rfl⟩
+
+/--
+「認証開始」を押した直後。
+以前は、ここでもう一度「認証開始」を押せて、認証 URL の生成が 2 つ動いた。
+-/
+def doubleAuthUrlTrace : List Event := [.loadConfig true, .clickTab .auth, .startAuth]
+
+/-- 「認証開始」は押せない。押せたとしても、何も変わらない -/
+theorem doubleAuthUrlTrace_cannot_start_second :
+    ∃ d, run doubleAuthUrlTrace = some d ∧ (flat d).env.pendingAuthUrl = 1 ∧
+      enabled (flat d) .startAuth = false ∧ dstep d .startAuth = d :=
+  ⟨_, rfl, rfl, rfl, rfl⟩
+
+/--
+認可コードを入れて「認証完了」を押した直後。
+以前は、ここでもう一度「認証完了」を押せて、認可コードの交換が 2 つ動いた。
+-/
+def doubleExchangeTrace : List Event :=
+  [.loadConfig true, .restoreNothing, .clickTab .auth, .startAuth, .authUrlGenerated,
+   .editAuthCode true, .completeAuth]
+
+/-- 「認証完了」は押せない。押せたとしても、何も変わらない -/
+theorem doubleExchangeTrace_cannot_start_second :
+    ∃ d, run doubleExchangeTrace = some d ∧ (flat d).env.pendingExchange = 1 ∧
+      enabled (flat d) .completeAuth = false ∧ dstep d .completeAuth = d :=
+  ⟨_, rfl, rfl, rfl, rfl⟩
+
+/-- 資格情報が空の設定を読み込む。以前は、ここで「認証」タブが出た -/
+def emptyConfigTrace : List Event := [.loadConfig false]
+
+/-- 「認証」タブは出ない -/
+theorem emptyConfigTrace_hides_auth_tab :
+    ∃ d, run emptyConfigTrace = some d ∧ enabled (flat d) (.clickTab .auth) = false :=
+  ⟨_, rfl, rfl⟩
+
+/--
+検索中にサインアウトし、その検索が失敗して、エラー画面で「リトライ」を押す。
+以前は、ここで未認証のまま録画リストの画面になった。
+-/
+def recordingsWithoutSessionTrace : List Event :=
+  [.loadConfig true, .sessionRestored, .clickTab .recordings, .search true, .clickTab .auth,
+   .signOut, .searchFailed, .retry true]
+
+/-- 認証画面になる。検索は始まらない -/
+theorem recordingsWithoutSessionTrace_goes_to_auth :
+    ∃ d, run recordingsWithoutSessionTrace = some d ∧ (flat d).app.screen = .auth ∧
+      (flat d).app.authSession = false ∧ (flat d).env.pendingSearch = 0 :=
+  ⟨_, rfl, rfl, rfl, rfl⟩
+
+/--
+ダウンロード中にサインアウトし、進捗の画面でダウンロードが完了する。
+以前は、ここで未認証のまま録画リストの画面になった。
+-/
+def recordingsWithoutSessionTrace2 : List Event :=
+  startDownloadTrace ++ [.clickTab .auth, .signOut, .clickTab .progress, .downloadComplete]
+
+/-- 認証画面になる -/
+theorem recordingsWithoutSessionTrace2_goes_to_auth :
+    ∃ d, run recordingsWithoutSessionTrace2 = some d ∧ (flat d).app.screen = .auth ∧
+      (flat d).app.authSession = false :=
+  ⟨_, rfl, rfl, rfl⟩
 
 end ZvmSpec.AppDesign

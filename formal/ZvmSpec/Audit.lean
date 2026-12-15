@@ -73,7 +73,7 @@ elab "#zvm_audit_axioms" : command => do
     throwError "標準の 3 つ以外の公理に依存する定数が {bad.size} 個あります:\n{"\n".intercalate shown}"
   -- 素通りしていないこと（対象が空のまま「問題なし」にならない）
   let theorems := (targets.filter (·.2)).size
-  if loaded.size < 12 || theorems < 300 then
+  if loaded.size < 11 || theorems < 300 then
     throwError "監査の対象が少なすぎます: モジュール {loaded.size} 個、定理 {theorems} 個"
   let usedSorted := used.toArray.qsort Name.lt
   logInfo m!"公理の監査: モジュール {loaded.size} 個、定数 {targets.size} 個（うち定理 {theorems} 個）。依存している公理: {usedSorted.toList}"

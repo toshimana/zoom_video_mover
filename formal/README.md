@@ -7,7 +7,7 @@
 - モデルと証明: `ZvmSpec/*.lean`
 - 表を書き出すプログラム: `Vectors.lean`（`lake exe vectors`）
 - 照合テスト（Rust）: `tests/lean_conformance.rs`、`tests/gui_tests/app_trace_tests.rs`、各モジュールの `#[cfg(test)]`
-- 反例の再現テスト（Rust）: `tests/lean_findings.rs` ほか
+- 直した反例の回帰テスト（Rust）: `tests/lean_findings.rs` ほか
 
 `cargo test` は表を読むだけなので、Lean を導入していなくても実行できる。Lean が必要なのは、このフォルダの中身を変えるときだけ。
 
@@ -16,12 +16,12 @@
 ### 確かめられること
 
 - モデルについての定理は、Lean が検査した証明。未完成の証明（`sorry`）、コンパイラの計算結果を信頼する証明（`native_decide`）、独自の公理は使っていない（「公理の監査」を参照）。
-- モデルと実装の一致は、照合テストが調べた入力（11 表、計 63,840 行）の範囲で確かめている。
-- 実装が満たしていない性質は、Lean の定理（反例）と、同じ入力で実装でも起きることを確かめる Rust のテストの両方で記録している（「見つかった反例」を参照）。
+- モデルと実装の一致は、照合テストが調べた入力（11 表、計 64,972 行）の範囲で確かめている。
+- 実装が満たしていなかった性質（反例 11 件）は、すべて直した。直した後に成り立つ性質の Lean の定理と、直す前の反例の入力で挙動を確かめる Rust の回帰テストを、「見つかった反例」に記録している。
 
 ### 確かめられないこと（限界）
 
-- Lean が証明するのは**モデル**の性質。モデルは Rust のコードを読んで手で書き写したもので、表にない入力での一致は保証されない。
+- Lean が証明するのは**モデル**の性質。モデルは Rust のコードを読んで手で書き写したもので、表にない入力での一致は保証されない。E（GUI の状態機械）だけは向きが逆で、モデルが仕様で、実装をモデルに合わせて作ってある。一致を確かめる方法は同じ（表との照合）で、限界も同じ。
 - 定理の文が意図どおりか（仮定が強すぎないか、対象を取り違えていないか）は、機械では確かめられない。下の対応表で人が確認する。
 - 対象外: HTTP 通信、ファイルの読み書き、暗号（DPAPI・AES-GCM）、描画、tokio の並行動作（複数のワーカー、キュー、`stop_downloads`）。
 - 表のないモデル（コードを読んで写しただけで、実装との照合はしていないもの）:
@@ -32,7 +32,7 @@
 - 浮動小数点: 進捗率は、Lean では (分子, 分母) の整数の組で表す。照合テストは、表の分子 ÷ 分母を f64 で計算して f32 にした値と、実装の戻り値を比べる。
 - 数の範囲: u64 / usize の溢れ（D）と、chrono が表せる日付の範囲の端（C）は扱わない。
 - 文字: 大文字化・小文字化は ASCII の範囲だけをモデルにしている（F）。予約名の判定は、実装も ASCII の範囲だけ（`eq_ignore_ascii_case`）で比べるので、モデルと同じ。パスの衝突の判定は、実装が Rust の `to_lowercase`（Unicode 全体を扱う）で比べるので、ASCII 以外で大文字・小文字だけが違うパスは、実装では衝突し、モデルでは別のパスになる。表には、そういう入力を入れていない。
-- GUI: 照合の対象は、モデルにある出来事（利用者の操作と、バックグラウンド処理から届くメッセージ。引数の違いを含めて 39 通り）。モデルにないボタン（設定を保存、コピー、ブラウザで開く、ログ出力）と、ステータス行・ログの内容は対象外。
+- GUI: 照合の対象は、モデルにある出来事（利用者の操作と、バックグラウンド処理から届くメッセージ。引数の違いを含めて 36 通り）。モデルにないボタン（設定を保存、コピー、ブラウザで開く、ログ出力）と、ステータス行・ログの内容は対象外。モデルは文字列の中身を持たない（認証 URL・認可コード・エラーの内容は「あるか、ないか」だけ）ので、どの URL を表示しているか、などは照合できない。
 - `Vectors.lean`（表を書き出すプログラム）は、証明を含まないので公理の監査の対象外。
 
 ## 実行手順
@@ -64,10 +64,9 @@ formal/
 │   ├── Control.lean      # B   ダウンロードの制御とリトライ
 │   ├── Chunks.lean       # C   日付範囲の月分割
 │   ├── Progress.lean     # D   進捗表示
-│   ├── AppState.lean     # E-1 GUI の状態機械（現状モデル）と不変条件
-│   ├── AppDesign.lean    # E-2 依存型による設計と、現状モデルとの対応
+│   ├── AppState.lean     # E-1 GUI の状態機械: 観測する項目、出来事、出来事が起こり得る条件
+│   ├── AppDesign.lean    # E-2 GUI の状態機械: 状態の型（依存型による設計）と遷移、その性質
 │   ├── AppTrace.lean     # E-3 GUI の照合用の表（出来事の列）を作る計算
-│   ├── Findings.lean     # E   反例（現状の実装で破れる性質）
 │   ├── Paths.lean        # F   ファイル名とパス
 │   ├── Auth.lean         # G   トークンの有効性と認証フロー
 │   ├── Selection.lean    # H   選択の解決とタスク ID
@@ -151,25 +150,85 @@ formal/
 | `fraction_by_bytes` | 進捗率はバイト数基準で、受信バイト数は総バイト数で頭打ちになる | 総バイト数が分かっていて正 |
 | `clamp_is_needed` | 頭打ちが実際に必要になる値（終了数 > 総数）を、型は排除していない（記録） | なし |
 
-### E. GUI の状態機械（`AppState.lean`、`Findings.lean`、`AppDesign.lean`、`AppTrace.lean`）
+### E. GUI の状態機械（`AppState.lean`、`AppDesign.lean`、`AppTrace.lean`）
 
-- 実装: `src/gui/mod.rs` の `ZoomDownloaderApp`、`src/gui/state.rs` の `apply_message` / `finish_download` / `on_credentials_edited`、`src/gui/actions.rs` の各操作、`src/gui/config_io.rs` の `load_config_from`、`src/gui/screens/*.rs` のボタンの表示と有効の条件
-- モデル（`AppState.lean`）:
-  - `App`: `ZoomDownloaderApp` を 17 項目に抽象化したもの。文字列や一覧は「空か、そうでないか」だけを残す
-  - `Env`: 実装にない補助の状態。バックグラウンドで動いていて、まだ結果のメッセージが処理されていない処理の数
-  - `Event`: 利用者の操作と、届くメッセージ
-  - `enabled`: その操作のボタンが画面に表示されていて押せるか
-  - `step`: 遷移。関数の中の条件分岐も含めて実装どおりに写す
-  - `Reachable`: 起動直後から、起こり得る出来事だけで到達できる状態
-- 表と照合テスト: `app_trace.tsv` ↔ `tests/gui_tests/app_trace_tests.rs` の `app_trace_matches_model`。起動直後から始まる出来事の列 312 本（15,901 歩）を、実物の画面のボタンのクリックと実物のバックグラウンド処理で再生し、1 歩ごとに「状態 17 項目」「動いている処理の数」「押せる操作の集合」を比べる
+E だけは、モデルが実装の写しではなく、**実装の仕様**になっている。Rust の GUI の状態は、Lean の設計（`AppDesign.lean` の `DApp`）と同じ形の和型で持ち、`dstep` のとおりに遷移する。2026-12-15 に、この設計を Rust に反映した。それまでは、bool のフラグを並べた実装をそのまま写したモデルと、そのモデルが破る性質の反例、設計との差の定理があった（Git の履歴にある）。
+
+- 実装: `src/gui/view.rs` の `View`・`Screen`・`SignedInScreen`・`ErrorView`・`DownloadPhase`、`src/gui/mod.rs` の `ZoomDownloaderApp` と `visible_tabs`（タブの表示の条件）、`src/gui/state.rs` の `apply_message`・`handle_error`・`finish_download`、`src/gui/actions.rs` の各操作、`src/gui/config_io.rs` の `load_config_from`、`src/gui/screens/*.rs` のボタンの表示と有効の条件
+- モデル:
+  - 状態（`AppDesign.lean`）: `DownloadPhase`（ダウンロードの状態）、`AuthPhase`（認証の状態）、`ScreenD`（認証の状態で添字づけた画面）、`DApp`（アプリ）、`DSys`（アプリと、アプリが数えていない処理の数。保存済みセッションの復元だけ）
+  - 遷移（`AppDesign.lean`）: `dstep`
+  - 観測（`AppState.lean`）: `App`（外から読む 17 項目。文字列や一覧は「空か、そうでないか」だけを残す）と `Env`（バックグラウンドで動いていて、まだ結果のメッセージが処理されていない処理の数）。状態から観測への写像は `AppDesign.flat`
+  - 出来事（`AppState.lean`）: `Event`（利用者の操作と、届くメッセージ）と `enabled`（利用者の操作は、そのボタンが画面に表示されていて押せるか。メッセージは、対応する処理が動いているか）
+  - 到達可能な状態（`AppDesign.lean`）: `Reachable`（起動直後から、起こり得る出来事だけで到達できる状態）
+- 表と照合テスト: `app_trace.tsv` ↔ `tests/gui_tests/app_trace_tests.rs` の `app_trace_matches_model`。起動直後から始まる出来事の列 242 本（16,791 歩）を、実物の画面のボタンのクリックと実物のバックグラウンド処理で再生し、1 歩ごとに「観測 17 項目」「動いている処理の数」「押せる操作の集合」を比べる
+
+#### 状態の型（矛盾した組合せを、値として書けない）
+
+| Lean | Rust | 書けなくなる組合せ |
+|---|---|---|
+| `DownloadPhase`（`idle` / `running` / `paused` / `cancelling`） | `DownloadPhase`（`Idle` のほかは、制御のハンドルを持つ） | ダウンロード中なのに制御のハンドルがない。一時停止中かつキャンセル中。ダウンロード中でないのに一時停止中 |
+| `AuthPhase`（`signedOut` / `awaitingCode` / `signedIn`） | `View` の 3 つの枝（`SignedOut` / `AwaitingCode` / `SignedIn`） | 認証中かつ認証済み。認証 URL がないのに認証中 |
+| `ScreenD`（認証の状態で添字づけた画面。録画リストの画面は `signedIn` にしかない） | `Screen` と `SignedInScreen`（録画リストの画面は `SignedInScreen` にしかない） | 認証していないのに録画リストの画面 |
+| `ScreenD.error`（リトライの操作を持つ） | `Screen::Error(ErrorView)`（エラーの内容とリトライの操作を持つ） | エラー画面なのにエラーの内容がない。エラー画面でないのにリトライの操作が残っている |
+| `DApp.credsFilled`（「設定を読み込んだか」は持たない） | `client_id` と `client_secret` から計算する（`has_credentials`） | 資格情報が揃っていないのに「設定を読み込み済み」 |
+| `DApp.authUrlRequested`・`exchanging`・`searching`（処理中の印） | `auth_url_requested`・`exchanging`・`is_searching` | 認証 URL の生成・認可コードの交換・検索が、同時に 2 つ動く（ダウンロードは `DownloadPhase` が 1 つなので、同時に 1 つ） |
+
+Rust には依存型がないので、Lean の「認証の状態で添字づけた画面」は、認証の状態と画面を 1 つの和型（`View`）にまとめて表す。
+
+#### 遷移の要点（`dstep`）
+
+- 処理中の印は、その処理を始めるときに立ち、その処理の結果の出来事でだけ下りる。印が立っている間は、同じ処理を始める操作は押せず（`enabled`）、関数の入口でも無視する
+- エラーは、どの操作のエラーかで扱いを分ける（`onError`）。ダウンロードを終わらせるのはダウンロードのエラーだけ、検索中を解くのは検索のエラーだけ。コード待ちは、どの操作のエラーでも解ける（認証 URL と認可コードは残る）
+- 認証 URL が届いても、認証済みなら使わない
+- 録画リストの画面へ行く遷移（タブ、リトライ、ダウンロードの終了）は、認証済みでなければ認証画面にする（`ScreenD.recordingsOrAuth`）
+- 「認証」タブは、資格情報が揃っているときだけ出る
+- 保存済みセッションの復元だけは、同時にいくつでも動く（未認証で「設定を読込」を押すたびに 1 つ）。結果は、未認証のときだけ使う
+
+遷移の定義と、Rust の関数の対応:
+
+| Lean（`AppDesign.lean`） | Rust（`src/gui/`） |
+|---|---|
+| `dstep` の、届くメッセージの枝 | `state.rs` の `apply_message` |
+| `onError` | `state.rs` の `handle_error` |
+| `finishBatch` | `state.rs` の `finish_download` |
+| `DApp.requestAuthUrl`（`.startAuth`） | `actions.rs` の `start_authentication` |
+| `DApp.startExchange`（`.completeAuth`） | `actions.rs` の `complete_authentication`（始められるかどうかは `can_start_exchange`） |
+| `fetchRecordingsD`（`.search`） | `actions.rs` の `fetch_recordings` |
+| `startDownloadD`（`.startDownload`） | `actions.rs` の `start_download` |
+| `retryD`（`.retry`） | `actions.rs` の `retry_last_operation` |
+| `.pause`・`.resume`・`.cancel`・`.signOut` の枝 | `actions.rs` の `pause_download`・`resume_download`・`cancel_download`・`sign_out` |
+| `.loadConfig` の枝 | `config_io.rs` の `load_config_from` と、`actions.rs` の `restore_session` |
+| `DApp.setAuth`（`ScreenD.cast`）、`DApp.setScreen`、`ScreenD.recordingsOrAuth` | `view.rs` の `View::set_auth`、`View::set_screen`、`View::show_recordings_or_auth` |
+| `enabled` の `.clickTab` | `mod.rs` の `visible_tabs` |
 
 | 定理 | 内容 | 仮定 |
 |---|---|---|
-| `inv_of_reachable` | 到達可能なすべての状態で、不変条件 `Inv`（下の 9 項目）が成り立つ | なし |
+| `flat_authExclusive` | 認証中と認証済みは、同時に成り立たない | なし（型の作りから従う。到達可能性によらない。以下 `flat_injective` まで同じ） |
+| `flat_recordingsNeedsSession` | 録画リストの画面なら認証済み | なし |
+| `flat_authTab_iff_credsFilled` | 「認証」タブが出るのは、資格情報が揃っているとき、かつそのときに限る | なし |
+| `flat_noOrphan`、`flat_singleBatch` | ダウンロードが動いている ⇔ 制御のハンドルを持っている ⇔ ダウンロード中の表示。動いているバッチは 1 つまで（見失ったバッチがない） | なし |
+| `flat_singleAuthUrlRequest`、`flat_singleExchange`、`flat_singleSearch`、`flat_pending_iff_flag` | 認証 URL の生成・認可コードの交換・検索は、それぞれ同時に 1 つまで。処理が動いている ⇔ 処理中の印が立っている | なし |
+| `flat_flags_consistent` | フラグどうしの関係 7 項目（下） | なし |
+| `flat_unused_values_absent` | 認証済みなら、認証 URL と認可コードはない。エラー画面でなければ、リトライの操作はない | なし |
+| `downloadPhase_exact` | ダウンロードの 3 つの bool と制御のハンドルの組合せ 32 通りのうち、`DownloadPhase` が表すのは 4 通りだけで、それはフラグどうしの関係を満たす組合せとちょうど一致する | なし |
+| `flat_injective` | 観測がすべて同じなら、状態も同じ（表で観測をすべて比べることは、状態を比べることと同じ） | なし |
+| `onError_download`、`onError_searching`、`other_errors_keep_download`、`other_errors_keep_searching` | ダウンロード（検索）のエラーでなければ、ダウンロードの状態（検索中の印）は変わらない | なし |
+| `failure_shows_retry` | 4 つの失敗の出来事は、それぞれ、その操作のリトライを持つエラー画面にする | なし |
+| `startAuth_noop_while_requested`、`completeAuth_noop_while_exchanging`、`search_noop_while_searching`、`startDownload_noop_while_downloading` | 処理が動いている間に、同じ処理を始める操作をしても、何も変わらない（関数の入口の確認） | その処理が動いている |
+| `startAuth_idempotent`、`completeAuth_idempotent`、`search_idempotent`、`startDownload_idempotent` | 始める操作を 2 回続けても、1 回と同じ | なし |
+| `AppState.enabled_single_flight` | 処理が動いている間は、その処理を始める操作は押せない | なし |
+| `starts_only_by_request`、`starts_only_when_allowed`、`restore_starts_only_by_loadConfig` | 処理が始まるのは、始める操作かリトライのときだけ。交換が始まるのはコード待ちで認可コードがあるとき、検索は認証済みのとき、ダウンロードは認証済みで録画リストがあるときだけ。復元が始まるのは、未認証での資格情報が揃った設定の読込だけ | なし |
+| `pending_drops_only_by_result`、`flags_cleared_only_by_result` | 動いている処理の数は、その処理の結果でない出来事では減らない。処理中の印が下りるのは、その処理の結果の出来事だけ | なし |
+| `result_finishes_one`、`result_needs_pending` | 結果の出来事は、その処理をちょうど 1 つ終わらせる。結果の出来事が起こり得るのは、その処理が動いているときだけ | その出来事が起こり得る（`enabled`） |
+| `authUrlGenerated_keeps_signedIn`、`authUrlGenerated_keeps_awaitingCode` | 認証済み・コード待ちのときに認証 URL が届いても、認証の状態は変わらない（生成中の印だけが下りる） | なし |
+| `retry_without_session`、`finish_on_progress_without_session` | 未認証では、検索・ダウンロードのリトライでも、進捗の画面でのダウンロードの終了でも、録画リストの画面にならず、認証画面になる（リトライでは、検索もダウンロードも始まらない） | 未認証。リトライは、エラー画面が検索かダウンロードのリトライを持つとき。終了は、進捗の画面にいるとき |
+| `control_follows_op`、`finish_leaves_log` | 一時停止・再開・キャンセルの後の制御状態は `Control.applyOp` のとおり。完了・キャンセルで終わるとログが残る | なし |
 | `selection_needs_recordings` | 到達可能なすべての状態で、選択があるなら録画リストがある | なし |
-| `error_screen_has_retry` | 到達可能なすべての状態で、エラー画面ならリトライの操作が残っている（「リトライ」は必ず押せる） | なし |
+| `error_screen_has_retry` | 到達可能なすべての状態で、エラー画面ならリトライの操作がある（「リトライ」は必ず押せる） | なし |
+| `progress_screen_has_download_or_log` | 到達可能なすべての状態で、進捗の画面なら、ダウンロード中か、ログがある | なし |
 
-`Inv` の 9 項目:
+`flat_flags_consistent` の 7 項目:
 
 1. 一時停止中ならダウンロード中
 2. キャンセル中ならダウンロード中
@@ -178,39 +237,19 @@ formal/
 5. ハンドルの制御状態は、一時停止・キャンセルのフラグと一致する
 6. 認証中なら認証 URL がある
 7. 検索中の表示なら、検索の処理が動いている
-8. 進捗画面なら、ダウンロード中か、ログがある
-9. エラー画面なら、エラーの内容がある
 
-成り立ってほしいが現状の実装では破れる性質（`NoOrphan`、`SingleBatch`、`AuthExclusive`、`ConfigLoadedMeansFilled`、`RecordingsNeedsSession`、`SingleAuthUrlRequest`）は、`Findings.lean` に反例がある（「見つかった反例」の 6〜9 と、その下の補足）。
+以前の実装で反例になっていた操作の列（「見つかった反例」の 6〜9 と、2 回押し）が、直した挙動になることも、定理にしてある（`orphanTrace_keeps_control`、`twoBatchesTrace_cannot_start_second`、`authOverlapTrace_stays_signedIn`、`emptyConfigTrace_hides_auth_tab`、`recordingsWithoutSessionTrace_goes_to_auth`、`recordingsWithoutSessionTrace2_goes_to_auth`、`doubleAuthUrlTrace_cannot_start_second`、`doubleExchangeTrace_cannot_start_second`）。同じ列は、表の先頭の 7 本（`AppTrace.fixedWalks`）にも入っている。
 
-#### 依存型による設計（`AppDesign.lean`）
+#### 設計どおりだが、注意が要る挙動
 
-現状モデルは bool と Option を並べた直積型で、矛盾した組合せも値として書ける。`AppDesign.lean` は、矛盾した組合せを**値として書けない**型を定義し、現状モデルとの関係を証明している。この設計に合わせて Rust を作り替えることは、行っていない。
+設計（`dstep`）のとおりで、直す対象にはしていない。利用者から見て不自然に感じられる可能性があるもの。
 
-設計の要点:
-
-- ダウンロードの状態は 1 つの和型（`DownloadPhase`）。3 つの bool と制御のハンドルは、そこから決まる
-- 認証の状態も 1 つの和型（`AuthPhase`）。「認証中かつ認証済み」は書けない
-- 画面は認証の状態で添字づけた型（`ScreenD`）。録画リストの画面は、認証済みのときにしか作れない。エラーの内容とリトライは、エラー画面の値が持つ
-- `config_loaded` は持たない（資格情報が揃っているかどうかから決まる）
-- エラーは、どの操作のエラーかで扱いを分ける（ダウンロードを終わらせるのは、ダウンロードのエラーだけ）
-- 認証 URL の生成と検索は、同時に 1 つまで
-
-| 定理 | 内容 |
-|---|---|
-| `flat_noOrphan`、`flat_singleBatch`、`flat_authExclusive`、`flat_configLoaded`、`flat_recordingsNeedsSession`、`flat_singleAuthUrlRequest` | 設計の型のどの値も、現状モデルに写す（`flat`）と、上の破れていた 6 つの性質を満たす。到達可能性によらず、型の作りから従う |
-| `flat_flags_consistent` | `Inv` のうちフラグどうしの関係（8 項目）は、設計のどの値でも成り立つ |
-| `downloadPhase_exact` | ダウンロードの 3 つの bool と制御のハンドルの組合せ 32 通りのうち、設計の型が表すのは 4 通りだけで、それは不変条件を満たす組合せとちょうど一致する |
-| `step_agrees_iff`（`step_agrees`、`step_differs`） | 起こり得る出来事について、現状の実装と設計の遷移が一致するのは、`differs` に挙げた場合でないとき、かつそのときに限る |
-
-`differs` に挙げた場合（設計が直している箇所）:
-
-- 資格情報が揃っていない設定を読み込む（現状は `config_loaded = true` にする）
-- 認証 URL の生成中に、もう一度「認証開始」を押す、またはそのリトライ（現状は 2 つ目を起動する）
-- 認証済みのときに認証 URL が届く（現状は認証中にする）
-- ダウンロード中・検索中に、別の操作のエラーが届く（現状はどちらも解除する）
-- 認証していないときに、進捗画面でダウンロードが終わる（現状は録画リストの画面にする）
-- 認証していないときのリトライ（現状は録画リストの画面にする）と、検索中の検索のリトライ（現状は 2 つ目を起動する）
+- 古い結果をはじく仕組みはない。サインアウトの後に届いた認可コードの交換の成功やセッションの復元で、また認証済みになる。サインアウトの後に届いた検索の結果は、録画リストに入る
+- コード待ちの間に届いたセッションの復元は使わない（認証の状態は変わらない）
+- 検索・ダウンロードのエラーでも、コード待ちが解ける（認証 URL と認可コードは残るので、エラー画面の後で認証をやり直せる）
+- 録画リストと選択は、サインアウトしても残る
+- エラー画面の「リトライ」は、資格情報や選択が今どうなっているかを見ない。認証 URL の生成のリトライは資格情報が空でも生成を始め、ダウンロードのリトライは選択が空でも始める（どちらも、サービスの側の結果に任せる）
+- コード待ちの間に新しい認証 URL が届いた場合、モデルの上では状態は変わらない（モデルは URL の中身を持たない）。実装は、表示中の URL を届いたものに置き換える（認証サービスは、最後に生成したフローだけを待つため）
 
 ### F. ファイル名とパス（`Paths.lean`）
 
@@ -299,7 +338,7 @@ formal/
 | `monthly_chunks.tsv` | 2,719 | 年末年始とうるう日をまたぐ期間の毎日、月末・月初・2 月末の全組（1900・2000・2023・2024・2100 年）、1 年を超える範囲、`from > to` | `src/services_impl.rs` の `split_into_monthly_chunks_matches_lean_model` |
 | `overall_fraction.tsv` | 3,365 | ファイル数 4 欄の全 625 組と、(受信, 総バイト) の 48 組の組合せ | `tests/lean_conformance.rs` の `overall_fraction_matches_lean_model` |
 | `download_view.tsv` | 7,220 | 17 種類のイベントの、長さ 3 までの全列（5,220 通り）と、擬似乱数 2,000 列 | `src/gui/state.rs` の `download_view_apply_matches_lean_model` |
-| `app_trace.tsv` | 15,901 | 起動直後から始まる出来事の列 312 本。先頭の 6 本は反例の列。続く 305 本は、場面ごとに列挙した状態から出る遷移をすべて 1 回以上通る。末尾の 1 本は、場面の範囲の外にある遷移を通るために手で足した列（`AppTrace.extraWalks`） | `tests/gui_tests/app_trace_tests.rs` の `app_trace_matches_model` |
+| `app_trace.tsv` | 17,033 | 起動直後から始まる出来事の列 242 本（16,791 歩と、各列の起動直後の 1 行）。先頭の 7 本は、以前の実装で反例になっていた操作の列（`AppTrace.fixedWalks`。直した挙動を通る）。続く 225 本は、7 つの場面ごとに列挙した状態から出る遷移をすべて 1 回以上通る。末尾の 10 本は、場面の範囲の外にある遷移を通るために手で足した列（`AppTrace.extraWalks`） | `tests/gui_tests/app_trace_tests.rs` の `app_trace_matches_model` |
 | `sanitize_filename.tsv` | 18,241 | 短い文字列の全列挙、予約名とその変形、200 バイトの境界付近、直した性質が効く入力 38 件（3 個以上続く空白、末尾の `.` と Unicode の空白、切り詰めの後に予約名になるもの、先頭の空白と予約名）、擬似乱数（禁止文字・Unicode の空白と制御文字・アクセント付き文字を含む） | `tests/lean_conformance.rs` の `sanitize_filename_matches_lean_model` |
 | `unique_file_paths.tsv` | 1,898 | 直す前の反例の入力の全順列、同じ基本パスになる組、大文字・小文字だけが違う組、ファイル種別と拡張子の全種類、擬似乱数、ID を付けた名前が別のファイルの基本パスや別の名前と重なる 6 ファイルから選んだ 2〜4 件の全順列（510 件） | `tests/lean_conformance.rs` の `generate_unique_file_paths_matches_lean_model` |
 | `auth_time.tsv` | 58 | 期限・作成時刻と現在時刻の差（境目から 500 ミリ秒離した値と、トークンの残り秒数が同じになる区間の右端・その 1 ミリ秒手前） | `tests/lean_conformance.rs` の `auth_time_checks_match_lean_model` |
@@ -328,7 +367,7 @@ formal/
 - `ZvmSpec/Audit.lean` は、`ZvmSpec` のモジュールで宣言されたすべての定数（定義、定理、自動生成された補助の定数、private なものを含む）について、依存している公理が Lean の標準の 3 つ（`propext`、`Classical.choice`、`Quot.sound`）だけであることを確かめる。1 つでも外れていれば、ビルドが失敗する。
 - 対象の数（モジュール、定数、そのうちの定理。自動生成されたものを含む）は、実行すると出力される。
 - これで分かること: 証明が未完成のまま残っていない、コンパイラの計算結果を信頼する証明を使っていない、独自の公理を足していない。
-- あわせて確かめていること: `ZvmSpec/` の `.lean` がすべてルート（`ZvmSpec.lean`）から import されていること（import されていないファイルは監査の対象から外れるため）。対象が少なすぎないこと（モジュールが 12 個未満、または定理が 300 個未満なら失敗）。
+- あわせて確かめていること: `ZvmSpec/` の `.lean` がすべてルート（`ZvmSpec.lean`）から import されていること（import されていないファイルは監査の対象から外れるため）。対象が少なすぎないこと（モジュールが 11 個未満、または定理が 300 個未満なら失敗）。
 - 注意: Lake は変更のないファイルを作り直さない。ファイルを足しただけでは `lake build` は監査をやり直さないので、`lake env lean ZvmSpec/Audit.lean` でじかに実行する（CI は毎回これを実行する）。
 - `Vectors.lean` は対象外。CI では、`Vectors.lean` を含むすべての `.lean` と `lakefile.toml` に、禁止語がないことも検査している（文字列の一致で調べるので、コメントの中の語でも失敗する）。
   - `sorry`、`native_decide`、`axiom`、`unsafe`、`partial`
@@ -337,41 +376,48 @@ formal/
 
 ## 見つかった反例
 
-実装が満たしていない性質。Lean の定理はモデルの上での事実で、Rust のテストは同じ入力で実装でも起きることを確かめる。再現テストは**現在の挙動をそのまま assert する**ので、挙動を直したら「期待する挙動」の assert に書き換える。
+実装が満たしていなかった性質の一覧。11 件すべてを直した（2026-12-15）。
 
-すべて直すことに決めた（2026-12-15）。直した項目には【修正済み】と書き、定理の欄には直した後に成り立つ性質の定理を、テストの欄には回帰テスト（`fixed_*`。直す前の入力で、直した後の挙動を確かめる）を載せる。【修正済み】のない項目は、まだ直していない。
+- 「内容」の欄: 直す前の挙動と、直し方
+- 「Lean の定理」の欄: 直した後に成り立つ性質の定理。直す前の反例の定理（`Findings.lean` など）は、成り立たなくなるので削除した（Git の履歴にある）
+- 「Rust の回帰テスト」の欄: 直す前の反例の入力で、直した後の挙動を確かめるテスト（`fixed_*`）
 
-| # | 内容 | Lean の定理 | Rust の再現テスト |
+| # | 内容 | Lean の定理 | Rust の回帰テスト |
 |---|---|---|---|
-| 1 | 【修正済み】`sanitize_filename` が、Windows の予約名を返すことがある（200 バイトを超える入力。切り詰めと末尾の `.` の除去の後は、予約名を確認し直さない）。直し方: 予約名の確認を、切り詰めの後（最後）に行う。比較は ASCII の大文字・小文字を無視する（`eq_ignore_ascii_case`） | `Paths.sanitize_not_reserved`（仮定なし）、`Paths.sanitize_exReserved` | `tests/lean_findings.rs` の `fixed_sanitize_reserved_name_after_truncation` |
-| 2 | 【修正済み】`sanitize_filename` は冪等でない（連続する空白が 3 つ以上あると、1 回では詰め切れない。例: `"a   b"`。末尾が全角空白と `.` の入力でも、同じことが起きた）。直し方: 連続する ASCII の空白をすべて 1 個に詰め、末尾の「空白または `.`」をまとめて取り除く | `Paths.sanitize_idempotent`、`Paths.sanitize_three_spaces` | `tests/lean_findings.rs` の `fixed_sanitize_idempotent`。`tests/property_tests_extended.rs` の冪等性のプロパティも、結果をもう一度通す形に直した |
-| 3 | 【修正済み】`generate_unique_file_paths` の結果は入力の順序に依存する。基本パスが他と衝突しないファイルにも、連番が付くことがある（doc コメントの事後条件と食い違う）。直し方: 衝突しないファイルの基本パスを先に使用済みに入れ、衝突するファイルを入力順ではなく (ステム, 拡張子, `stable_id`, 入力の位置) の順に処理する | `Paths.generateUniqueFilePaths_base`、`Paths.generateUniqueFilePaths_perm`、`Paths.generateUniqueFilePaths_nodup`、`Paths.exXYZ_paths` | `tests/lean_findings.rs` の `fixed_unique_paths_order_independent` |
-| 4 | 【修正済み】有効なトークンなのに `remaining_seconds() == 0`（期限まで 1 秒未満のとき）。直し方: 残り秒数を切り上げる（期限内なら 1 以上） | `Auth.valid_iff_remaining_pos`、`Auth.remaining_pos_iff` | `tests/lean_findings.rs` の `fixed_valid_token_has_positive_remaining` |
-| 5 | 【修正済み】トークンの交換が失敗した後、同じフローでやり直すと、正しいコードを入れても必ず失敗する（フローが消費されている）。直し方: フローを取り除くのは、成功したときと期限切れのときだけにする | `Auth.retry_after_failed_exchange_succeeds`、`Auth.failed_exchange_keeps_flows`、`Auth.flow_removed_iff` | `tests/lean_findings.rs` の `fixed_retry_after_failed_exchange_succeeds_component`、`fixed_retry_after_failed_exchange_succeeds_service`。期限切れのフローが取り除かれることは `src/components/auth.rs` の `test_exchange_removes_expired_flow` |
-| 6 | ダウンロード中に別の操作（検索など）のエラーが届くと、ダウンロードは終わっていないのに「ダウンロード中でない」状態になり、キャンセルできない。その後、2 つ目のダウンロードを始められる | `Findings.orphan_reachable`、`Findings.two_batches_reachable` | `tests/lean_findings.rs` の `finding_error_during_download_orphans_batch_reproduces` |
-| 7 | 認証済みなのに認証中になる（セッションの復元の後に、認証 URL が届く） | `Findings.auth_overlap_reachable` | `tests/lean_findings.rs` の `finding_auth_url_after_session_restored_overlaps_reproduces` |
-| 8 | Client Secret が空の設定を読み込むと、資格情報が揃っていないのに `config_loaded = true` になる | `Findings.config_loaded_without_credentials` | `src/gui/config_io.rs` の `finding_config_loaded_without_credentials_reproduces` |
-| 9 | 認証していないのに、リトライで録画リストの画面になる | `Findings.recordings_without_session_reachable` | `tests/lean_findings.rs` の `finding_retry_fetch_without_session_shows_recordings_reproduces` |
-| 10 | 【修正済み】設定値の前提の欠落: (a) `requests_per_second = 0` でパニックする、(b) `concurrent_downloads = 0` でワーカーが 0 になり、何も処理されない。どちらも、設定の作り方の上では到達しなかった。直し方: `requests_per_second`・`burst_size` を `NonZeroU32`、`concurrent_downloads` を `NonZeroUsize` にする（0 を値として作れない） | なし（コードを読んで見つけたもの） | なし（0 を入れる再現テスト 2 件は、コンパイルできなくなるので削除した） |
-| 11 | 【修正済み】選択キー `UUID-識別子` があいまい。会議の UUID に `-` が含まれると、選んでいない会議のファイルが対象に入り、タスク ID も衝突する。Zoom の UUID が `-` を含まないかどうかは未確認。直し方: 選択を型（`Selection`）で持ち、録画リストの順に走査して選ばれているものを残す。タスク ID に通し番号を含める | `Selection.resolve_exact`、`Selection.taskIds_nodup`（どちらも仮定なし）、`Selection.ex_file_only`、`Selection.ex_meeting_only`、`Selection.ex_taskIds_differ` | `src/services_impl.rs` の `fixed_selection_key_unambiguous` |
+| 1 | `sanitize_filename` が、Windows の予約名を返すことがある（200 バイトを超える入力。切り詰めと末尾の `.` の除去の後は、予約名を確認し直さない）。直し方: 予約名の確認を、切り詰めの後（最後）に行う。比較は ASCII の大文字・小文字を無視する（`eq_ignore_ascii_case`） | `Paths.sanitize_not_reserved`（仮定なし）、`Paths.sanitize_exReserved` | `tests/lean_findings.rs` の `fixed_sanitize_reserved_name_after_truncation` |
+| 2 | `sanitize_filename` は冪等でない（連続する空白が 3 つ以上あると、1 回では詰め切れない。例: `"a   b"`。末尾が全角空白と `.` の入力でも、同じことが起きた）。直し方: 連続する ASCII の空白をすべて 1 個に詰め、末尾の「空白または `.`」をまとめて取り除く | `Paths.sanitize_idempotent`、`Paths.sanitize_three_spaces` | `tests/lean_findings.rs` の `fixed_sanitize_idempotent`。`tests/property_tests_extended.rs` の冪等性のプロパティも、結果をもう一度通す形に直した |
+| 3 | `generate_unique_file_paths` の結果は入力の順序に依存する。基本パスが他と衝突しないファイルにも、連番が付くことがある（doc コメントの事後条件と食い違う）。直し方: 衝突しないファイルの基本パスを先に使用済みに入れ、衝突するファイルを入力順ではなく (ステム, 拡張子, `stable_id`, 入力の位置) の順に処理する | `Paths.generateUniqueFilePaths_base`、`Paths.generateUniqueFilePaths_perm`、`Paths.generateUniqueFilePaths_nodup`、`Paths.exXYZ_paths` | `tests/lean_findings.rs` の `fixed_unique_paths_order_independent` |
+| 4 | 有効なトークンなのに `remaining_seconds() == 0`（期限まで 1 秒未満のとき）。直し方: 残り秒数を切り上げる（期限内なら 1 以上） | `Auth.valid_iff_remaining_pos`、`Auth.remaining_pos_iff` | `tests/lean_findings.rs` の `fixed_valid_token_has_positive_remaining` |
+| 5 | トークンの交換が失敗した後、同じフローでやり直すと、正しいコードを入れても必ず失敗する（フローが消費されている）。直し方: フローを取り除くのは、成功したときと期限切れのときだけにする | `Auth.retry_after_failed_exchange_succeeds`、`Auth.failed_exchange_keeps_flows`、`Auth.flow_removed_iff` | `tests/lean_findings.rs` の `fixed_retry_after_failed_exchange_succeeds_component`、`fixed_retry_after_failed_exchange_succeeds_service`。期限切れのフローが取り除かれることは `src/components/auth.rs` の `test_exchange_removes_expired_flow` |
+| 6 | ダウンロード中に別の操作（検索など）のエラーが届くと、ダウンロードは終わっていないのに「ダウンロード中でない」状態になり、キャンセルできなかった。その後、2 つ目のダウンロードを始められた。直し方: エラーを、どの操作のエラーかで扱い分ける（`handle_error`）。ダウンロードを終わらせるのは、ダウンロードのエラーだけ。ダウンロードの状態は `DownloadPhase` で持つ（ダウンロード中なら、制御のハンドルを必ず持つ） | `AppDesign.other_errors_keep_download`、`AppDesign.flat_noOrphan`、`AppDesign.flat_singleBatch`、`AppDesign.orphanTrace_keeps_control`、`AppDesign.twoBatchesTrace_cannot_start_second` | `tests/lean_findings.rs` の `fixed_error_during_download_keeps_batch` |
+| 7 | 認証済みなのに認証中になった（セッションの復元の後に、認証 URL が届く）。直し方: 認証済みのときに届いた認証 URL は使わない。認証の状態は `View` の枝で持つ（認証中かつ認証済み、は書けない） | `AppDesign.authUrlGenerated_keeps_signedIn`、`AppDesign.flat_authExclusive`、`AppDesign.authOverlapTrace_stays_signedIn` | `tests/lean_findings.rs` の `fixed_auth_url_after_session_restored_keeps_signed_in` |
+| 8 | Client Secret が空の設定を読み込むと、資格情報が揃っていないのに「設定を読み込み済み」のフラグが真になり、「認証」タブが出た。直し方: このフラグをなくし、「認証」タブは、Client ID と Client Secret がともに空でないときだけ出す（読込でも編集でも同じ条件） | `AppDesign.flat_authTab_iff_credsFilled`、`AppDesign.emptyConfigTrace_hides_auth_tab` | `src/gui/config_io.rs` の `fixed_auth_tab_needs_credentials_after_load` |
+| 9 | 認証していないのに、リトライ（または、進捗の画面でのダウンロードの終了）で録画リストの画面になった。直し方: 録画リストの画面は、認証済みの枝（`SignedInScreen`）にしか置かない。録画リストの画面へ行く遷移は、認証済みでなければ認証画面にする（`View::show_recordings_or_auth`） | `AppDesign.flat_recordingsNeedsSession`、`AppDesign.retry_without_session`、`AppDesign.finish_on_progress_without_session`、`AppDesign.recordingsWithoutSessionTrace_goes_to_auth`、`AppDesign.recordingsWithoutSessionTrace2_goes_to_auth` | `tests/lean_findings.rs` の `fixed_retry_fetch_without_session_shows_auth` |
+| 10 | 設定値の前提の欠落: (a) `requests_per_second = 0` でパニックする、(b) `concurrent_downloads = 0` でワーカーが 0 になり、何も処理されない。どちらも、設定の作り方の上では到達しなかった。直し方: `requests_per_second`・`burst_size` を `NonZeroU32`、`concurrent_downloads` を `NonZeroUsize` にする（0 を値として作れない） | なし（コードを読んで見つけたもの） | なし（0 を入れる再現テスト 2 件は、コンパイルできなくなるので削除した） |
+| 11 | 選択キー `UUID-識別子` があいまい。会議の UUID に `-` が含まれると、選んでいない会議のファイルが対象に入り、タスク ID も衝突する。Zoom の UUID が `-` を含まないかどうかは未確認。直し方: 選択を型（`Selection`）で持ち、録画リストの順に走査して選ばれているものを残す。タスク ID に通し番号を含める | `Selection.resolve_exact`、`Selection.taskIds_nodup`（どちらも仮定なし）、`Selection.ex_file_only`、`Selection.ex_meeting_only`、`Selection.ex_taskIds_differ` | `src/services_impl.rs` の `fixed_selection_key_unambiguous` |
 
-このほかに、「認証開始」は結果が届くまで何度でも押せて、認証 URL の生成が同時に 2 つ動く（`Findings.double_auth_url_reachable`）。専用の再現テストはないが、`app_trace.tsv` の 3 本目の列がこの操作で、照合テストが実物のボタンで再生している。6・7・8・9 の操作の列も、`app_trace.tsv` の先頭の 6 本に入っている。
+このほかに、「認証開始」と「認証完了」は、結果が届くまで何度でも押せて、認証 URL の生成（認可コードの交換）が同時に 2 つ動いた。これも直した。
 
-「認証完了」も同じで、結果が届く前にもう一度押せて、認可コードの交換が同時に 2 つ動く。対応する定理はないが、`app_trace.tsv` の末尾の列がこの操作を含み、照合テストが実物のボタンで再生している。
+- 直し方: 処理中の印（`auth_url_requested`・`exchanging`）を持ち、印が立っている間はボタンを押せない表示にして、関数の入口でも無視する。検索（`is_searching`）も、関数の入口で同じ確認をする
+- Lean の定理: `AppState.enabled_single_flight`、`AppDesign.startAuth_noop_while_requested`、`AppDesign.completeAuth_noop_while_exchanging`、`AppDesign.search_noop_while_searching`、`AppDesign.doubleAuthUrlTrace_cannot_start_second`、`AppDesign.doubleExchangeTrace_cannot_start_second`
+- Rust のテスト: `tests/gui_tests/app_trace_tests.rs` の `app_trace_reads_buttons_disabled_while_in_flight`（ボタンの表示）、`src/gui/actions.rs` の `test_auth_operations_are_single_flight_at_entry`・`test_search_is_single_flight_at_entry`（関数の入口）
+
+6〜9 と 2 回押しの操作の列は、`app_trace.tsv` の先頭の 7 本（`AppTrace.fixedWalks`）に入っていて、照合テストが実物のボタンのクリックで再生している。
 
 ## モデルや実装を変えたとき
 
-1. モデルが写している Rust の関数（対応表の「実装」）を変えたら、モデルも合わせて変える。
+1. モデルが写している Rust の関数（対応表の「実装」）を変えたら、モデルも合わせて変える。E（GUI の状態機械）は、モデルが仕様なので、先にモデル（`dstep`・`enabled`）を変え、実装をそれに合わせる。
 2. `cd formal && lake build --wfail` で証明が通ることを確かめ、`lake env lean ZvmSpec/Audit.lean` で監査をやり直す。
 3. `lake exe vectors` で表を作り直し、`cargo test --all-features` で照合する。作り直した表はコミットする（CI が、作り直した表とコミット済みの表の差を検査する）。表は手で編集しない。
 
 判断の基準:
 
 - 証明が通らないとき: `sorry` は残さない。定理に仮定を足して弱めるか、反例を探す。弱めたら、対応表の「仮定」に書く。
-- 照合テストが失敗したとき: モデルは実装を写すものなので、まずモデルの誤りとして調べて直す。実装が doc コメントの契約に反している場合は、モデルは実装どおりにし、契約のほうを反例として記録して、再現テスト（`finding_*_reproduces`）を足す。
-- 反例の挙動を直したとき: 再現テストを「期待する挙動」の assert に書き換えて名前を `fixed_*` にし、モデルも直す。`Findings.lean` などの該当の定理は成り立たなくなるので、成り立つ性質の証明に置き換える。
-- `lake exe vectors` が「歩行 N に、起こり得ない出来事が含まれています」で止まったとき: 手で書いた出来事の列が、変えた後のモデルでは起こり得なくなっている（番号が 0〜5 なら `AppTrace.findingWalks` の反例の列、最後の番号なら `AppTrace.extraWalks`）。モデルの変更が意図どおりなら、その列を直す。
+- 照合テストが失敗したとき（A〜D、F〜H）: モデルは実装を写すものなので、まずモデルの誤りとして調べて直す。実装が doc コメントの契約に反している場合は、モデルは実装どおりにし、契約のほうを反例として記録して、再現テスト（`finding_*_reproduces`）を足す。
+- 照合テストが失敗したとき（E）: モデルが仕様なので、まず実装の誤りとして調べて直す。モデルのほうが不自然だと分かった場合は、モデルを変えて、定理と表を作り直す。
+- 反例の挙動を直したとき: 再現テストを「期待する挙動」の assert に書き換えて名前を `fixed_*` にし、モデルも直す。反例の定理は成り立たなくなるので、成り立つ性質の証明に置き換える。
+- `lake exe vectors` が「歩行 N に、起こり得ない出来事が含まれています」で止まったとき: 手で書いた出来事の列が、変えた後のモデルでは起こり得なくなっている（番号が 0〜6 なら `AppTrace.fixedWalks`、末尾の 10 本なら `AppTrace.extraWalks`）。モデルの変更が意図どおりなら、その列を直す。
 
 ## CI
 
-`.github/workflows/ci.yml` の `lean` ジョブが、`lake build --wfail`、公理の監査、禁止語の検査、表の作り直しとコミット済みの表との比較を実行する。Rust 側の照合テストと再現テストは、`windows` ジョブの `cargo test --locked --all-features` に含まれる。
+`.github/workflows/ci.yml` の `lean` ジョブが、`lake build --wfail`、公理の監査、禁止語の検査、表の作り直しとコミット済みの表との比較を実行する。Rust 側の照合テストと回帰テストは、`windows` ジョブの `cargo test --locked --all-features` に含まれる。

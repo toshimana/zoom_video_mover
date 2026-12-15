@@ -62,7 +62,9 @@ impl ZoomDownloaderApp {
     /// - status / ログを更新する
     ///
     /// # 事後条件
-    /// - 読込成功時: client_id / client_secret が更新され config_loaded = true
+    /// - 読込成功時: client_id / client_secret が更新される（「認証」タブは、両方が空でないときだけ出る）。
+    ///   未認証（コード待ちでない）で資格情報が揃っていれば、保存済みセッションの復元を 1 つ起動する
+    ///   （Lean: `dstep` の `.loadConfig`）
     /// - ファイルが存在しない場合: サンプル設定ファイルが作成される
     /// - 読込・パースに失敗した場合: 既存ファイルは一切変更されず、エラーが表示される
     fn load_config_from(&mut self, path: &str) {
@@ -70,7 +72,6 @@ impl ZoomDownloaderApp {
             Ok(config) => {
                 self.client_id = config.client_id;
                 self.client_secret = config.client_secret;
-                self.config_loaded = true;
                 self.status = StatusLine::info("Configuration loaded");
                 self.restore_session();
             }
@@ -186,7 +187,7 @@ mod tests {
         app.load_config_from(path.to_str().unwrap());
 
         assert_eq!(std::fs::read(&path).unwrap(), original.to_vec());
-        assert!(!app.config_loaded());
+        assert!(!app.credentials_filled());
         assert!(
             app.status_message()
                 .contains("Failed to load configuration"),
@@ -239,19 +240,27 @@ mod tests {
         );
     }
 
-    /// 項目 8（形式モデルの指摘の確認）: Secret が空の設定を読み込んでも `config_loaded` が真になる。
+    /// 項目 8 の回帰テスト: Secret が空の設定を読み込んでも、「認証」タブは出ない。
+    /// 資格情報を編集して揃えると出て、また空にすると消える（読込でも編集でも、同じ条件で決まる）。
     ///
-    /// - Lean: `Findings.lean` の `config_loaded_without_credentials`
-    /// - Rust: `load_config_from`（上）は `config_loaded = true` を無条件に設定する。
-    ///   `on_credentials_edited`（`src/gui/state.rs:256-262`）の事後条件
-    ///   「config_loaded == (client_id と client_secret がともに空でない)」と食い違う。
+    /// - 元の反例: 同じ読込で `config_loaded` が真になり、「認証」タブが出た。`load_config_from` が
+    ///   `config_loaded = true` を無条件に設定し、`on_credentials_edited` の事後条件
+    ///   「config_loaded == (client_id と client_secret がともに空でない)」と食い違っていた。
+    ///   直す前の Lean の定理は `Findings.lean` の `config_loaded_without_credentials`（削除した）。
+    /// - 直した箇所: `config_loaded`（と `on_credentials_edited`）をなくした。「認証」タブの表示は、
+    ///   `src/gui/mod.rs` の `visible_tabs` が、資格情報がともに空でないかどうかだけで決める。
+    /// - Lean: `AppState.lean` の `enabled` の `.clickTab .auth`、`AppDesign.lean` の
+    ///   `flat_authTab_iff_credsFilled`、`emptyConfigTrace_hides_auth_tab`（照合の表の歩行 4）
     /// - 公開の入口は設定画面の「設定を読込」ボタンの描画中だけなので、同じモジュール内から `load_config_from` を呼ぶ。
     ///   実サービス（`AppServices::default()`）が、Secret が空の実ファイルを読む経路で確かめる
     ///   （Secret が空なら `restore_session` は何もしないので、保存済みトークンには触れない）。
-    ///
-    /// この挙動を直したら、このテストは `config_loaded` が偽になる（または読込が失敗する）ことを期待する形に書き換える。
     #[test]
-    fn finding_config_loaded_without_credentials_reproduces() {
+    fn fixed_auth_tab_needs_credentials_after_load() {
+        let has_auth_tab = |app: &ZoomDownloaderApp| {
+            app.visible_tabs()
+                .iter()
+                .any(|(_, screen)| *screen == crate::gui::AppScreen::Auth)
+        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "client_id = \"abc\"\nclient_secret = \"\"\n").unwrap();
@@ -261,11 +270,13 @@ mod tests {
 
         assert_eq!(app.client_id, "abc");
         assert_eq!(app.client_secret, "");
-        assert!(app.config_loaded(), "{}", app.status_message());
         assert_eq!(app.status_message(), "Configuration loaded");
+        assert!(!has_auth_tab(&app), "Secret が空なのに「認証」タブが出た");
 
-        // 同じ状態で資格情報を編集すると、事後条件どおり偽になる
-        app.on_credentials_edited();
-        assert!(!app.config_loaded());
+        // 資格情報を編集して揃えると出る。片方を空にすると消える
+        app.client_secret = "secret".to_string();
+        assert!(has_auth_tab(&app));
+        app.client_id.clear();
+        assert!(!has_auth_tab(&app));
     }
 }

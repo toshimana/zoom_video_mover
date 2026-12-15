@@ -10,7 +10,7 @@ use super::fixtures::{auth_app, error_app, progress_app, recordings_app, AUTH_UR
 use super::helpers::{create_test_app, test_session};
 use super::screenshot::render_app_to_png;
 use std::path::PathBuf;
-use zoom_video_mover_lib::gui::{AppScreen, ZoomDownloaderApp};
+use zoom_video_mover_lib::gui::{AppMessage, AppScreen, ErrorReport, ZoomDownloaderApp};
 
 /// スナップショット出力ディレクトリ
 fn snapshots_dir() -> PathBuf {
@@ -38,7 +38,7 @@ fn screenshot_config_screen() {
 #[test]
 fn screenshot_auth_screen() {
     let mut app = create_test_app();
-    app.set_config_loaded(true);
+    app.set_credentials("id", "secret");
     app.set_current_screen(AppScreen::Auth);
     generate_screenshot(&mut app, "auth_screen.png");
 }
@@ -47,7 +47,7 @@ fn screenshot_auth_screen() {
 #[test]
 fn screenshot_recordings_screen() {
     let mut app = create_test_app();
-    app.set_config_loaded(true);
+    app.set_credentials("id", "secret");
     app.set_auth_session(Some(test_session("test_token")));
     app.set_current_screen(AppScreen::Recordings);
     generate_screenshot(&mut app, "recordings_screen.png");
@@ -65,9 +65,15 @@ fn screenshot_progress_screen() {
 /// エラー画面のスクリーンショット成果物を生成する
 #[test]
 fn screenshot_error_screen() {
+    // エラー画面はエラーの内容を持つので、エラーのメッセージを送って作る（描画の前に反映される）
     let mut app = create_test_app();
-    app.set_error_message("Test error: connection timeout".to_string());
-    app.set_current_screen(AppScreen::Error);
+    app.sender()
+        .send(AppMessage::Error(ErrorReport::general(
+            "Test error: connection timeout",
+        )))
+        .unwrap();
+    app.process_messages_for_test();
+    assert_eq!(app.current_screen(), &AppScreen::Error);
     generate_screenshot(&mut app, "error_screen.png");
 }
 

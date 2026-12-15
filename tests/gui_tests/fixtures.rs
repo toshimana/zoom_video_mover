@@ -83,11 +83,10 @@ pub fn log_lines() -> Vec<String> {
     v
 }
 
-/// 認証済みで設定を読み込み済みのアプリ（指定のサービス付き）
+/// 認証済みで資格情報を入力済み（「認証」タブが出る）のアプリ（指定のサービス付き）
 fn authenticated_app_with(services: AppServices) -> ZoomDownloaderApp {
     let mut app = ZoomDownloaderApp::new_with_services(services);
     app.set_credentials("diagclient01", "diagsecret02");
-    app.set_config_loaded(true);
     app.set_auth_session(Some(test_session("diag_token")));
     app
 }
@@ -103,7 +102,6 @@ pub fn config_app() -> ZoomDownloaderApp {
 pub fn auth_app_with(url: &str, services: AppServices) -> ZoomDownloaderApp {
     let mut app = ZoomDownloaderApp::new_with_services(services);
     app.set_credentials("diagclient01", "diagsecret02");
-    app.set_config_loaded(true);
     app.set_current_screen(AppScreen::Auth);
     app.sender()
         .send(AppMessage::AuthUrlGenerated(url.to_string()))

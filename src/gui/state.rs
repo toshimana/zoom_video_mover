@@ -4,8 +4,11 @@
 //! 進捗画面の表示状態 `DownloadView` を持つ。描画は行わない。
 
 use super::theme::{ERROR_TEXT, SUCCESS_TEXT};
+use super::view::{AuthPhase, DownloadPhase, ErrorView, Screen, View};
 use super::{AppScreen, LogEntry, LogLevel, ZoomDownloaderApp, DOWNLOAD_LOG_CAPACITY};
-use crate::messages::{AppMessage, DownloadProgressEvent, ErrorReport, OverallProgressSnapshot};
+use crate::messages::{
+    AppMessage, DownloadProgressEvent, ErrorReport, OverallProgressSnapshot, RetryAction,
+};
 use eframe::egui;
 
 /// ログエントリの最大保持件数（超えた分は古いものから捨てる）
@@ -207,20 +210,26 @@ impl ZoomDownloaderApp {
         }
     }
 
-    /// ダウンロード終了時の共通状態リセット
+    /// ダウンロードの状態を終える（画面は変えない）
     ///
     /// # 事後条件
-    /// - ダウンロード中・一時停止・キャンセル中フラグが解除され、制御ハンドルが破棄される
-    /// - 進捗画面を表示中なら録画リスト画面へ戻る（ログは「ダウンロード」タブで引き続き確認できる）
-    fn finish_download(&mut self) {
-        self.is_downloading = false;
-        self.is_download_paused = false;
-        self.is_cancelling = false;
-        self.download_control = None;
+    /// - download == Idle（制御のハンドルを手放す）。進行中のファイルの表示を消す
+    fn end_download(&mut self) {
+        self.download = DownloadPhase::Idle;
         self.download_view.active_files.clear();
         self.download_view.current_file = None;
-        if self.current_screen == AppScreen::Progress {
-            self.current_screen = AppScreen::Recordings;
+    }
+
+    /// ダウンロードのバッチが終わった（完了・キャンセル）。Lean: `AppDesign.finishBatch`
+    ///
+    /// # 事後条件
+    /// - `end_download` の事後条件
+    /// - 進捗画面を表示中なら、録画リストの画面へ戻る（認証済みでなければ認証画面）。
+    ///   ログは「ダウンロード」タブで引き続き確認できる
+    fn finish_download(&mut self) {
+        self.end_download();
+        if self.view.screen_kind() == AppScreen::Progress {
+            self.view.show_recordings_or_auth();
         }
     }
 
@@ -253,14 +262,6 @@ impl ZoomDownloaderApp {
         }
     }
 
-    /// 資格情報（Client ID / Secret）が編集されたときに設定済みフラグを更新する
-    ///
-    /// # 事後条件
-    /// - config_loaded == (client_id と client_secret がともに空でない)
-    pub fn on_credentials_edited(&mut self) {
-        self.config_loaded = !self.client_id.is_empty() && !self.client_secret.is_empty();
-    }
-
     /// 受信済みのメッセージをすべて状態へ反映する
     ///
     /// # 副作用
@@ -274,30 +275,49 @@ impl ZoomDownloaderApp {
         }
     }
 
-    /// メッセージ1件を状態へ反映する
+    /// メッセージ1件を状態へ反映する（Lean: `AppDesign.dstep` の、処理の結果の出来事）
+    ///
+    /// 処理中の印（`auth_url_requested`・`exchanging`・`is_searching`・ダウンロードの状態）は、
+    /// その処理の結果のメッセージでだけ下ろす（Lean: `flags_cleared_only_by_result`）。
     ///
     /// # 事後条件
-    /// - Error: 認証中・検索中・ダウンロード中の状態がすべて解除され、エラー画面になる
+    /// - AuthUrlGenerated: 生成中の印を下ろす。未認証ならコード待ちになる（認可コードの欄はそのまま）。
+    ///   コード待ちなら表示中の URL を届いた URL に置き換える。認証済みなら URL は使わない。画面は変えない
+    /// - AuthComplete: 交換中の印を下ろし、認証済みにして録画リストの画面へ
+    /// - SessionRestored: 未認証（コード待ちでない）のときだけ認証済みにする。画面は変えない
+    /// - Error: `ErrorReport.retry` の操作のエラーとして扱う（`handle_error`）
     /// - LogExportFailed: ステータスバー（エラー色）とログ（と標準エラー）に理由が出るだけで、画面・エラーの内容・リトライ・
     ///   認証中/検索中/ダウンロード中の状態は変わらない
-    /// - DownloadComplete / DownloadCancelled: ダウンロード中の状態が解除される
+    /// - DownloadComplete / DownloadCancelled: ダウンロードの状態を終える（`finish_download`）
     fn apply_message(&mut self, msg: AppMessage) {
         match msg {
             AppMessage::AuthUrlGenerated(url) => {
-                self.auth_url = Some(url);
-                self.is_authenticating = true;
-                self.status = StatusLine::info(STATUS_AUTH_URL_READY);
+                self.auth_url_requested = false;
+                match &mut self.view {
+                    View::SignedOut { code, .. } => {
+                        let code = std::mem::take(code);
+                        self.view.set_auth(AuthPhase::AwaitingCode { url, code });
+                        self.status = StatusLine::info(STATUS_AUTH_URL_READY);
+                    }
+                    // 認証サービスは最後に生成したフローを待っているので、古い URL を見せ続けない
+                    // （モデルは URL の中身を持たないので、置き換えても状態は変わらない）
+                    View::AwaitingCode { url: shown, .. } => {
+                        *shown = url;
+                        self.status = StatusLine::info(STATUS_AUTH_URL_READY);
+                    }
+                    // 認証済みなら、届いた URL は使わない
+                    View::SignedIn { .. } => {}
+                }
             }
             AppMessage::AuthComplete(session) => {
-                self.auth_session = Some(session);
-                self.is_authenticating = false;
-                self.auth_code.clear();
-                self.current_screen = AppScreen::Recordings;
+                self.exchanging = false;
+                self.view.set_auth(AuthPhase::SignedIn(session));
+                self.view.show_recordings_or_auth();
                 self.status = StatusLine::info("Authentication completed.");
             }
             AppMessage::SessionRestored(session) => {
-                if self.auth_session.is_none() && !self.is_authenticating {
-                    self.auth_session = Some(session);
+                if matches!(self.view, View::SignedOut { .. }) {
+                    self.view.set_auth(AuthPhase::SignedIn(session));
                     self.status = StatusLine::info("Signed in using the saved session.");
                     self.add_log_entry(
                         LogLevel::Info,
@@ -366,33 +386,49 @@ impl ZoomDownloaderApp {
                 self.status = StatusLine::error(text.clone());
                 self.add_log_entry(LogLevel::Error, text, None);
             }
-            AppMessage::Error(report) => {
-                let ErrorReport {
-                    message: err,
-                    kind,
-                    retry,
-                } = report;
-                self.is_authenticating = false;
-                if self.is_downloading {
-                    self.finish_download();
-                }
-                self.is_searching = false;
-                self.error_kind = kind;
-                self.error_retry = retry;
-                self.error_message = err.clone();
-                self.error_details = format!(
-                    "Timestamp: {}",
-                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-                );
-                self.current_screen = AppScreen::Error;
-                self.status = StatusLine::error(format!("Error: {}", err));
-                self.add_log_entry(
-                    LogLevel::Error,
-                    err,
-                    Some("Application error occurred".to_string()),
-                );
-            }
+            AppMessage::Error(report) => self.handle_error(report),
         }
+    }
+
+    /// エラーの処理。どの操作のエラーか（`ErrorReport.retry`）で扱いを分ける。Lean: `AppDesign.onError`
+    ///
+    /// # 事後条件
+    /// - コード待ちなら解く（認証 URL と認可コードは残す）。ほかの認証の状態は変えない
+    /// - その操作の処理中の印だけを下ろす: 認証 URL の生成 → `auth_url_requested`、交換 → `exchanging`、
+    ///   検索 → `is_searching`、ダウンロード → ダウンロードの状態（Idle。ログは足さない）。
+    ///   ほかの操作のエラーでは、ダウンロードは続き（ハンドルを持ったまま）、キャンセルもできる
+    /// - 操作を持たないエラー（`retry` が None。本体のコードは送らない）は、どの印も下ろさない
+    /// - 画面は、エラーの内容とリトライの操作を持つエラー画面になる
+    /// - 資格情報・録画リスト・選択・ダウンロードのログは変えない
+    fn handle_error(&mut self, report: ErrorReport) {
+        let ErrorReport {
+            message: err,
+            kind,
+            retry,
+        } = report;
+        match retry {
+            Some(RetryAction::GenerateAuthUrl) => self.auth_url_requested = false,
+            Some(RetryAction::ExchangeToken) => self.exchanging = false,
+            Some(RetryAction::FetchRecordings) => self.is_searching = false,
+            Some(RetryAction::Download) => self.end_download(),
+            None => {}
+        }
+        self.view.stop_awaiting_code();
+        self.view.set_screen(Screen::Error(ErrorView {
+            message: err.clone(),
+            details: format!(
+                "Timestamp: {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+            ),
+            kind,
+            retry,
+        }));
+        self.status = StatusLine::error(format!("Error: {}", err));
+        self.add_log_entry(
+            LogLevel::Error,
+            err,
+            Some("Application error occurred".to_string()),
+        );
     }
 }
 

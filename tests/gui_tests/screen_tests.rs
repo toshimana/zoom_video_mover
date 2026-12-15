@@ -4,10 +4,16 @@ use super::helpers::{create_test_app, mock_services, run_frame, test_session};
 /// egui::Context::default() + helpers::run_frame（ctx.run_ui の中で
 /// app.update_logic → app.update_ui）パターンで
 /// 各画面のレンダリングがパニックしないことを検証する（レイアウトの検証は layout_tests.rs）。
-use zoom_video_mover_lib::gui::AppScreen;
-use zoom_video_mover_lib::gui::ZoomDownloaderApp;
+use zoom_video_mover_lib::gui::{AppMessage, AppScreen, ErrorReport, ZoomDownloaderApp};
 use zoom_video_mover_lib::services::MockConfigService;
 use zoom_video_mover_lib::Config;
+
+/// リトライのない（種類不明の）エラーを送る。次のフレームの `update_logic` でエラー画面になる
+fn send_error(app: &mut ZoomDownloaderApp, message: &str) {
+    app.sender()
+        .send(AppMessage::Error(ErrorReport::general(message)))
+        .unwrap();
+}
 
 /// headless contextで1フレーム（update_logic → update_ui）を実行するヘルパー
 fn run_update_ui(app: &mut ZoomDownloaderApp) {
@@ -36,7 +42,7 @@ fn ui002_config_screen_renders() {
 #[test]
 fn ui003_auth_screen_renders() {
     let mut app = create_test_app();
-    app.set_config_loaded(true);
+    app.set_credentials("id", "secret");
     app.set_current_screen(AppScreen::Auth);
     run_update_ui(&mut app);
 }
@@ -45,7 +51,7 @@ fn ui003_auth_screen_renders() {
 #[test]
 fn ui004_recordings_screen_renders() {
     let mut app = create_test_app();
-    app.set_config_loaded(true);
+    app.set_credentials("id", "secret");
     app.set_auth_session(Some(test_session("test_token")));
     app.set_current_screen(AppScreen::Recordings);
     run_update_ui(&mut app);
@@ -61,19 +67,22 @@ fn ui005_progress_screen_renders() {
 }
 
 /// UI-006: Error画面レンダリング
+///
+/// エラー画面はエラーの内容を持つ（内容のないエラー画面は表せない）ので、エラーのメッセージを送って作る
+/// （メッセージは描画の前の `update_logic` で反映される）。
 #[test]
 fn ui006_error_screen_renders() {
     let mut app = create_test_app();
-    app.set_error_message("Test error message".to_string());
-    app.set_current_screen(AppScreen::Error);
+    send_error(&mut app, "Test error message");
     run_update_ui(&mut app);
+    assert_eq!(app.current_screen(), &AppScreen::Error);
 }
 
 /// UI-007: 全画面順次レンダリング
 #[test]
 fn ui007_all_screens_render_sequentially() {
     let mut app = create_test_app();
-    app.set_config_loaded(true);
+    app.set_credentials("id", "secret");
     app.set_auth_session(Some(test_session("token")));
 
     // Config画面
@@ -94,9 +103,9 @@ fn ui007_all_screens_render_sequentially() {
     run_update_ui(&mut app);
 
     // Error画面
-    app.set_error_message("error".to_string());
-    app.set_current_screen(AppScreen::Error);
+    send_error(&mut app, "error");
     run_update_ui(&mut app);
+    assert_eq!(app.current_screen(), &AppScreen::Error);
 }
 
 /// UI-008: load_config Mock呼び出し検証
@@ -127,8 +136,8 @@ fn ui008_load_config_uses_mock_service() {
 
     let mut app = ZoomDownloaderApp::new_with_services(services);
 
-    // 状態確認：初期状態
-    assert!(!app.config_loaded());
+    // 状態確認：初期状態（資格情報は空なので、「認証」タブは出ない）
+    assert!(!app.credentials_filled());
 
     // update_uiがパニックしないことを検証
     run_update_ui(&mut app);

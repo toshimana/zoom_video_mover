@@ -104,8 +104,9 @@ impl ZoomDownloaderApp {
 
             // PR004 & PR005: 制御ボタン
             button_row(ui, |ui| {
-                let controls_enabled = self.is_downloading && !self.is_cancelling;
-                if self.is_download_paused {
+                let controls_enabled =
+                    self.download.is_downloading() && !self.download.is_cancelling();
+                if self.download.is_paused() {
                     let resume_button =
                         egui::Button::new(egui::RichText::new("再開").color(TEXT_ON_PRIMARY))
                             .fill(BTN_SAVE)
@@ -127,7 +128,7 @@ impl ZoomDownloaderApp {
 
                 ui.add_space(8.0);
 
-                let cancel_label = if self.is_cancelling {
+                let cancel_label = if self.download.is_cancelling() {
                     "キャンセル中..."
                 } else {
                     "キャンセル"

@@ -6,6 +6,5 @@ import ZvmSpec.AppState
 import ZvmSpec.Auth
 import ZvmSpec.Paths
 import ZvmSpec.Selection
-import ZvmSpec.Findings
 import ZvmSpec.AppDesign
 import ZvmSpec.AppTrace

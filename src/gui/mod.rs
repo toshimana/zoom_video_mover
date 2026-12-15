@@ -3,6 +3,7 @@
 //! # モジュール構成
 //! - `mod.rs`: アプリ本体 `ZoomDownloaderApp` の定義・構築・フレーム更新（ヘッダー・タブ・ステータスバー）
 //! - `theme`: カラーパレット・フォント・スタイル・共通フレーム
+//! - `view`: 状態の型（認証の状態と画面の組 `View`、ダウンロードの状態 `DownloadPhase`）
 //! - `state`: メッセージ処理（状態リデューサ）と進捗表示状態
 //! - `actions`: ユーザー操作（認証・検索・ダウンロードの起動と制御、リトライ、ログ出力）
 //! - `config_io`: 設定ファイルの読み書き
@@ -19,6 +20,7 @@ mod state;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
 mod theme;
+mod view;
 
 pub use crate::messages::{
     AppMessage, DownloadProgressEvent, ErrorKind, ErrorReport, OverallProgressSnapshot,
@@ -27,8 +29,6 @@ pub use crate::messages::{
 pub use theme::setup_gui_appearance;
 
 use crate::components::api::RecordingSearchResponse;
-use crate::components::auth::TokenProvider;
-use crate::components::download::DownloadControl;
 use crate::services_impl::AppServices;
 use eframe::egui;
 use egui::Color32;
@@ -40,6 +40,7 @@ use theme::{
     button_row, pin_bottom, text_row, text_row_height, BG_BASE, BG_CARD, BORDER_DEFAULT, PRIMARY,
     TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use view::{DownloadPhase, Screen, View};
 
 /// ウィンドウの初期サイズ（幅, 高さ。論理ピクセル）
 ///
@@ -56,7 +57,8 @@ const BUSY_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
 /// ステータスバーの文字の大きさ
 const STATUS_TEXT_SIZE: f32 = 14.0;
 
-#[derive(Debug, PartialEq)]
+/// 画面の種類（表示中の画面は `View` が持つ。これは表示とテストのために、そこから計算する）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
     Config,     // SC002: 設定画面
     Auth,       // SC003: 認証画面
@@ -65,29 +67,30 @@ pub enum AppScreen {
     Error,      // SC006: エラー表示画面
 }
 
+/// アプリの状態
+///
+/// 状態の形は Lean の `formal/ZvmSpec/AppDesign.lean` の `DApp` と同じ（`view.rs` を参照）。
+/// 遷移は同じファイルの `dstep` のとおり（メッセージは `state.rs` の `apply_message`、
+/// 利用者の操作は `actions.rs` と `config_io.rs`）。
 pub struct ZoomDownloaderApp {
     // UI State
-    current_screen: AppScreen,
     client_id: String,
     client_secret: String,
     from_date: String,
     to_date: String,
     output_dir: String,
-    auth_code: String,
 
     // App State
-    config_loaded: bool,
-    auth_url: Option<String>,
-    is_authenticating: bool,
-    is_downloading: bool,
+    /// 認証の状態と、表示中の画面
+    view: View,
+    /// ダウンロードの状態（制御のハンドルを含む）
+    download: DownloadPhase,
+    /// 認証 URL の生成が動いている（結果のメッセージを処理するまで真。同時に 1 つまで）
+    auth_url_requested: bool,
+    /// 認可コードの交換が動いている（結果のメッセージを処理するまで真。同時に 1 つまで）
+    exchanging: bool,
+    /// 録画の検索が動いている（結果のメッセージを処理するまで真。同時に 1 つまで）
     is_searching: bool,
-    is_download_paused: bool,
-    /// キャンセル要求済みで、ワーカーの停止を待っている
-    is_cancelling: bool,
-    /// 実行中ダウンロードの一時停止・再開・キャンセル制御
-    download_control: Option<DownloadControl>,
-    /// 認証セッション（API呼び出し・ダウンロードは都度ここから有効なトークンを取得する）
-    auth_session: Option<Arc<dyn TokenProvider>>,
 
     // Recordings Data
     recordings: Option<RecordingSearchResponse>,
@@ -102,13 +105,6 @@ pub struct ZoomDownloaderApp {
     /// ダウンロードログ（最大 DOWNLOAD_LOG_CAPACITY 行）
     download_log: VecDeque<String>,
     download_view: DownloadView,
-
-    // Error State
-    error_message: String,
-    error_details: String,
-    error_kind: ErrorKind,
-    /// エラー画面の「リトライ」で再実行する操作
-    error_retry: Option<RetryAction>,
 
     // Logging
     log_entries: Vec<LogEntry>,
@@ -165,32 +161,22 @@ impl ZoomDownloaderApp {
     pub fn new_with_services(services: AppServices) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
-            current_screen: AppScreen::Config,
             client_id: String::new(),
             client_secret: String::new(),
             from_date: String::new(),
             to_date: String::new(),
             output_dir: String::new(),
-            auth_code: String::new(),
-            config_loaded: false,
-            auth_url: None,
-            is_authenticating: false,
-            is_downloading: false,
+            view: View::initial(),
+            download: DownloadPhase::Idle,
+            auth_url_requested: false,
+            exchanging: false,
             is_searching: false,
-            is_download_paused: false,
-            is_cancelling: false,
-            download_control: None,
-            auth_session: None,
             recordings: None,
             selected_recordings: std::collections::HashSet::new(),
             search_warning: None,
             status: StatusLine::info("Ready"),
             download_log: VecDeque::new(),
             download_view: DownloadView::default(),
-            error_message: String::new(),
-            error_details: String::new(),
-            error_kind: ErrorKind::General,
-            error_retry: None,
             log_entries: Vec::new(),
             receiver,
             sender,
@@ -264,7 +250,7 @@ impl ZoomDownloaderApp {
                     self,
                     status_bar_height,
                     8.0,
-                    |ui, app| match app.current_screen {
+                    |ui, app| match app.view.screen_kind() {
                         AppScreen::Config => app.render_config(ui),
                         AppScreen::Auth => app.render_auth(ui),
                         AppScreen::Recordings => app.render_recordings(ui),
@@ -275,39 +261,58 @@ impl ZoomDownloaderApp {
                 );
             });
 
-        if self.is_downloading || self.is_searching {
+        if self.download.is_downloading() || self.is_searching {
             ui.ctx().request_repaint_after(BUSY_REPAINT_INTERVAL);
         }
     }
 
-    /// SC001: タブ（ピル型ボタン）をレンダリングする
+    /// Client ID と Client Secret がともに空でない
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    fn has_credentials(&self) -> bool {
+        !self.client_id.is_empty() && !self.client_secret.is_empty()
+    }
+
+    /// SC001: 表示するタブ（ラベルと画面の種類。表示する順）
+    ///
+    /// 表示の条件は Lean の `AppState.enabled` の `.clickTab`（「認証」は資格情報が揃っているとき、
+    /// 「録画リスト」は認証済みのとき、「ダウンロード」はダウンロード中かログがあるとき）。
+    ///
+    /// # 不変条件
+    /// - 純粋関数。「設定」は常に含む
+    fn visible_tabs(&self) -> Vec<(&'static str, AppScreen)> {
+        let tabs = [
+            ("設定", AppScreen::Config, true),
+            ("認証", AppScreen::Auth, self.has_credentials()),
+            (
+                "録画リスト",
+                AppScreen::Recordings,
+                self.view.session().is_some(),
+            ),
+            (
+                "ダウンロード",
+                AppScreen::Progress,
+                self.download.is_downloading() || !self.download_log.is_empty(),
+            ),
+        ];
+        tabs.into_iter()
+            .filter(|(_, _, visible)| *visible)
+            .map(|(label, screen, _)| (label, screen))
+            .collect()
+    }
+
+    /// SC001: タブ（ピル型ボタン）をレンダリングする（表示するのは `visible_tabs`）
     ///
     /// # 副作用
-    /// - クリックされたタブの画面へ切り替える
+    /// - クリックされたタブの画面へ切り替える（「録画リスト」は、認証済みでなければ認証画面）
     fn render_tabs(&mut self, ui: &mut egui::Ui) {
         button_row(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
-            let tabs: Vec<(&str, AppScreen, bool)> = vec![
-                ("設定", AppScreen::Config, true),
-                ("認証", AppScreen::Auth, self.config_loaded),
-                (
-                    "録画リスト",
-                    AppScreen::Recordings,
-                    self.auth_session.is_some(),
-                ),
-                (
-                    "ダウンロード",
-                    AppScreen::Progress,
-                    self.is_downloading || !self.download_log.is_empty(),
-                ),
-            ];
-
-            for (label, screen, visible) in tabs {
-                if !visible {
-                    continue;
-                }
-                let is_active = self.current_screen == screen;
+            let current = self.view.screen_kind();
+            for (label, screen) in self.visible_tabs() {
+                let is_active = current == screen;
                 let btn = egui::Button::new(egui::RichText::new(label).color(if is_active {
                     TEXT_ON_PRIMARY
                 } else {
@@ -321,7 +326,14 @@ impl ZoomDownloaderApp {
                 })
                 .min_size(egui::vec2(100.0, 0.0));
                 if ui.add(btn).clicked() {
-                    self.current_screen = screen;
+                    match screen {
+                        AppScreen::Config => self.view.set_screen(Screen::Config),
+                        AppScreen::Auth => self.view.set_screen(Screen::Auth),
+                        AppScreen::Progress => self.view.set_screen(Screen::Progress),
+                        AppScreen::Recordings => self.view.show_recordings_or_auth(),
+                        // エラー画面のタブはない
+                        AppScreen::Error => {}
+                    }
                 }
             }
         });

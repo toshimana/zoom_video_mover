@@ -6,18 +6,24 @@
 //!   名前を `fixed_...` にする（直した後の回帰テスト）。
 //! - 非公開の関数に触れる項目（11・8）は、該当モジュールの `#[cfg(test)]` 内にある
 //!   （`src/services_impl.rs`、`src/gui/config_io.rs`）。
-//! - 直した項目: 1〜5・11（回帰テストは `fixed_...`）、10（型で直したので、テストはない）
+//! - 直した項目: すべて（1〜9・11 の回帰テストは `fixed_...`、10 は型で直したので、テストはない）
 //!
 //! # 項目と置き場所
 //! 1〜4: このファイル（`sanitize_filename`・`generate_unique_file_paths`・`AuthToken`）
 //! 5: このファイル（`AuthComponent` と `RealAuthService`、wiremock）
 //! 6, 7, 9: このファイル末尾の `gui` モジュール（`test-support` feature が必要）
-//! 8: `src/gui/config_io.rs`（`finding_config_loaded_without_credentials_reproduces`）
+//! 8: `src/gui/config_io.rs`（`fixed_auth_tab_needs_credentials_after_load`）
 //! 10: テストなし。`requests_per_second`・`burst_size` を `NonZeroU32`、`concurrent_downloads` を `NonZeroUsize` に
 //!     したので、0 の値を作れない（0 を入れる再現テスト 2 件は、コンパイルできなくなるので削除した）
 //! 11: `src/services_impl.rs`（`fixed_selection_key_unambiguous`）
 //!
-//! 再現しなかった項目はない。直した項目（1〜5・10・11）以外は、現在の挙動の assert が成功する。
+//! 6〜9 は、GUI の状態を Lean の設計（`formal/ZvmSpec/AppDesign.lean` の `DApp`・`dstep`）と同じ形の和型
+//! （`src/gui/view.rs`）にして直した。同じ操作の列は、照合の表 `formal/vectors/app_trace.tsv` の歩行 0〜6
+//! （`AppTrace.fixedWalks`）として、`tests/gui_tests/app_trace_tests.rs` が実物のボタンのクリックで再生している。
+//! 「認証開始」「認証完了」の 2 回押し（歩行 2・3）も、そこで「押せない」ことを確かめる
+//! （`app_trace_reads_buttons_disabled_while_in_flight` も参照）。
+//!
+//! 再現しなかった項目はない。
 
 use chrono::{Duration as ChronoDuration, Utc};
 use zoom_video_mover_lib::components::api::{MeetingRecording, RecordingFile, RecordingFileType};
@@ -415,7 +421,7 @@ mod gui {
         MeetingRecording, RecordingFile, RecordingFileType,
     };
     use zoom_video_mover_lib::components::auth::{StaticTokenProvider, TokenProvider};
-    use zoom_video_mover_lib::components::download::DownloadControl;
+    use zoom_video_mover_lib::components::download::{ControlState, DownloadControl};
     use zoom_video_mover_lib::gui::{
         AppMessage, AppScreen, ErrorKind, ErrorReport, RetryAction, UiSender, ZoomDownloaderApp,
     };
@@ -529,22 +535,21 @@ mod gui {
         }
     }
 
-    /// 項目 6: ダウンロード中に、検索のエラー（`retry: FetchRecordings`）が届くと、ダウンロードの状態が解除される。
-    /// ダウンロードのバッチ（別スレッドの `download_files`）は動き続けているので、GUI から見えないバッチが残り、
-    /// その状態で `start_download()` を呼ぶと 2 つ目のバッチが同時に動く。
+    /// 項目 6 の回帰テスト: ダウンロード中に、検索のエラー（`retry: FetchRecordings`）が届いても、
+    /// ダウンロードの状態は続き（制御のハンドルを持ったまま）、キャンセルできる。2 つ目のバッチは始まらない。
     ///
-    /// - Lean: `Findings.lean` の `orphan_reachable`、`two_batches_reachable`（出来事の列は `orphanTrace` / `twoBatchesTrace`）
-    /// - Rust: `src/gui/state.rs:369-394`（`AppMessage::Error` は種類・由来を問わず `finish_download()` を呼ぶ）、
-    ///   `src/gui/actions.rs:372-418`（`start_download` は `is_downloading` だけでガードする）
-    /// - 画面の操作で到達できる: ダウンロード中に「録画リスト」のタブへ戻って「検索実行」を押し、その検索が失敗して
-    ///   Error が届く（録画リストの画面は、ダウンロード中でも検索を止めない）。その後、エラー画面の「設定に戻る」→
-    ///   「録画リスト」→「ダウンロード」で 2 つ目が始まる。`tests/gui_tests/app_trace_tests.rs` が、表
-    ///   `formal/vectors/app_trace.tsv` の歩行 0（`Findings.twoBatchesTrace`）として、実物のボタンのクリックで再生している。
-    ///   Error の送り手が検索でなくても同じ。同じ出力先に 2 つのバッチが書き込み、進捗・一時停止・キャンセルは後のバッチにしか効かない。
-    ///
-    /// この挙動を直したら、このテストは「Error 後も is_downloading が真」または「2 つ目が始まらない」を期待する形に書き換える。
+    /// - 元の反例: `AppMessage::Error` は種類・由来を問わず `finish_download()` を呼んでいたので、検索のエラーで
+    ///   ダウンロードの状態が解除された。バッチ（別スレッドの `download_files`）は動き続けていて、GUI から見えないバッチが残り、
+    ///   その状態で `start_download()` を呼ぶと 2 つ目のバッチが同時に動いた。
+    ///   直す前の Lean の定理は `Findings.lean` の `orphan_reachable`、`two_batches_reachable`（削除した）。
+    /// - 直した箇所: `src/gui/state.rs` の `handle_error`。どの操作のエラーか（`ErrorReport.retry`）で扱いを分け、
+    ///   ダウンロードを終わらせるのはダウンロードのエラーだけにした。ダウンロードの状態は `src/gui/view.rs` の
+    ///   `DownloadPhase`（ダウンロード中ならハンドルを必ず持つ）。
+    /// - Lean: `AppDesign.lean` の `onError_download`、`other_errors_keep_download`、`flat_noOrphan`、
+    ///   `orphanTrace_keeps_control`、`twoBatchesTrace_cannot_start_second`、`startDownload_noop_while_downloading`
+    ///   （照合の表の歩行 0）
     #[test]
-    fn finding_error_during_download_orphans_batch_reproduces() {
+    fn fixed_error_during_download_keeps_batch() {
         let release = Arc::new(AtomicBool::new(false));
         let started = Arc::new(AtomicUsize::new(0));
         let running = Arc::new(AtomicUsize::new(0));
@@ -581,18 +586,36 @@ mod gui {
                 .unwrap();
             app.process_messages_for_test();
 
-            // ダウンロードの状態は解除されたが、バッチはまだ動いている
-            assert!(!app.is_downloading(), "Error で is_downloading が偽になる");
-            assert_eq!(running.load(Ordering::SeqCst), 1, "バッチは止まっていない");
+            // ダウンロードの状態は続いていて、アプリはハンドルを持っている
             assert_eq!(app.current_screen(), &AppScreen::Error);
+            assert!(
+                app.is_downloading(),
+                "検索のエラーでダウンロードを終わらせない"
+            );
+            assert_eq!(app.download_control_state(), Some(ControlState::Running));
+            assert_eq!(running.load(Ordering::SeqCst), 1);
 
-            // その後 start_download() を呼ぶと、2 つ目のバッチが同時に動く
+            // 同じ操作の列: 「設定に戻る」→「録画リスト」→「ダウンロード」。2 つ目のバッチは始まらない
+            app.set_current_screen(AppScreen::Config);
+            app.set_current_screen(AppScreen::Recordings);
             app.start_download();
-            assert!(app.is_downloading());
-            wait_until("2 つ目のバッチの開始", || {
-                started.load(Ordering::SeqCst) == 2
-            });
-            assert_eq!(running.load(Ordering::SeqCst), 2, "同時に 2 つ動いている");
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                started.load(Ordering::SeqCst),
+                1,
+                "2 つ目のバッチが始まった"
+            );
+            assert_eq!(
+                app.current_screen(),
+                &AppScreen::Recordings,
+                "何も変わらない"
+            );
+
+            // 進捗の画面からキャンセルできる（ハンドルがバッチに届く）
+            app.set_current_screen(AppScreen::Progress);
+            app.cancel_download();
+            assert!(app.is_cancelling());
+            assert_eq!(app.download_control_state(), Some(ControlState::Cancelled));
         }));
 
         // 必ずモックを解放して、スレッドを終わらせる
@@ -601,24 +624,29 @@ mod gui {
         if let Err(e) = result {
             std::panic::resume_unwind(e);
         }
+        // バッチの結果（このモックは Completed を返す）が届くと、ダウンロードの状態が終わる
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.is_downloading() {
+            assert!(Instant::now() < deadline, "バッチの結果が届かない");
+            app.process_messages_for_test();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.download_control_state(), None);
     }
 
-    /// 項目 7: 認証済み（`SessionRestored` の処理後）に `AuthUrlGenerated` を処理すると、
-    /// 認証済みかつ認証中になる。`AuthUrlGenerated` の処理は認証済みかどうかを見ない。
+    /// 項目 7 の回帰テスト: 認証済み（`SessionRestored` の処理後）に `AuthUrlGenerated` を処理しても、
+    /// 認証済みのまま（認証中にならず、URL も持たない）。
     ///
-    /// - Lean: `Findings.lean` の `auth_overlap_reachable`
-    /// - Rust: `src/gui/state.rs:286-290`（`AuthUrlGenerated` は無条件に `is_authenticating = true`）、
-    ///   `:298-308`（`SessionRestored` は `auth_session` が None かつ `!is_authenticating` のときだけ反映）
-    /// - 画面の操作で到達できる: 「設定を読込」の後、保存済みトークンの復元（`restore_session`、別スレッド）が終わる前に
-    ///   「認証開始」を押し、復元が先に終わってから認証 URL が届く。`tests/gui_tests/app_trace_tests.rs` が、表
-    ///   `formal/vectors/app_trace.tsv` の歩行 1（`Findings.authOverlapTrace`）として、実物のボタンのクリックで再生している。
-    ///   順序が逆（`AuthUrlGenerated` が先）なら `SessionRestored` は `!is_authenticating` の条件で無視されるので、
-    ///   この順の時だけ起きる。
-    ///   結果は「認証済みなのに認証コード入力の状態が残る」見た目の不整合。
-    ///
-    /// この挙動を直したら、このテストは「`is_authenticating` が偽」等、期待する挙動に書き換える。
+    /// - 元の反例: `AuthUrlGenerated` の処理が認証済みかどうかを見ずに `is_authenticating = true` にしたので、
+    ///   認証済みかつ認証中になった（「設定を読込」の後、復元が終わる前に「認証開始」を押し、復元が先に終わった場合）。
+    ///   直す前の Lean の定理は `Findings.lean` の `auth_overlap_reachable`（削除した）。
+    /// - 直した箇所: `src/gui/state.rs` の `apply_message` の `AuthUrlGenerated`。未認証のときだけコード待ちにし、
+    ///   認証済みなら URL を使わない（生成中の印だけを下ろす）。認証の状態は `src/gui/view.rs` の `View`
+    ///   （認証中かつ認証済み、は書けない）。
+    /// - Lean: `AppDesign.lean` の `authUrlGenerated_keeps_signedIn`、`flat_authExclusive`、
+    ///   `authOverlapTrace_stays_signedIn`（照合の表の歩行 1）
     #[test]
-    fn finding_auth_url_after_session_restored_overlaps_reproduces() {
+    fn fixed_auth_url_after_session_restored_keeps_signed_in() {
         let mut app = ZoomDownloaderApp::new_with_services(services_with(GatedDownload::idle()));
         app.sender()
             .send(AppMessage::SessionRestored(session()))
@@ -635,25 +663,28 @@ mod gui {
         app.process_messages_for_test();
 
         assert!(app.is_authenticated());
-        assert!(app.is_authenticating());
+        assert!(!app.is_authenticating());
+        assert!(
+            !app.auth_url_present(),
+            "認証済みなら、届いた URL は使わない"
+        );
+        assert!(!app.auth_url_requested());
     }
 
-    /// 項目 9: 認証していないのに録画リストの画面になる。未認証のまま、エラー画面
-    /// （`error_retry = FetchRecordings`）から `retry_last_operation()` を呼ぶと、画面が `Recordings` になる。
-    /// `fetch_recordings` は未認証だと何もしないので、録画のない録画リスト画面が出る。
+    /// 項目 9 の回帰テスト: 未認証のまま、エラー画面（リトライが `FetchRecordings`）から `retry_last_operation()` を
+    /// 呼ぶと、認証画面になる（録画リストの画面にはならない）。検索は始まらない。
     ///
-    /// - Lean: `Findings.lean` の `recordings_without_session_reachable`
-    /// - Rust: `src/gui/actions.rs:142-173`（`RetryAction::FetchRecordings` は認証の有無を見ずに画面を切り替える）、
-    ///   `:209-266`（`fetch_recordings` は `:239` の `if let Some(session)` が外れると何もしない）
-    /// - 画面の操作で到達できる: 検索中に「認証」のタブで「Reset Authentication」を押し、その後で検索が失敗して、
-    ///   エラー画面の「リトライ」を押す（サインアウトは検索を止めず、後から届く Error がリトライを設定する）。
-    ///   `tests/gui_tests/app_trace_tests.rs` が、表 `formal/vectors/app_trace.tsv` の歩行 4
-    ///   （`Findings.recordingsWithoutSessionTrace`）として、実物のボタンのクリックで再生している。
-    ///   ダウンロード中にサインアウトし、進捗画面で完了が届いた場合も、未認証のまま録画リストの画面になる（歩行 5）。
-    ///
-    /// この挙動を直したら、このテストは「未認証なら Auth 画面へ」等、期待する挙動に書き換える。
+    /// - 元の反例: リトライが認証の有無を見ずに画面を `Recordings` にしたので、未認証のまま録画のない録画リストの画面が出た。
+    ///   ダウンロード中にサインアウトし、進捗の画面で完了が届いた場合も同じだった（`finish_download`）。
+    ///   直す前の Lean の定理は `Findings.lean` の `recordings_without_session_reachable`（削除した）。
+    /// - 直した箇所: `src/gui/actions.rs` の `retry_last_operation` と `src/gui/state.rs` の `finish_download`。
+    ///   録画リストの画面へ行く遷移を `src/gui/view.rs` の `View::show_recordings_or_auth`
+    ///   （認証済みでなければ認証画面）にまとめた。録画リストの画面は、認証済みの枝（`SignedInScreen::Recordings`）にしかない。
+    /// - Lean: `AppDesign.lean` の `ScreenD.recordingsOrAuth`、`retry_without_session`、
+    ///   `finish_on_progress_without_session`、`flat_recordingsNeedsSession`、
+    ///   `recordingsWithoutSessionTrace_goes_to_auth`、`recordingsWithoutSessionTrace2_goes_to_auth`（照合の表の歩行 5・6）
     #[test]
-    fn finding_retry_fetch_without_session_shows_recordings_reproduces() {
+    fn fixed_retry_fetch_without_session_shows_auth() {
         let mut app = ZoomDownloaderApp::new_with_services(services_with(GatedDownload::idle()));
         assert!(!app.is_authenticated());
         app.sender()
@@ -670,8 +701,20 @@ mod gui {
         app.retry_last_operation();
 
         assert!(!app.is_authenticated());
-        assert_eq!(app.current_screen(), &AppScreen::Recordings);
+        assert_eq!(app.current_screen(), &AppScreen::Auth);
         assert!(app.recordings().is_none());
         assert!(!app.is_searching(), "検索は始まっていない");
+
+        // ダウンロード中にサインアウトし、進捗の画面で完了が届いた場合も、認証画面になる
+        let mut app = ZoomDownloaderApp::new_with_services(services_with(GatedDownload::idle()));
+        app.set_is_downloading(true);
+        app.set_current_screen(AppScreen::Progress);
+        app.sender()
+            .send(AppMessage::DownloadComplete(vec![]))
+            .unwrap();
+        app.process_messages_for_test();
+        assert!(!app.is_authenticated());
+        assert!(!app.is_downloading());
+        assert_eq!(app.current_screen(), &AppScreen::Auth);
     }
 }

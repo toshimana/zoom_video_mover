@@ -396,18 +396,20 @@ def authTimeTable : Table :=
 
 /-! ## app_trace -/
 
-/-- GUI の状態機械: 歩行（出来事の列）と、1 歩ごとの状態（`ZvmSpec.AppTrace.lines`） -/
+/-- GUI の状態機械: 歩行（出来事の列）と、1 歩ごとの観測（`ZvmSpec.AppTrace.lines`） -/
 def appTraceTable : Table :=
   { file := "app_trace.tsv"
     lines :=
-      [ "# 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.AppState の step / enabled（`ZvmSpec.AppTrace.lines`）。手で編集しない。",
+      [ "# 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.AppDesign の dstep / flat と、ZvmSpec.AppState の enabled（`ZvmSpec.AppTrace.lines`）。手で編集しない。",
         "# 1 行は、歩行（起動直後から始まる出来事の列）の 1 歩。同じ歩行の行は、歩数の順に続けて並ぶ。0 歩目は起動直後の状態で、出来事は -。",
-        "# 列: 歩行の番号, 何歩目か, 出来事（表記は ZvmSpec.AppTrace.eventToken）, 適用後のアプリの状態 17 列（" ++
-          ", ".intercalate ZvmSpec.AppTrace.appHeader ++ "）, 動いていてまだ結果が処理されていない処理の数 5 列（" ++
+        "# 列: 歩行の番号, 何歩目か, 出来事（表記は ZvmSpec.AppTrace.eventToken）, 適用後のアプリの状態 " ++
+          toString ZvmSpec.AppTrace.appHeader.length ++ " 列（" ++
+          ", ".intercalate ZvmSpec.AppTrace.appHeader ++ "）, 動いていてまだ結果が処理されていない処理の数 " ++
+          toString ZvmSpec.AppTrace.envHeader.length ++ " 列（" ++
           ", ".intercalate ZvmSpec.AppTrace.envHeader ++
           "）, 適用後の状態で押せる操作（`,` 区切り。表記は ZvmSpec.AppTrace.userActions）",
-        "# 歩行: 先頭の " ++ toString ZvmSpec.AppTrace.findingWalks.length ++
-          " 本は Findings.lean の反例の列。続きは場面ごとに、列挙した状態から出る遷移をすべて 1 回以上通る。場面ごとの規模: " ++
+        "# 歩行: 先頭の " ++ toString ZvmSpec.AppTrace.fixedWalks.length ++
+          " 本は、以前の実装で反例になっていた操作の列（ZvmSpec.AppTrace.fixedWalks。直した挙動を通る）。続きは場面ごとに、列挙した状態から出る遷移をすべて 1 回以上通る。場面ごとの規模: " ++
           "; ".intercalate ZvmSpec.AppTrace.scenarioStats ++ "。末尾の " ++
           toString ZvmSpec.AppTrace.extraWalks.length ++
           " 本は、場面の範囲の外にある遷移を通るために手で足した列（ZvmSpec.AppTrace.extraWalks）" ] ++

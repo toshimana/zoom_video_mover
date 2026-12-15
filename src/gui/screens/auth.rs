@@ -5,6 +5,7 @@ use crate::gui::theme::{
     button_row, card_frame, screen_scroll, PRIMARY, SUCCESS_BG, SUCCESS_TEXT, TEXT_EDIT_MARGIN,
     TEXT_ON_PRIMARY, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_BG, WARNING_TEXT,
 };
+use crate::gui::view::View;
 use crate::gui::{LogLevel, ZoomDownloaderApp};
 use eframe::egui;
 use egui::emath::GuiRounding as _;
@@ -39,14 +40,15 @@ impl ZoomDownloaderApp {
 
         // 認証状態バッジ
         card_frame().show(ui, |ui| {
-            let (badge_text, badge_bg, badge_fg) = if self.auth_session.is_some() {
-                ("Authenticated", SUCCESS_BG, SUCCESS_TEXT)
-            } else if self.is_authenticating {
-                ("Waiting for Code", WARNING_BG, WARNING_TEXT)
-            } else if self.auth_url.is_some() {
-                ("Auth URL Generated", WARNING_BG, WARNING_TEXT)
-            } else {
-                ("Ready", Color32::from_gray(240), TEXT_SECONDARY)
+            let (badge_text, badge_bg, badge_fg) = match &self.view {
+                View::SignedIn { .. } => ("Authenticated", SUCCESS_BG, SUCCESS_TEXT),
+                View::AwaitingCode { .. } => ("Waiting for Code", WARNING_BG, WARNING_TEXT),
+                View::SignedOut {
+                    stale_url: Some(_), ..
+                } => ("Auth URL Generated", WARNING_BG, WARNING_TEXT),
+                View::SignedOut {
+                    stale_url: None, ..
+                } => ("Ready", Color32::from_gray(240), TEXT_SECONDARY),
             };
 
             egui::Frame::new()
@@ -61,28 +63,30 @@ impl ZoomDownloaderApp {
 
             ui.add_space(12.0);
 
-            if self.auth_session.is_none() {
-                if !self.is_authenticating {
-                    // AU001: 認証開始ボタン
+            match &self.view {
+                View::SignedOut { .. } => {
+                    // AU001: 認証開始ボタン。認証 URL の生成中は押せない
+                    // （Lean: `AppState.enabled` の `.startAuth`。関数の入口でも確かめる）
                     let btn =
                         egui::Button::new(egui::RichText::new("認証開始").color(TEXT_ON_PRIMARY))
                             .fill(PRIMARY)
                             .corner_radius(egui::CornerRadius::same(8))
                             .min_size(egui::vec2(140.0, 0.0));
-                    if button_row(ui, |ui| ui.add(btn)).clicked() {
+                    let can_start = !self.auth_url_requested;
+                    if button_row(ui, |ui| ui.add_enabled(can_start, btn)).clicked() {
                         self.start_authentication();
                     }
-                } else {
-                    self.render_auth_in_progress(ui);
                 }
-            } else {
-                ui.add(egui::Label::new(
-                    egui::RichText::new("Authenticated").color(SUCCESS_TEXT),
-                ));
-                let btn = egui::Button::new("Reset Authentication")
-                    .corner_radius(egui::CornerRadius::same(8));
-                if button_row(ui, |ui| ui.add(btn)).clicked() {
-                    self.sign_out();
+                View::AwaitingCode { .. } => self.render_auth_in_progress(ui),
+                View::SignedIn { .. } => {
+                    ui.add(egui::Label::new(
+                        egui::RichText::new("Authenticated").color(SUCCESS_TEXT),
+                    ));
+                    let btn = egui::Button::new("Reset Authentication")
+                        .corner_radius(egui::CornerRadius::same(8));
+                    if button_row(ui, |ui| ui.add(btn)).clicked() {
+                        self.sign_out();
+                    }
                 }
             }
         });
@@ -93,7 +97,7 @@ impl ZoomDownloaderApp {
     /// # 副作用
     /// - URLコピー・ブラウザ起動・認証完了のボタン操作を処理する
     fn render_auth_in_progress(&mut self, ui: &mut egui::Ui) {
-        if let Some(url) = &self.auth_url {
+        if let View::AwaitingCode { url, .. } = &self.view {
             // AU002: Auth URL表示
             ui.add(egui::Label::new(
                 egui::RichText::new("Auth URL").color(TEXT_SECONDARY),
@@ -144,20 +148,23 @@ impl ZoomDownloaderApp {
                 egui::RichText::new("Authorization Code (or the full redirect URL)")
                     .color(TEXT_SECONDARY),
             ));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.auth_code)
-                    .margin(TEXT_EDIT_MARGIN)
-                    .desired_width(f32::INFINITY),
-            );
+            if let View::AwaitingCode { code, .. } = &mut self.view {
+                ui.add(
+                    egui::TextEdit::singleline(code)
+                        .margin(TEXT_EDIT_MARGIN)
+                        .desired_width(f32::INFINITY),
+                );
+            }
 
             ui.add_space(10.0);
 
-            // AU006: 認証完了ボタン
+            // AU006: 認証完了ボタン。認可コードが空のときと、交換中は押せない
+            // （Lean: `AppState.enabled` の `.completeAuth`。関数の入口でも確かめる）
             let complete_btn =
                 egui::Button::new(egui::RichText::new("認証完了").color(TEXT_ON_PRIMARY))
                     .fill(PRIMARY)
                     .corner_radius(egui::CornerRadius::same(8));
-            let can_complete = !self.auth_code.is_empty();
+            let can_complete = self.can_start_exchange();
             if button_row(ui, |ui| ui.add_enabled(can_complete, complete_btn)).clicked() {
                 self.complete_authentication();
             }

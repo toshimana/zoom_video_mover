@@ -44,31 +44,25 @@ impl ZoomDownloaderApp {
                     ui.add(egui::Label::new(
                         egui::RichText::new("Client ID").color(TEXT_SECONDARY),
                     ));
-                    let id_changed = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.client_id)
-                                .margin(TEXT_EDIT_MARGIN)
-                                .desired_width(field_width),
-                        )
-                        .changed();
+                    // 「認証」タブは、ID と Secret がともに空でないときだけ出る（次のフレームから）
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.client_id)
+                            .margin(TEXT_EDIT_MARGIN)
+                            .desired_width(field_width),
+                    );
                     ui.end_row();
 
                     // CF002: Client Secret入力 (パスワード形式)
                     ui.add(egui::Label::new(
                         egui::RichText::new("Client Secret").color(TEXT_SECONDARY),
                     ));
-                    let secret_changed = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.client_secret)
-                                .password(true)
-                                .margin(TEXT_EDIT_MARGIN)
-                                .desired_width(field_width),
-                        )
-                        .changed();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.client_secret)
+                            .password(true)
+                            .margin(TEXT_EDIT_MARGIN)
+                            .desired_width(field_width),
+                    );
                     ui.end_row();
-                    if id_changed || secret_changed {
-                        self.on_credentials_edited();
-                    }
 
                     // CF003: 出力ディレクトリ入力
                     ui.add(egui::Label::new(
