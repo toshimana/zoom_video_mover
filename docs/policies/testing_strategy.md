@@ -102,21 +102,23 @@ proptest! {
 | 照合テスト（公開関数） | `*_matches_lean_model`、`*_match_lean_model` | `tests/lean_conformance.rs` |
 | 照合テスト（非公開関数） | `*_matches_lean_model` | 各モジュールの `#[cfg(test)]`（`src/components/download.rs`、`src/services_impl.rs`、`src/gui/state.rs`） |
 | 照合テスト（GUI の状態機械） | `app_trace_*` | `tests/gui_tests/app_trace_tests.rs` |
-| 反例の再現テスト | `finding_*_reproduces` | `tests/lean_findings.rs`、`src/components/api.rs`、`src/services_impl.rs`、`src/gui/config_io.rs` |
+| 反例の回帰テスト | `fixed_*` | `tests/lean_findings.rs`、`src/services_impl.rs`、`src/gui/config_io.rs` |
 
 ### 規則
 
 - 表は手で編集しません。モデルを変えたら `cd formal && lake exe vectors` で作り直してコミットします（CI の `lean` ジョブが、作り直した表とコミット済みの表の差を検査します）。
-- 照合テストが失敗したら、まずモデルの誤りとして調べます。実装が doc コメントの契約に反している場合は、モデルは実装どおりにし、契約のほうを反例として記録して、再現テストを足します。
-- 反例の再現テストは、現在の挙動をそのまま assert します。挙動を直したら、「期待する挙動」の assert に書き換えます。
+- 照合テストが失敗したら、まずモデルの誤りとして調べます。ただし GUI の状態機械（`app_trace.tsv`）は、Lean の設計（`formal/ZvmSpec/AppDesign.lean` の `dstep` と、`formal/ZvmSpec/AppState.lean` の `enabled`）が仕様なので、まず実装の誤りとして調べます。
+- 実装が doc コメントの契約に反しているのを見つけたら、モデルは実装どおりにし、契約のほうを反例として `formal/README.md` に記録して、現在の挙動をそのまま assert する再現テスト（`finding_*_reproduces`）を足します。
+- 挙動を直したら、再現テストを「期待する挙動」の assert に書き換え、名前を `fixed_*` にします（回帰テスト）。2026-12-15 の時点で、見つかった反例 11 件はすべて直してあり、`finding_*_reproduces` という名前のテストは残っていません。
 
 ### 実行コマンド
 
 ```bash
 cargo test --all-features --test lean_conformance      # 公開関数の照合（6 件）
 cargo test --all-features --lib matches_lean_model      # 非公開関数の照合（4 件）
-cargo test --all-features --test gui_tests app_trace    # GUI の状態機械の照合（3 件）
-cargo test --all-features --test lean_findings          # 反例の再現（10 件。うち 4 件は test-support フィーチャが必要）
+cargo test --all-features --test gui_tests app_trace    # GUI の状態機械の照合（4 件）
+cargo test --all-features --test lean_findings          # 反例の回帰テスト（9 件。うち 3 件は test-support フィーチャが必要）
+cargo test --all-features --lib fixed_                  # 非公開の関数に触れる回帰テスト（2 件）
 ```
 
 ## 日時・日付の検証規約

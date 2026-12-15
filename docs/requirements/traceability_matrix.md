@@ -741,13 +741,13 @@ Lean 4 のモデル（`formal/ZvmSpec/`）で性質を証明し、モデルが�
 | split_into_monthly_chunks() | Chunks.lean | monthly_chunks.tsv | src/services_impl.rs | split_into_monthly_chunks_matches_lean_model | FR002-3 |
 | DownloadView::apply() | Progress.lean | download_view.tsv | src/gui/state.rs | download_view_apply_matches_lean_model | FR003-2 |
 | OverallProgressSnapshot::fraction() | Progress.lean | overall_fraction.tsv | tests/lean_conformance.rs | overall_fraction_matches_lean_model | FR003-2 |
-| ZoomDownloaderApp（apply_message() と各操作） | AppState.lean | app_trace.tsv | tests/gui_tests/app_trace_tests.rs | app_trace_matches_model | FR005-1 |
+| ZoomDownloaderApp（apply_message() と各操作。状態の型は src/gui/view.rs） | AppDesign.lean（観測する項目と出来事は AppState.lean） | app_trace.tsv | tests/gui_tests/app_trace_tests.rs | app_trace_matches_model | FR005-1 |
 | sanitize_filename() | Paths.lean | sanitize_filename.tsv | tests/lean_conformance.rs | sanitize_filename_matches_lean_model | FR003-4, NFR004-2 |
 | generate_unique_file_paths() | Paths.lean | unique_file_paths.tsv | tests/lean_conformance.rs | generate_unique_file_paths_matches_lean_model | FR003-4 |
 | AuthToken::is_valid() / remaining_seconds()、AuthFlowState::is_valid() | Auth.lean | auth_time.tsv | tests/lean_conformance.rs | auth_time_checks_match_lean_model | FR001-3 |
 | resolve_selected_files() | Selection.lean | selection_resolve.tsv | src/services_impl.rs | resolve_selected_files_matches_lean_model | FR005-3 |
 
-実装が満たしていない性質（反例）と、その再現テスト（`finding_*_reproduces`）の一覧は、`formal/README.md` の「見つかった反例」にあります。
+Lean による確認で見つかった反例（実装が満たしていなかった性質。11 件を 2026-12-15 にすべて修正）と、その回帰テスト（`fixed_*`）の一覧は、`formal/README.md` の「見つかった反例」にあります。
 
 ## 4. 品質保証トレーサビリティマトリックス
 

@@ -14,6 +14,7 @@ src/
 ├── self_screenshot.rs # 診断用: 自分の描画結果を PNG に保存する（self-screenshot フィーチャのときだけコンパイル）
 ├── gui/               # GUI実装（eframe/egui）
 │   ├── mod.rs         # ZoomDownloaderApp・タブ描画
+│   ├── view.rs        # 状態の型（View: 認証の状態と表示中の画面、DownloadPhase: ダウンロードの状態）
 │   ├── state.rs       # メッセージ処理・状態更新
 │   ├── actions.rs     # ボタン操作に対応する処理（認証・検索・ダウンロード）
 │   ├── config_io.rs   # 設定の読込・保存
