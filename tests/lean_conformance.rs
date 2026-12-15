@@ -292,7 +292,7 @@ fn sanitize_filename_matches_lean_model() {
             .join("\n")
     );
     assert!(
-        rows.len() >= 18000,
+        rows.len() >= 18200,
         "照合したケースが少なすぎます: {}",
         rows.len()
     );
@@ -401,7 +401,7 @@ fn generate_unique_file_paths_matches_lean_model() {
             .join("\n")
     );
     assert!(
-        rows.len() >= 1300,
+        rows.len() >= 1850,
         "照合したケースが少なすぎます: {}",
         rows.len()
     );

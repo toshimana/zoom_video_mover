@@ -62,64 +62,94 @@ pub fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// 末尾の「空白（`char::is_whitespace`）または `.`」をまとめて取り除く（Windows で無効なため）
+fn trim_end_whitespace_and_dots(s: &str) -> &str {
+    s.trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+}
+
 /// ファイル名のサニタイズ
+///
+/// 手順（この順）:
+/// 1. 制御文字（`char::is_control`）を取り除く
+/// 2. `/ \ : * ? " < > |` を `_` に置き換える
+/// 3. 連続する ASCII の空白（U+0020）を、すべて 1 個に詰める
+/// 4. 先頭の空白（`char::is_whitespace`）を取り除く
+/// 5. 末尾の「空白（`char::is_whitespace`）または `.`」をまとめて取り除く
+/// 6. 200 バイトを超えるなら、文字の境界で 200 バイト以下に切り詰め、5 をもう一度行う
+/// 7. 空なら `"unnamed"`
+/// 8. Windows の予約名と ASCII の大文字・小文字を無視して一致するなら、先頭に `_` を付ける
 ///
 /// # 事前条件
 /// - なし（空文字列も許可）
 ///
 /// # 事後条件
-/// - Windows/Linux/macOSで使用可能なファイル名が返される
-/// - 特殊文字が適切に置換され、制御文字は除去される
-/// - 末尾のドット・空白は除去される（Windowsで無効なため）
+/// - 返り値は空でなく、200 バイト以下
+/// - 返り値は制御文字と `/ \ : * ? " < > |` を含まない
+/// - 返り値は ASCII の空白（U+0020）を 2 つ以上続けて含まない
+/// - 返り値の先頭は空白（`char::is_whitespace`）でない
+/// - 返り値の末尾は空白（`char::is_whitespace`）でも `.` でもない
+/// - 返り値は Windows の予約名と（ASCII の大文字・小文字を無視して）一致しない。
+///   予約名の確認は切り詰めの後に行うので、入力の長さによらない
+/// - 冪等: `sanitize_filename(&sanitize_filename(x)) == sanitize_filename(x)`
+///   （Lean: `Paths.sanitize_idempotent`、`Paths.sanitize_not_reserved`）
 ///
 /// # 不変条件
-/// - 入力文字列の意味は可能な限り保たれる
+/// - 入力は変更されない（純粋関数）
 pub fn sanitize_filename(input: &str) -> String {
-    // 空文字列の早期処理
+    // 空文字列の早期処理（手順 7 と同じ結果）
     if input.is_empty() {
         return "unnamed".to_string();
     }
 
+    // 1・2
     let without_control: String = input.chars().filter(|c| !c.is_control()).collect();
-    let mut result = without_control
-        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
-        .replace("  ", " ")
-        .trim()
-        .trim_end_matches(['.', ' '])
-        .to_string();
+    let replaced = without_control.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
 
-    // Windows予約名の回避
+    // 3. 連続する ASCII の空白を 1 個に詰める
+    let mut collapsed = String::with_capacity(replaced.len());
+    let mut prev_space = false;
+    for c in replaced.chars() {
+        if c == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        collapsed.push(c);
+    }
+
+    // 4・5
+    let mut result = trim_end_whitespace_and_dots(collapsed.trim_start()).to_string();
+
+    // 6. 長すぎる場合の切り詰め（文字境界を考慮）と、末尾の除去のやり直し
+    if result.len() > 200 {
+        result = trim_end_whitespace_and_dots(truncate_at_char_boundary(&result, 200)).to_string();
+    }
+
+    // 7. 空の場合のフォールバック
+    if result.is_empty() {
+        result = "unnamed".to_string();
+    }
+
+    // 8. Windows予約名の回避（切り詰めの後に確認する）
     let reserved_names = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if reserved_names
         .iter()
-        .any(|&name| result.to_uppercase() == name)
+        .any(|name| result.eq_ignore_ascii_case(name))
     {
         result = format!("_{}", result);
     }
 
-    // 空の場合のフォールバック
-    if result.is_empty() {
-        result = "unnamed".to_string();
-    }
-
-    // 長すぎる場合の切り詰め（文字境界を考慮）
-    if result.len() > 200 {
-        // 文字境界を考慮した切り詰め
-        result = truncate_at_char_boundary(&result, 200)
-            .trim_end()
-            .trim_end_matches(['.', ' '])
-            .to_string();
-
-        // 切り詰め後に空になった場合の処理
-        if result.is_empty() {
-            result = "unnamed".to_string();
-        }
-    }
-
     debug_assert!(!result.is_empty(), "sanitized filename must not be empty");
+    debug_assert!(
+        result.len() <= 200,
+        "sanitized filename must be <= 200 bytes"
+    );
     debug_assert!(
         !result.contains('/'),
         "sanitized filename must not contain /"
@@ -148,14 +178,15 @@ fn sanitize_component(input: &str, max_len: usize) -> String {
         .to_lowercase()
 }
 
-/// 会議録画ファイルの保存パスを生成する（内部実装）
+/// 会議録画ファイルの保存パスの部品（ステム, 拡張子）を作る（内部実装）
 ///
-/// `disambiguator` が指定された場合、拡張子の直前に `_<disambiguator>` を付与する。
-fn build_file_path(
-    meeting: &MeetingRecording,
-    recording_file: &RecordingFile,
-    disambiguator: Option<&str>,
-) -> String {
+/// # 事後条件
+/// - ステムは `"YYYY-MM-DD/YYYY-MM-DD_HH-MM_topic_filetype[_recordingtype]"`、拡張子は `.` を含まない
+/// - [`assemble_file_path`] で組み立てると、保存パスになる
+///
+/// # 不変条件
+/// - 入力は変更されない（純粋関数）
+fn file_path_parts(meeting: &MeetingRecording, recording_file: &RecordingFile) -> (String, String) {
     // 日付フォルダ: 数字とハイフンのみ許可（パス区切り・".." 等の混入を防ぐ）
     let date_raw = meeting.start_time.split('T').next().unwrap_or("");
     let date_str: String = date_raw
@@ -203,12 +234,21 @@ fn build_file_path(
         file_name.push('_');
         file_name.push_str(&recording_type);
     }
-    if let Some(tag) = disambiguator {
-        file_name.push('_');
-        file_name.push_str(tag);
-    }
 
-    format!("{}/{}.{}", date_str, file_name, extension)
+    (format!("{}/{}", date_str, file_name), extension)
+}
+
+/// ステムと拡張子から保存パスを組み立てる（内部実装）
+///
+/// `disambiguator` が指定された場合、拡張子の直前に `_<disambiguator>` を付与する。
+///
+/// # 事後条件
+/// - `"<stem>[_<disambiguator>].<extension>"` を返す
+fn assemble_file_path(stem: &str, extension: &str, disambiguator: Option<&str>) -> String {
+    match disambiguator {
+        Some(tag) => format!("{}_{}.{}", stem, tag, extension),
+        None => format!("{}.{}", stem, extension),
+    }
 }
 
 /// 会議録画ファイルの保存パスを生成する
@@ -226,10 +266,19 @@ fn build_file_path(
 /// - 同一バッチ内での一意性は保証しない。複数ファイルを保存する場合は
 ///   [`generate_unique_file_paths`] を使用すること
 pub fn generate_file_path(meeting: &MeetingRecording, recording_file: &RecordingFile) -> String {
-    build_file_path(meeting, recording_file, None)
+    let (stem, extension) = file_path_parts(meeting, recording_file);
+    assemble_file_path(&stem, &extension, None)
 }
 
 /// ダウンロード対象ファイル群に対し、互いに衝突しない保存パスを生成する
+///
+/// 名前付けに使う情報は、各ファイルのキー `(ステム, 拡張子, stable_id)` だけ。
+/// 衝突の判定は、小文字化したパスで行う。
+/// 1. 基本パス（[`generate_file_path`]）が他と衝突しないファイルは、基本パスで確定し、
+///    そのパスを先に「使用済み」に入れる
+/// 2. 基本パスが衝突するファイルを、`(ステム, 拡張子, stable_id, 入力の位置)` の辞書式順に 1 つずつ処理する。
+///    `_<ファイルID先頭8文字>`（ID が空なら `_dup`）を付けたパスが使用済みでなければ、それに決める
+/// 3. 使用済みなら `_<ファイルID先頭8文字>_<連番>`（連番は 2 から）のうち、最初に使用済みでないものに決める
 ///
 /// # 事前条件
 /// - なし（空スライスも許可）
@@ -237,48 +286,68 @@ pub fn generate_file_path(meeting: &MeetingRecording, recording_file: &Recording
 /// # 事後条件
 /// - 返り値の長さは `files` と同じで、順序も対応する
 /// - 返り値の全パスは互いに異なる（Windowsを考慮し大文字小文字を区別せず比較）
-/// - 基本パス（[`generate_file_path`]）が他と衝突しないファイルは基本パスのまま
-/// - 基本パスが衝突するファイルは、該当する全ファイルに `_<ファイルID先頭8文字>` を付与する
-///   （入力順に依存せず同じファイルは同じ名前になる）
-/// - それでも衝突する場合は `_<ファイルID>_<連番>` を付与する
+/// - 基本パスが他と衝突しないファイルは基本パスのまま
+/// - どのファイルがどのパスになるかは入力の順序によらない（キーがまったく同じファイルどうしの入れ替わりを除く）
+///   （Lean: `Paths.generateUniqueFilePaths_nodup`、`Paths.generateUniqueFilePaths_base`、
+///   `Paths.generateUniqueFilePaths_perm`）
 ///
 /// # 不変条件
 /// - 入力は変更されない（純粋関数）
 pub fn generate_unique_file_paths(files: &[(&MeetingRecording, &RecordingFile)]) -> Vec<String> {
-    let base_paths: Vec<String> = files
+    // 各ファイルのキー（ステム, 拡張子, stable_id）
+    let keys: Vec<(String, String, String)> = files
         .iter()
-        .map(|(meeting, file)| generate_file_path(meeting, file))
+        .map(|(meeting, file)| {
+            let (stem, extension) = file_path_parts(meeting, file);
+            (stem, extension, file.stable_id())
+        })
+        .collect();
+    let base_keys: Vec<String> = keys
+        .iter()
+        .map(|(stem, extension, _)| assemble_file_path(stem, extension, None).to_lowercase())
         .collect();
 
-    let mut base_counts: HashMap<String, usize> = HashMap::new();
-    for path in &base_paths {
-        *base_counts.entry(path.to_lowercase()).or_insert(0) += 1;
+    let mut base_counts: HashMap<&str, usize> = HashMap::new();
+    for key in &base_keys {
+        *base_counts.entry(key.as_str()).or_insert(0) += 1;
     }
+    let collides = |i: usize| base_counts[base_keys[i].as_str()] > 1;
 
-    let mut used: HashSet<String> = HashSet::new();
-    let mut result = Vec::with_capacity(files.len());
-    for ((meeting, file), base) in files.iter().zip(base_paths) {
-        let mut path = if base_counts[&base.to_lowercase()] > 1 {
-            let short_id: String = sanitize_component(&file.stable_id(), 8);
-            let short_id = if short_id.is_empty() {
-                "dup".to_string()
-            } else {
-                short_id
-            };
-            build_file_path(meeting, file, Some(&short_id))
+    // 1. 衝突しないファイルの基本パスを、先に使用済みに入れる
+    let mut used: HashSet<String> = (0..files.len())
+        .filter(|&i| !collides(i))
+        .map(|i| base_keys[i].clone())
+        .collect();
+
+    // 位置を (キー, 位置) の順に並べて処理し、結果は入力の位置に書く
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by(|&a, &b| (&keys[a], a).cmp(&(&keys[b], b)));
+
+    let mut result = vec![String::new(); files.len()];
+    for i in order {
+        let (stem, extension, stable_id) = &keys[i];
+        if !collides(i) {
+            result[i] = assemble_file_path(stem, extension, None);
+            continue;
+        }
+
+        // 2. `_<ファイルID先頭8文字>` を付ける
+        let short_id = sanitize_component(stable_id, 8);
+        let first_tag = if short_id.is_empty() {
+            "dup"
         } else {
-            base
+            short_id.as_str()
         };
+        let mut path = assemble_file_path(stem, extension, Some(first_tag));
 
-        // 短縮IDでも衝突する稀なケースは連番で回避
+        // 3. それでも衝突する稀なケースは連番で回避
         if used.contains(&path.to_lowercase()) {
-            let short_id = sanitize_component(&file.stable_id(), 8);
             let mut n = 2usize;
             loop {
                 let tag = format!("{}_{}", short_id, n)
                     .trim_start_matches('_')
                     .to_string();
-                let candidate = build_file_path(meeting, file, Some(&tag));
+                let candidate = assemble_file_path(stem, extension, Some(&tag));
                 if !used.contains(&candidate.to_lowercase()) {
                     path = candidate;
                     break;
@@ -288,7 +357,7 @@ pub fn generate_unique_file_paths(files: &[(&MeetingRecording, &RecordingFile)])
         }
 
         used.insert(path.to_lowercase());
-        result.push(path);
+        result[i] = path;
     }
 
     debug_assert_eq!(result.len(), files.len());

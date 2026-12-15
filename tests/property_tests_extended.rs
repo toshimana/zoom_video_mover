@@ -14,7 +14,7 @@ use zoom_video_mover_lib::components::{
     ComponentLifecycle,
 };
 use zoom_video_mover_lib::errors::AppError;
-use zoom_video_mover_lib::{generate_file_path, sanitize_filename};
+use zoom_video_mover_lib::{generate_file_path, generate_unique_file_paths, sanitize_filename};
 
 // ===== 任意値生成器定義 =====
 
@@ -139,6 +139,41 @@ prop_compose! {
     }
 }
 
+/// `generate_unique_file_paths` のプロパティ用の会議（topic 以外は固定）
+fn unique_test_meeting(topic: &str) -> MeetingRecording {
+    MeetingRecording {
+        uuid: "u".to_string(),
+        id: 1,
+        account_id: String::new(),
+        host_id: String::new(),
+        topic: topic.to_string(),
+        meeting_type: 2,
+        start_time: "2024-01-01T10:00:00Z".to_string(),
+        timezone: String::new(),
+        duration: 1,
+        total_size: 0,
+        recording_count: 1,
+        recording_files: vec![],
+    }
+}
+
+/// `generate_unique_file_paths` のプロパティ用の録画ファイル（ID と recording_type 以外は固定）
+fn unique_test_file(id: &str, recording_type: &str) -> RecordingFile {
+    RecordingFile {
+        id: id.to_string(),
+        meeting_id: String::new(),
+        recording_start: String::new(),
+        recording_end: String::new(),
+        file_type: RecordingFileType::MP4,
+        file_extension: "mp4".to_string(),
+        file_size: 1,
+        play_url: None,
+        download_url: String::new(),
+        status: String::new(),
+        recording_type: recording_type.to_string(),
+    }
+}
+
 // ===== Property-basedテスト実装 =====
 
 proptest! {
@@ -177,9 +212,78 @@ proptest! {
             }
         }
 
-        // Property 4: 冪等性（同じ入力に対して常に同じ出力）
-        let sanitized2 = sanitize_filename(&input);
+        // Property 4: 冪等性（もう一度サニタイズしても変わらない。Lean: `Paths.sanitize_idempotent`）
+        let sanitized2 = sanitize_filename(&sanitized);
         prop_assert_eq!(sanitized, sanitized2);
+    }
+
+    /// 連続する空白・末尾の Unicode の空白と `.`・予約名・長い入力に寄せた入力での冪等性と予約名の回避
+    #[test]
+    fn filename_sanitize_idempotent_on_tricky_inputs(
+        parts in prop::collection::vec(
+            prop::sample::select(vec![
+                " ", "  ", "   ", ".", "\u{3000}", "\u{a0}", "\t", "a", "CON", "nul", "Com1", "/",
+                "\u{2003}", "x",
+            ]),
+            0..12,
+        ),
+        pad in 0usize..250
+    ) {
+        let mut input = parts.concat();
+        if pad > 0 {
+            input.push_str(&".".repeat(pad));
+            input.push('x');
+        }
+        let sanitized = sanitize_filename(&input);
+        prop_assert_eq!(sanitize_filename(&sanitized), sanitized.clone());
+        prop_assert!(!sanitized.contains("  "));
+        prop_assert!(!sanitized.ends_with(|c: char| c.is_whitespace() || c == '.'));
+        let windows_reserved = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3",
+                               "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                               "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+                               "LPT7", "LPT8", "LPT9"];
+        prop_assert!(!windows_reserved.iter().any(|r| sanitized.eq_ignore_ascii_case(r)));
+    }
+
+    /// generate_unique_file_paths が入力の順序によらないことのProperty検証
+    /// （ID が互いに異なる入力で、並べ替えても各ファイルのパスは同じ。Lean: `Paths.generateUniqueFilePaths_perm`）
+    #[test]
+    fn generate_unique_file_paths_is_order_independent(
+        (specs, perm) in prop::collection::vec(
+            (
+                prop::sample::select(vec!["", "x", "x_aaaaaaaa", "x_aaaaaaaa_2", "x_dup", "x_2"]),
+                prop::sample::select(vec!["t", "T", "CON"]),
+                prop::sample::select(vec!["aaaaaaaa", "", "!!", "bbbb"]),
+            ),
+            1..7,
+        ).prop_flat_map(|specs| {
+            let n = specs.len();
+            (Just(specs), Just((0..n).collect::<Vec<usize>>()).prop_shuffle())
+        })
+    ) {
+        // ID は互いに異なる（"!!" で始まるものは英数字を含まず、短縮 ID が空 → `dup` になる）
+        let items: Vec<(MeetingRecording, RecordingFile)> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, (recording_type, topic, id_prefix))| {
+                let id = if *id_prefix == "!!" {
+                    "!".repeat(i + 2)
+                } else {
+                    format!("{id_prefix}{i}")
+                };
+                (unique_test_meeting(topic), unique_test_file(&id, recording_type))
+            })
+            .collect();
+        let refs: Vec<(&MeetingRecording, &RecordingFile)> =
+            items.iter().map(|(m, f)| (m, f)).collect();
+        let paths = generate_unique_file_paths(&refs);
+
+        let permuted: Vec<(&MeetingRecording, &RecordingFile)> =
+            perm.iter().map(|&i| refs[i]).collect();
+        let permuted_paths = generate_unique_file_paths(&permuted);
+        for (pos, &i) in perm.iter().enumerate() {
+            prop_assert_eq!(&permuted_paths[pos], &paths[i]);
+        }
     }
 
     /// 認証トークンのライフサイクルProperty検証

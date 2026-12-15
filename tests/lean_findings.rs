@@ -6,7 +6,7 @@
 //!   名前を `fixed_...` にする（直した後の回帰テスト）。
 //! - 非公開の関数に触れる項目（11・8）は、該当モジュールの `#[cfg(test)]` 内にある
 //!   （`src/services_impl.rs`、`src/gui/config_io.rs`）。
-//! - 直した項目: 4・5・11（回帰テストは `fixed_...`）、10（型で直したので、テストはない）
+//! - 直した項目: 1〜5・11（回帰テストは `fixed_...`）、10（型で直したので、テストはない）
 //!
 //! # 項目と置き場所
 //! 1〜4: このファイル（`sanitize_filename`・`generate_unique_file_paths`・`AuthToken`）
@@ -17,7 +17,7 @@
 //!     したので、0 の値を作れない（0 を入れる再現テスト 2 件は、コンパイルできなくなるので削除した）
 //! 11: `src/services_impl.rs`（`fixed_selection_key_unambiguous`）
 //!
-//! 再現しなかった項目はない。直した項目（4・5・10・11）以外は、現在の挙動の assert が成功する。
+//! 再現しなかった項目はない。直した項目（1〜5・10・11）以外は、現在の挙動の assert が成功する。
 
 use chrono::{Duration as ChronoDuration, Utc};
 use zoom_video_mover_lib::components::api::{MeetingRecording, RecordingFile, RecordingFileType};
@@ -25,69 +25,83 @@ use zoom_video_mover_lib::components::auth::AuthToken;
 use zoom_video_mover_lib::{generate_unique_file_paths, sanitize_filename};
 
 // ---------------------------------------------------------------------------
-// 1. 予約名がそのまま返る
+// 1. 予約名がそのまま返る（直した）
 // ---------------------------------------------------------------------------
 
-/// 項目 1: 予約名の確認が 200 バイトの切り詰めより前にあるため、切り詰めの結果が予約名になると素通りする。
+/// 項目 1 の回帰テスト: 200 バイトを超える入力でも、結果は Windows の予約名にならない。
 ///
-/// - Lean: `Paths.lean` の `sanitize_reserved_counterexample`
-/// - Rust: `src/lib.rs:77-129`（予約名の確認は 92-101 行目、切り詰めは 111-113 行目）
-/// - 起きること: `"CON" + "."×197 + "x"`（201 バイト）は、予約名の確認の時点では `CON...x` で予約名ではない。
-///   その後 200 バイトに切り詰めると末尾の `.` が落ち、結果が `CON` になる。Windows では `CON` は予約名。
-///
-/// この挙動を直したら、このテストは「`CON` 等が返らない（例: `_CON`）」を期待する形に書き換える。
+/// - 元の反例: `"CON" + "."×197 + "x"`（201 バイト）が `CON` を返した。予約名の確認が 200 バイトの切り詰めより前にあり、
+///   切り詰めと末尾の `.` の除去の後に確認し直さなかったため。直す前の Lean の定理は
+///   `sanitize_reserved_counterexample`（削除した）。
+/// - 直した箇所: `src/lib.rs` の `sanitize_filename`。予約名の確認（`eq_ignore_ascii_case`）を、切り詰めの後（最後）に移した。
+/// - Lean: `Paths.lean` の `sanitize_not_reserved`（入力の長さの仮定なし）、`sanitize_exReserved`（この入力で `_CON`）
+/// - 直す前の入力のうち、空白を並べたもの（`NUL` + 空白 394 個 + `x` など）は、空白をすべて 1 個に詰めるようになった
+///   （項目 2 の修正）ので、切り詰めが起きずに `NUL x` になる。
 #[test]
-fn finding_sanitize_reserved_name_after_truncation_reproduces() {
+fn fixed_sanitize_reserved_name_after_truncation() {
     let cases: Vec<(String, &str)> = vec![
-        (format!("CON{}x", ".".repeat(197)), "CON"),
-        // 連続する空白は `replace("  ", " ")` で半分になるので、2 倍の個数を並べる
-        (format!("NUL{}x", " ".repeat(394)), "NUL"),
-        (format!("com1{}x", ".".repeat(196)), "com1"),
-        (format!("LPT9{}x", " ".repeat(392)), "LPT9"),
+        (format!("CON{}x", ".".repeat(197)), "_CON"),
+        (format!("NUL{}x", " ".repeat(394)), "NUL x"),
+        (format!("com1{}x", ".".repeat(196)), "_com1"),
+        (format!("LPT9{}x", " ".repeat(392)), "LPT9 x"),
+        // 空白を詰めた後も 200 バイトを超え、切り詰めの後に予約名になるもの
+        (format!("PRN{}x", ". ".repeat(99)), "_PRN"),
+        (format!("aux{}x", "\u{3000}".repeat(66)), "_aux"),
+        // 先頭の空白を取り除いた後に予約名になるもの
+        (format!("  CON{}x", ".".repeat(197)), "_CON"),
+    ];
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     for (input, expected) in cases {
         let out = sanitize_filename(&input);
         assert_eq!(out, expected, "入力の先頭: {:?}", &input[..6]);
+        assert!(
+            !reserved.iter().any(|r| out.eq_ignore_ascii_case(r)),
+            "予約名が返った: {out:?}"
+        );
     }
 
-    // 対照: 切り詰めが起きない `CON` は `_CON` になる（予約名の回避自体は動いている）
+    // 切り詰めが起きない場合は、直す前と同じ
     assert_eq!(sanitize_filename("CON"), "_CON");
-    // `NUL` + 空白 + `.` 等、末尾の除去で予約名になるものは、除去の後に確認されるので回避される
     assert_eq!(sanitize_filename("NUL. ."), "_NUL");
 }
 
 // ---------------------------------------------------------------------------
-// 2. 冪等でない
+// 2. 冪等でない（直した）
 // ---------------------------------------------------------------------------
 
-/// 項目 2: `sanitize_filename` は冪等ではない。連続する空白を `replace("  ", " ")` で 1 回だけ置き換えるため、
-/// 空白が 3 つ以上並ぶと 1 回では詰め切れず、もう一度通すとさらに変わる。
+/// 項目 2 の回帰テスト: `sanitize_filename` は冪等（`sanitize(sanitize(x)) == sanitize(x)`）。
 ///
-/// - Lean: `Paths.lean` の `sanitize_not_idempotent`
-/// - Rust: `src/lib.rs:86`（`.replace("  ", " ")`）
-/// - 既存の proptest の「冪等性」（`tests/property_tests_extended.rs:178-180`）は、同じ入力で 2 回呼んで
-///   結果が等しいことを見ているだけ（決定性の確認）で、`sanitize(sanitize(x)) == sanitize(x)` は見ていない。
-///   なので、この不具合は既存のテストをすり抜ける。
-///
-/// この挙動を直したら、このテストは `sanitize(sanitize(x)) == sanitize(x)` を期待する形に書き換える。
+/// - 元の反例: `"a   b"`（空白 3 つ）が 1 回目で `"a  b"`、2 回目で `"a b"` になった。連続する空白を
+///   `replace("  ", " ")` で 1 回だけ置き換えていたため。直す前の Lean の定理は `sanitize_not_idempotent`、
+///   `sanitize_three_spaces`（どちらも削除した。`sanitize_three_spaces` は、同じ名前で直した後の値の定理に置き換えた）。
+/// - 同じ形の食い違い: 末尾が `"\u{3000}."` の入力は、`trim()` の後に `trim_end_matches(['.', ' '])` を
+///   かけていたので全角空白が残り、2 回目で消えた。
+/// - 直した箇所: `src/lib.rs` の `sanitize_filename`。連続する ASCII の空白をすべて 1 個に詰め、
+///   末尾の「空白（`char::is_whitespace`）または `.`」をまとめて取り除くようにした。
+/// - Lean: `Paths.lean` の `sanitize_idempotent`、`sanitize_three_spaces`（`"a   b"` は 1 回で `"a b"`）
 #[test]
-fn finding_sanitize_not_idempotent_reproduces() {
-    let once = sanitize_filename("a   b");
-    assert_eq!(once, "a  b");
-    let twice = sanitize_filename(&once);
-    assert_eq!(twice, "a b");
-    assert_ne!(once, twice);
+fn fixed_sanitize_idempotent() {
+    assert_eq!(sanitize_filename("a   b"), "a b");
+    assert_eq!(sanitize_filename("a        b"), "a b"); // 空白 8 個も 1 回で詰め切る
+    assert_eq!(sanitize_filename("a\u{3000}."), "a");
+    assert_eq!(sanitize_filename("a .\u{a0} ."), "a");
 
-    // 空白が多いほど、収束までに多くの回数が要る
-    let s = "a        b"; // 空白 8 個
-    let mut cur = sanitize_filename(s);
-    let mut passes = 1;
-    while sanitize_filename(&cur) != cur {
-        cur = sanitize_filename(&cur);
-        passes += 1;
+    let inputs = [
+        "a   b".to_string(),
+        "a        b".to_string(),
+        "a\u{3000}.".to_string(),
+        "a .\u{a0} .".to_string(),
+        "  x   y  .\u{2003}".to_string(),
+        format!("{}  b", "a".repeat(198)),
+        format!("CON{}x", ".".repeat(197)),
+    ];
+    for input in &inputs {
+        let once = sanitize_filename(input);
+        assert_eq!(sanitize_filename(&once), once, "入力: {input:?}");
     }
-    assert_eq!(cur, "a b");
-    assert!(passes > 2, "収束までの回数: {passes}");
 }
 
 // ---------------------------------------------------------------------------
@@ -127,57 +141,66 @@ fn file_with(id: &str, recording_type: &str) -> RecordingFile {
     }
 }
 
-/// 項目 3: `generate_unique_file_paths` の結果は入力順に依存し、基本パスが他と衝突しないファイルに連番が付くことがある。
+/// 項目 3 の回帰テスト: `generate_unique_file_paths` の結果は入力の順序によらず、
+/// 基本パスが他と衝突しないファイルは基本パスのまま。
 ///
-/// - Lean: `Paths.lean` の `base_path_not_kept`、`order_dependent`（入力 `exX` / `exY` / `exZ`）
-/// - Rust: `src/lib.rs:232-296`。doc コメントの事後条件
-///   「基本パスが他と衝突しないファイルは基本パスのまま」「入力順に依存せず同じファイルは同じ名前になる」に反する。
-/// - 入力: x（id `aaaaaaaa`、recording_type `x`）と y（id `bbbbbbbb`、recording_type `x`）は基本パスが同じ。
-///   z（id `cccc`、recording_type `x_aaaaaaaa`）の基本パスは、x に ID を付けた後のパスと同じになる。
-///   z の基本パスは他の基本パス（x・y・z 自身）とは衝突しない（x・y の基本パスは `_x.mp4` で終わる）。
-/// - 起きること: [x, y, z] の順だと、x に ID を付けたパスが先に使われ、z が「使用済み」と判定されて連番付きになる。
-///   [z, x, y] の順だと z が基本パスのまま確保され、x のほうが連番付きになる。
-///
-/// この挙動を直したら、このテストは「z は常に基本パス」「x のパスは順序によらず同じ」を期待する形に書き換える。
+/// - 元の反例: x（id `aaaaaaaa`、recording_type `x`）と y（id `bbbbbbbb`、recording_type `x`）は基本パスが同じ。
+///   z（id `cccc`、recording_type `x_aaaaaaaa`）の基本パスは、x に ID を付けた後のパスと同じ。
+///   [x, y, z] の順だと z に連番が付き（`..._x_aaaaaaaa_cccc_2.mp4`）、[z, x, y] の順だと x に連番が付いた。
+///   直す前の Lean の定理は `base_path_not_kept`、`order_dependent`（どちらも削除した）。
+/// - 直した箇所: `src/lib.rs` の `generate_unique_file_paths`。衝突しないファイルの基本パスを先に使用済みに入れ、
+///   衝突するファイルを入力順ではなく `(ステム, 拡張子, stable_id, 入力の位置)` の順に処理するようにした。
+/// - Lean: `Paths.lean` の `generateUniqueFilePaths_base`、`generateUniqueFilePaths_perm`、
+///   `generateUniqueFilePaths_nodup`、`exXYZ_paths`（この入力での値）
+/// - あわせて、ID を付けた名前どうしが重なる組（ID の先頭 8 文字が同じ）で、どちらに連番が付くかが
+///   入力の順によらないことも確かめる（元の反例の入力では、衝突するファイルの処理順の違いは結果に出ないため）。
 #[test]
-fn finding_unique_paths_order_dependent_reproduces() {
+fn fixed_unique_paths_order_independent() {
     let x = file_with("aaaaaaaa", "x");
     let y = file_with("bbbbbbbb", "x");
     let z = file_with("cccc", "x_aaaaaaaa");
     let m = meeting_with(vec![x.clone(), y.clone(), z.clone()]);
 
-    let base = |f: &RecordingFile| generate_unique_file_paths(&[(&m, f)])[0].clone();
-    let z_base = base(&z);
+    let z_base = generate_unique_file_paths(&[(&m, &z)])[0].clone();
     assert_eq!(z_base, "2024-01-01/2024-01-01_10-00_t_mp4_x_aaaaaaaa.mp4");
+    let x_path = "2024-01-01/2024-01-01_10-00_t_mp4_x_aaaaaaaa_2.mp4";
+    let y_path = "2024-01-01/2024-01-01_10-00_t_mp4_x_bbbbbbbb.mp4";
 
-    // [x, y, z]
-    let xyz = generate_unique_file_paths(&[(&m, &x), (&m, &y), (&m, &z)]);
-    // z の基本パスは他と衝突しないのに、基本パスのままにならない
-    assert_ne!(xyz[2], z_base, "z は基本パスにならない: {xyz:?}");
-    assert_eq!(xyz[0], "2024-01-01/2024-01-01_10-00_t_mp4_x_aaaaaaaa.mp4");
-    assert_eq!(xyz[1], "2024-01-01/2024-01-01_10-00_t_mp4_x_bbbbbbbb.mp4");
-    assert_eq!(
-        xyz[2],
-        "2024-01-01/2024-01-01_10-00_t_mp4_x_aaaaaaaa_cccc_2.mp4"
-    );
-
-    // [z, x, y]
-    let zxy = generate_unique_file_paths(&[(&m, &z), (&m, &x), (&m, &y)]);
-    assert_eq!(zxy[0], z_base, "z は先頭だと基本パスのまま");
-    assert_eq!(zxy[1], "2024-01-01/2024-01-01_10-00_t_mp4_x_aaaaaaaa_2.mp4");
-    assert_eq!(zxy[2], "2024-01-01/2024-01-01_10-00_t_mp4_x_bbbbbbbb.mp4");
-
-    // 同じファイル x のパスが、順序によって変わる
-    assert_ne!(xyz[0], zxy[1]);
-
-    // 単独なら z は基本パス
-    assert_eq!(generate_unique_file_paths(&[(&m, &z)])[0], z_base);
-
-    // どちらの順でも、パス同士は衝突しない（衝突回避そのものは働いている）
-    for paths in [&xyz, &zxy] {
+    // 6 通りの順序のすべてで、各ファイルのパスは同じ（z は基本パスのまま）
+    let files = [(&x, x_path), (&y, y_path), (&z, z_base.as_str())];
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for order in orders {
+        let input: Vec<(&MeetingRecording, &RecordingFile)> =
+            order.iter().map(|&i| (&m, files[i].0)).collect();
+        let paths = generate_unique_file_paths(&input);
+        for (pos, &i) in order.iter().enumerate() {
+            assert_eq!(paths[pos], files[i].1, "順序 {order:?} の {pos} 番目");
+        }
         let set: std::collections::HashSet<_> = paths.iter().map(|p| p.to_lowercase()).collect();
         assert_eq!(set.len(), 3);
     }
+
+    // 衝突するファイルどうしの順序: ID の先頭 8 文字が同じ p・q は、ID を付けた名前も同じになる。
+    // どちらに連番が付くかは入力の順ではなく stable_id の順で決まる（`12345678a` < `12345678b`）
+    let p = file_with("12345678a", "x");
+    let q = file_with("12345678b", "x");
+    let p_path = "2024-01-01/2024-01-01_10-00_t_mp4_x_12345678.mp4";
+    let q_path = "2024-01-01/2024-01-01_10-00_t_mp4_x_12345678_2.mp4";
+    assert_eq!(
+        generate_unique_file_paths(&[(&m, &p), (&m, &q)]),
+        vec![p_path, q_path]
+    );
+    assert_eq!(
+        generate_unique_file_paths(&[(&m, &q), (&m, &p)]),
+        vec![q_path, p_path]
+    );
 }
 
 // ---------------------------------------------------------------------------

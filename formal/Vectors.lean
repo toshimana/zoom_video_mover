@@ -465,6 +465,26 @@ def sanLong : List Str :=
     rep '/' 201, rep 'a' 100 ++ ['\x00'] ++ rep 'a' 101, rep '\x01' 300,
     rep '😀' 49 ++ rep 'a' 4, rep '😀' 50 ++ "a".toList ]
 
+/--
+(e) 直した性質（冪等・予約名の確認は切り詰めの後）が効く入力: 3 個以上続く空白、末尾の `.` と Unicode の空白、
+切り詰めの後に予約名になるもの、先頭の空白と予約名
+-/
+def sanFixed : List Str :=
+  [ "a   b", "a     b", "   a   b   ", "a \u3000  b", "a  .  ", "a\u3000.", "a.\u3000", "a\u00A0.",
+    "a .\u00A0 .", "a\u2003\u3000..", "a\u3000\u3000", "a\u0085.", "CON\u3000.", "CON.\u00A0",
+    "nul \u3000. ", "\u3000 CON", " \t CON. ", "\u00A0nul", "\u3000\u3000aux\u3000", " . CON",
+    "\u3000CON\u3000", "  com1  .  ", "_CON", "__CON", "C  O   N" ].map String.toList ++
+  [ "PRN".toList ++ (List.replicate 99 ". ".toList).flatten ++ "x".toList,
+    "Con".toList ++ rep '\u00A0' 99 ++ "x".toList,
+    "aux".toList ++ rep '\u3000' 66 ++ "x".toList,
+    "com1".toList ++ rep ' ' 300 ++ rep '.' 197 ++ "x".toList,
+    "  CON".toList ++ rep '.' 197 ++ "x".toList,
+    "\u3000CON".toList ++ rep '.' 197 ++ "x".toList,
+    "LPT9".toList ++ rep '\u3000' 66 ++ ".".toList,
+    "nUl".toList ++ rep '.' 100 ++ rep '\u2003' 33 ++ "x".toList,
+    rep 'a' 198 ++ "  b".toList, rep 'a' 198 ++ "   b".toList, "a".toList ++ rep ' ' 400 ++ "b".toList,
+    rep 'a' 199 ++ "\u3000.b".toList, rep 'a' 197 ++ " .\u3000x".toList ]
+
 /-- (d) 固定の種の擬似乱数: 長さ 0〜30 の列を `n` 件 -/
 def sanitizeRandom (n : Nat) : List Str := Id.run do
   let alpha := sanAlphaExt.toArray
@@ -483,7 +503,7 @@ def sanitizeRandom (n : Nat) : List Str := Id.run do
 def sanitizeFilenameTable : Table :=
   let inputs : List Str :=
     ((List.range 5).flatMap fun n => allStrs sanAlpha n) ++ sanReserved.map String.toList ++
-      sanLong ++ sanitizeRandom 2000
+      sanLong ++ sanFixed ++ sanitizeRandom 2000
   { file := "sanitize_filename.tsv"
     lines :=
       [ "# 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.Paths.sanitize。手で編集しない。",
@@ -562,6 +582,19 @@ def uniqueTimes : List (List Item) :=
     let it := { baseItem with startTime := st.toList }
     [[it], [{ it with fileId := "id1".toList }, { it with fileId := "id2".toList }]]
 
+/--
+(g) タグを付けた名前が別のファイルの基本パスと重なる組（`exX`・`exY`・`exZ` の一般化）。
+ID の先頭 8 文字が同じもの、`dup` になるもの、連番を付けた名前が別のファイルの基本パスと重なるものを含む 6 件から選んだ、
+2〜4 件の全順列（同じファイルを 2 回使わない）
+-/
+def uniqueTagClash : List (List Item) :=
+  let mk (id rt : String) : Item := { baseItem with fileId := id.toList, recordingType := rt.toList }
+  let xs := [mk "aaaaaaaa" "x", mk "aaaaaaaa9" "x", mk "c1" "x_aaaaaaaa", mk "d1" "x_aaaaaaaa_2",
+    mk "!!!" "x", mk "f1" "x_dup"]
+  let idx := List.range xs.length
+  ((seqs idx 2) ++ (seqs idx 3) ++ (seqs idx 4)).filterMap fun is =>
+    if is.Nodup then some (is.map fun i => xs.getD i baseItem) else none
+
 /-- 乱数で選ぶ -/
 def pickOf {α : Type} [Inhabited α] (xs : List α) (s : Nat) : α :=
   xs.toArray[(lcgOut s xs.length).toNat]!
@@ -601,7 +634,7 @@ def uniqueFilePathsTable : Table :=
       [ "# 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.Paths.generateUniqueFilePaths。手で編集しない。",
         "# 列: ファイルのリスト（`;` 区切り。空のリストは -。1 ファイルは `|` 区切りで start_time, topic, file_id, file_type, file_extension, recording_type。文字列は 16 進のコードポイント列、空は -）, 期待するパスのリスト（`,` 区切り。各パスは 16 進のコードポイント列）" ] ++
       (uniqueEx ++ uniqueSameBase ++ uniqueCase ++ uniqueTypes ++ uniqueTimes ++
-        uniqueRandom 500).map uniqueLine }
+        uniqueRandom 500 ++ uniqueTagClash).map uniqueLine }
 
 end PathTables
 

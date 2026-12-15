@@ -16,7 +16,7 @@
 ### 確かめられること
 
 - モデルについての定理は、Lean が検査した証明。未完成の証明（`sorry`）、コンパイラの計算結果を信頼する証明（`native_decide`）、独自の公理は使っていない（「公理の監査」を参照）。
-- モデルと実装の一致は、照合テストが調べた入力（11 表、計 63,292 行）の範囲で確かめている。
+- モデルと実装の一致は、照合テストが調べた入力（11 表、計 63,840 行）の範囲で確かめている。
 - 実装が満たしていない性質は、Lean の定理（反例）と、同じ入力で実装でも起きることを確かめる Rust のテストの両方で記録している（「見つかった反例」を参照）。
 
 ### 確かめられないこと（限界）
@@ -31,7 +31,7 @@
 - 時刻: 実装（`AuthToken::is_valid` など）は現在時刻を内部で読む。そのため `auth_time.tsv` の入力は、結果が変わる境目から 500 ミリ秒離した値と、時間が経っても結果が変わらない側の境目（トークンの残り秒数が同じになる区間の右端と、その 1 ミリ秒手前。0 と -1 を含む）だけにしてある。境目のすぐ上（1・1001 ミリ秒など）は表では確かめられない。時刻の単位は、モデルがミリ秒、実装がナノ秒で、1 ミリ秒未満の差はモデルにない。
 - 浮動小数点: 進捗率は、Lean では (分子, 分母) の整数の組で表す。照合テストは、表の分子 ÷ 分母を f64 で計算して f32 にした値と、実装の戻り値を比べる。
 - 数の範囲: u64 / usize の溢れ（D）と、chrono が表せる日付の範囲の端（C）は扱わない。
-- 文字: 大文字化・小文字化は ASCII の範囲だけをモデルにしている（F）。Rust の `to_uppercase` / `to_lowercase` は Unicode 全体を扱うので、ASCII 以外で大文字・小文字だけが違うパスは、モデルでは別のパスになる。予約名の判定は、予約名の文字に大文字化される非 ASCII の文字がないので一致する見込みで、表に `ı`・`ſ` などを入れて確かめている。
+- 文字: 大文字化・小文字化は ASCII の範囲だけをモデルにしている（F）。予約名の判定は、実装も ASCII の範囲だけ（`eq_ignore_ascii_case`）で比べるので、モデルと同じ。パスの衝突の判定は、実装が Rust の `to_lowercase`（Unicode 全体を扱う）で比べるので、ASCII 以外で大文字・小文字だけが違うパスは、実装では衝突し、モデルでは別のパスになる。表には、そういう入力を入れていない。
 - GUI: 照合の対象は、モデルにある出来事（利用者の操作と、バックグラウンド処理から届くメッセージ。引数の違いを含めて 39 通り）。モデルにないボタン（設定を保存、コピー、ブラウザで開く、ログ出力）と、ステータス行・ログの内容は対象外。
 - `Vectors.lean`（表を書き出すプログラム）は、証明を含まないので公理の監査の対象外。
 
@@ -214,8 +214,14 @@ formal/
 
 ### F. ファイル名とパス（`Paths.lean`）
 
-- 実装: `src/lib.rs` の `truncate_at_char_boundary`、`sanitize_filename`、`sanitize_component`、`build_file_path`、`generate_file_path`、`generate_unique_file_paths`。`src/components/api.rs` の `RecordingFileType`（表示名・拡張子）と `RecordingFile::stable_id`
-- モデル: `truncate`、`sanitize`、`sanitizeComponent`、`buildFilePath`、`generateFilePath`、`generateUniqueFilePaths`。文字列は文字のリストで表し、バイト長は UTF-8 の長さ。制御文字と空白の分類は、Rust に合わせて明示的に定義する
+- 実装: `src/lib.rs` の `truncate_at_char_boundary`、`sanitize_filename`、`sanitize_component`、`file_path_parts`、`assemble_file_path`、`generate_file_path`、`generate_unique_file_paths`。`src/components/api.rs` の `RecordingFileType`（表示名・拡張子）と `RecordingFile::stable_id`
+- モデル: `truncate`、`sanitize`、`sanitizeComponent`、`pathStem`、`pathExt`、`assemble`、`generateFilePath`、`generateUniqueFilePaths`。文字列は文字のリストで表し、バイト長は UTF-8 の長さ。制御文字と空白の分類は、Rust に合わせて明示的に定義する
+- `sanitize` の手順は実装と同じ 8 つ: 制御文字を取り除く → 禁止文字を `_` にする → 連続する ASCII の空白をすべて 1 個に詰める → 先頭の空白を取り除く → 末尾の空白と `.` を取り除く → 200 バイトを超えるなら切り詰めて、末尾をもう一度取り除く → 空なら `unnamed` → 予約名なら先頭に `_` を付ける
+- `generateUniqueFilePaths` の手順も実装と同じ。名前付けに使う情報は、各ファイルのキー（ステム, 拡張子, `stable_id`）だけ
+  1. 基本パスが他と衝突しないファイルは基本パスに決め、そのパスを先に「使用済み」に入れる
+  2. 衝突するファイルを、(キー, 入力の位置) の辞書式順に 1 つずつ処理する。`_<ID の先頭 8 文字>`（空なら `_dup`）を付けたパスが使用済みでなければ、それに決める
+  3. 使用済みなら、連番（2 から）を付けたパスのうち、最初に使用済みでないものに決める
+- 処理の順序: モデルは自前の挿入ソート（`sortBy`）、実装は `sort_by` で並べる。(キー, 入力の位置) は互いに異なり、順序は全順序（`entryLe_totalOrder`）なので、並べた結果は 1 通りに決まる。文字列の順序はコードポイントの辞書式順（`strLe`。Rust の `String` の順序と同じ）
 - 仮定: 大文字化・小文字化は ASCII の範囲だけ（「確かめられないこと」を参照）
 - 表と照合テスト: `sanitize_filename.tsv` ↔ `tests/lean_conformance.rs` の `sanitize_filename_matches_lean_model`、`unique_file_paths.tsv` ↔ 同じファイルの `generate_unique_file_paths_matches_lean_model`
 
@@ -226,13 +232,19 @@ formal/
 | `sanitize_byteLen_le` | 結果は 200 バイト以下 | なし |
 | `sanitize_no_forbidden` | 結果は、置き換える対象の文字（`/ \ : * ? " < >` と縦棒）を含まない | なし |
 | `sanitize_no_control` | 結果は制御文字を含まない | なし |
-| `sanitize_last` | 結果の末尾は `.` でも空白でもない | なし |
-| `sanitize_not_reserved` | 結果は Windows の予約名と一致しない（大文字・小文字を区別しない） | 入力が 200 バイト以下 |
+| `sanitize_noDoubleSpace` | 結果には、ASCII の空白が 2 つ続く箇所がない | なし |
+| `sanitize_head` | 結果の先頭は空白（`char::is_whitespace`）でない | なし |
+| `sanitize_last` | 結果の末尾は空白（`char::is_whitespace`）でも `.` でもない | なし |
+| `sanitize_not_reserved` | 結果は Windows の予約名と一致しない（ASCII の大文字・小文字を区別しない）。入力の長さによらない | なし |
+| `sanitize_idempotent` | 冪等: 結果をもう一度 `sanitize` に通しても変わらない | なし |
+| `clean_sanitize`、`sanitize_of_clean` | 結果は、上の性質をまとめた述語 `Clean` を満たす。`Clean` を満たす文字列は `sanitize` で変わらない（冪等性はこの 2 つから従う） | なし |
 | `generateUniqueFilePaths_length` | 返り値の長さは入力と同じ | なし |
 | `generateUniqueFilePaths_nodup` | 返り値のパスは、ASCII の大文字・小文字を区別せずに比べて、互いに異なる | なし |
-| `findFree_isSome` | 衝突したときの連番のループは、必ず空きを見つける（止まる） | 連番の候補が互いに異なる（実際のパスの組み立てについては `buildFilePath_numbered_inj` で証明済み） |
+| `generateUniqueFilePaths_base` | 基本パスが他と衝突しないファイル（小文字化した基本パスが、入力の中に 1 つしかないファイル）は、基本パスのまま | なし |
+| `generateUniqueFilePaths_perm` | どのファイルがどのパスになるかは、入力の順序によらない（入力を並べ替えても、(キー, パス) の対の集まりは変わらない） | なし。キーがまったく同じファイルどうしは区別できないので、その中での割り当ては入力の位置で決まる |
+| `choose_not_mem` | 衝突したファイルに決めたパスは、使用済みのどれとも重ならない（連番のループは、必ず空きを見つけて止まる） | なし（連番の候補が互いに異なることは `tagged_numbered_inj` で証明済み） |
 
-反例は `sanitize_reserved_counterexample`、`sanitize_not_idempotent`、`base_path_not_kept`、`order_dependent`（「見つかった反例」の 1〜3）。
+「見つかった反例」の 1〜3 は直した。反例の定理は削除し、上の `sanitize_not_reserved`（「入力が 200 バイト以下」という仮定を外した）・`sanitize_idempotent`・`generateUniqueFilePaths_base`・`generateUniqueFilePaths_perm` と、直す前の反例の入力での値を示す定理（`sanitize_exReserved`、`sanitize_three_spaces`、`exXYZ_paths`）に置き換えた。
 
 ### G. トークンの有効性と認証フロー（`Auth.lean`）
 
@@ -288,8 +300,8 @@ formal/
 | `overall_fraction.tsv` | 3,365 | ファイル数 4 欄の全 625 組と、(受信, 総バイト) の 48 組の組合せ | `tests/lean_conformance.rs` の `overall_fraction_matches_lean_model` |
 | `download_view.tsv` | 7,220 | 17 種類のイベントの、長さ 3 までの全列（5,220 通り）と、擬似乱数 2,000 列 | `src/gui/state.rs` の `download_view_apply_matches_lean_model` |
 | `app_trace.tsv` | 15,901 | 起動直後から始まる出来事の列 312 本。先頭の 6 本は反例の列。続く 305 本は、場面ごとに列挙した状態から出る遷移をすべて 1 回以上通る。末尾の 1 本は、場面の範囲の外にある遷移を通るために手で足した列（`AppTrace.extraWalks`） | `tests/gui_tests/app_trace_tests.rs` の `app_trace_matches_model` |
-| `sanitize_filename.tsv` | 18,203 | 短い文字列の全列挙、予約名とその変形、200 バイトの境界付近、擬似乱数（禁止文字・Unicode の空白と制御文字・アクセント付き文字を含む） | `tests/lean_conformance.rs` の `sanitize_filename_matches_lean_model` |
-| `unique_file_paths.tsv` | 1,388 | 反例の入力の全順列、同じ基本パスになる組、大文字・小文字だけが違う組、ファイル種別と拡張子の全種類、擬似乱数 | `tests/lean_conformance.rs` の `generate_unique_file_paths_matches_lean_model` |
+| `sanitize_filename.tsv` | 18,241 | 短い文字列の全列挙、予約名とその変形、200 バイトの境界付近、直した性質が効く入力 38 件（3 個以上続く空白、末尾の `.` と Unicode の空白、切り詰めの後に予約名になるもの、先頭の空白と予約名）、擬似乱数（禁止文字・Unicode の空白と制御文字・アクセント付き文字を含む） | `tests/lean_conformance.rs` の `sanitize_filename_matches_lean_model` |
+| `unique_file_paths.tsv` | 1,898 | 直す前の反例の入力の全順列、同じ基本パスになる組、大文字・小文字だけが違う組、ファイル種別と拡張子の全種類、擬似乱数、ID を付けた名前が別のファイルの基本パスや別の名前と重なる 6 ファイルから選んだ 2〜4 件の全順列（510 件） | `tests/lean_conformance.rs` の `generate_unique_file_paths_matches_lean_model` |
 | `auth_time.tsv` | 58 | 期限・作成時刻と現在時刻の差（境目から 500 ミリ秒離した値と、トークンの残り秒数が同じになる区間の右端・その 1 ミリ秒手前） | `tests/lean_conformance.rs` の `auth_time_checks_match_lean_model` |
 | `selection_resolve.tsv` | 3,066 | 手で選んだ 66 件（直す前の反例の入力、選択の重複と順序だけが違う組、同じ会議が 2 回出るリスト、空の UUID・識別子、`-` を含む UUID と識別子、存在しない会議・ファイルを指す選択）と、擬似乱数 3,000 件。対象の列と、タスク ID の列を持つ | `src/services_impl.rs` の `resolve_selected_files_matches_lean_model` |
 
@@ -331,9 +343,9 @@ formal/
 
 | # | 内容 | Lean の定理 | Rust の再現テスト |
 |---|---|---|---|
-| 1 | `sanitize_filename` が、Windows の予約名を返すことがある（200 バイトを超える入力。切り詰めと末尾の `.` の除去の後は、予約名を確認し直さない） | `Paths.sanitize_reserved_counterexample` | `tests/lean_findings.rs` の `finding_sanitize_reserved_name_after_truncation_reproduces` |
-| 2 | `sanitize_filename` は冪等でない（連続する空白が 3 つ以上あると、1 回では詰め切れない。例: `"a   b"`） | `Paths.sanitize_not_idempotent` | `tests/lean_findings.rs` の `finding_sanitize_not_idempotent_reproduces` |
-| 3 | `generate_unique_file_paths` の結果は入力の順序に依存する。基本パスが他と衝突しないファイルにも、連番が付くことがある（doc コメントの事後条件と食い違う） | `Paths.order_dependent`、`Paths.base_path_not_kept` | `tests/lean_findings.rs` の `finding_unique_paths_order_dependent_reproduces` |
+| 1 | 【修正済み】`sanitize_filename` が、Windows の予約名を返すことがある（200 バイトを超える入力。切り詰めと末尾の `.` の除去の後は、予約名を確認し直さない）。直し方: 予約名の確認を、切り詰めの後（最後）に行う。比較は ASCII の大文字・小文字を無視する（`eq_ignore_ascii_case`） | `Paths.sanitize_not_reserved`（仮定なし）、`Paths.sanitize_exReserved` | `tests/lean_findings.rs` の `fixed_sanitize_reserved_name_after_truncation` |
+| 2 | 【修正済み】`sanitize_filename` は冪等でない（連続する空白が 3 つ以上あると、1 回では詰め切れない。例: `"a   b"`。末尾が全角空白と `.` の入力でも、同じことが起きた）。直し方: 連続する ASCII の空白をすべて 1 個に詰め、末尾の「空白または `.`」をまとめて取り除く | `Paths.sanitize_idempotent`、`Paths.sanitize_three_spaces` | `tests/lean_findings.rs` の `fixed_sanitize_idempotent`。`tests/property_tests_extended.rs` の冪等性のプロパティも、結果をもう一度通す形に直した |
+| 3 | 【修正済み】`generate_unique_file_paths` の結果は入力の順序に依存する。基本パスが他と衝突しないファイルにも、連番が付くことがある（doc コメントの事後条件と食い違う）。直し方: 衝突しないファイルの基本パスを先に使用済みに入れ、衝突するファイルを入力順ではなく (ステム, 拡張子, `stable_id`, 入力の位置) の順に処理する | `Paths.generateUniqueFilePaths_base`、`Paths.generateUniqueFilePaths_perm`、`Paths.generateUniqueFilePaths_nodup`、`Paths.exXYZ_paths` | `tests/lean_findings.rs` の `fixed_unique_paths_order_independent` |
 | 4 | 【修正済み】有効なトークンなのに `remaining_seconds() == 0`（期限まで 1 秒未満のとき）。直し方: 残り秒数を切り上げる（期限内なら 1 以上） | `Auth.valid_iff_remaining_pos`、`Auth.remaining_pos_iff` | `tests/lean_findings.rs` の `fixed_valid_token_has_positive_remaining` |
 | 5 | 【修正済み】トークンの交換が失敗した後、同じフローでやり直すと、正しいコードを入れても必ず失敗する（フローが消費されている）。直し方: フローを取り除くのは、成功したときと期限切れのときだけにする | `Auth.retry_after_failed_exchange_succeeds`、`Auth.failed_exchange_keeps_flows`、`Auth.flow_removed_iff` | `tests/lean_findings.rs` の `fixed_retry_after_failed_exchange_succeeds_component`、`fixed_retry_after_failed_exchange_succeeds_service`。期限切れのフローが取り除かれることは `src/components/auth.rs` の `test_exchange_removes_expired_flow` |
 | 6 | ダウンロード中に別の操作（検索など）のエラーが届くと、ダウンロードは終わっていないのに「ダウンロード中でない」状態になり、キャンセルできない。その後、2 つ目のダウンロードを始められる | `Findings.orphan_reachable`、`Findings.two_batches_reachable` | `tests/lean_findings.rs` の `finding_error_during_download_orphans_batch_reproduces` |
