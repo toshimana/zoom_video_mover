@@ -577,10 +577,14 @@ def uniqueTypes : List (List Item) :=
     let it := { baseItem with fileType := ft, fileExtension := ex.toList, recordingType := rt.toList }
     [[it], [{ it with fileId := "id1".toList }, { it with fileId := "id2".toList }]]
 
-/-- (e) start_time の変形。1 件のものと、同じ基本パスの 2 件のもの -/
+/--
+(e) start_time の変形。1 件のものと、同じ基本パスの 2 件のもの。
+末尾の 3 つは、時刻を `Z`・`+` の手前で切るかどうかで結果が変わるもの（秒がない時刻と、`Z` の後ろに数字が続く時刻）
+-/
 def uniqueTimes : List (List Item) :=
   ["2024-01-01T10:00:00Z", "2024-01-01 10:00:00Z", "", "2024-01-01T10:00:00+09:00",
-   "2024-01-01T1:2", "../..T../.."].flatMap fun st =>
+   "2024-01-01T1:2", "../..T../..", "2024-01-01T10:30+09:00", "2024-01-01T10+09:00",
+   "2024-01-01T10:30Z15:00"].flatMap fun st =>
     let it := { baseItem with startTime := st.toList }
     [[it], [{ it with fileId := "id1".toList }, { it with fileId := "id2".toList }]]
 
@@ -593,6 +597,20 @@ def uniqueTagClash : List (List Item) :=
   let mk (id rt : String) : Item := { baseItem with fileId := id.toList, recordingType := rt.toList }
   let xs := [mk "aaaaaaaa" "x", mk "aaaaaaaa9" "x", mk "c1" "x_aaaaaaaa", mk "d1" "x_aaaaaaaa_2",
     mk "!!!" "x", mk "f1" "x_dup"]
+  let idx := List.range xs.length
+  ((seqs idx 2) ++ (seqs idx 3) ++ (seqs idx 4)).filterMap fun is =>
+    if is.Nodup then some (is.map fun i => xs.getD i baseItem) else none
+
+/--
+(h) 連番を振る順序が効く組。4 件とも基本パスのキーが同じ（topic は大文字・小文字だけが違う）で、
+ID の先頭 8 文字も同じなので、ID を付けた名前がすべて重なり、処理した順に連番が付く。
+ステムの順と ID の順が逆になる組（`Meeting` と `…b`、`meeting` と `…a`）を含むので、
+並べる順のキーの成分を入れ替えると結果が変わる。4 件から選んだ 2〜4 件の全順列
+-/
+def uniqueOrder : List (List Item) :=
+  let mk (topic id : String) : Item := { baseItem with topic := topic.toList, fileId := id.toList }
+  let xs := [mk "Meeting" "12345678a", mk "Meeting" "12345678b", mk "meeting" "12345678a",
+    mk "meeting" "12345678b"]
   let idx := List.range xs.length
   ((seqs idx 2) ++ (seqs idx 3) ++ (seqs idx 4)).filterMap fun is =>
     if is.Nodup then some (is.map fun i => xs.getD i baseItem) else none
@@ -636,7 +654,7 @@ def uniqueFilePathsTable : Table :=
       [ "# 生成元: formal/Vectors.lean（`lake exe vectors`）。モデル: ZvmSpec.Paths.generateUniqueFilePaths。手で編集しない。",
         "# 列: ファイルのリスト（`;` 区切り。空のリストは -。1 ファイルは `|` 区切りで start_time, topic, file_id, file_type, file_extension, recording_type。文字列は 16 進のコードポイント列、空は -）, 期待するパスのリスト（`,` 区切り。各パスは 16 進のコードポイント列）" ] ++
       (uniqueEx ++ uniqueSameBase ++ uniqueCase ++ uniqueTypes ++ uniqueTimes ++
-        uniqueRandom 500 ++ uniqueTagClash).map uniqueLine }
+        uniqueRandom 500 ++ uniqueTagClash ++ uniqueOrder).map uniqueLine }
 
 end PathTables
 

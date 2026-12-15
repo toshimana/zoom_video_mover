@@ -16,7 +16,7 @@
 ### 確かめられること
 
 - モデルについての定理は、Lean が検査した証明。未完成の証明（`sorry`）、コンパイラの計算結果を信頼する証明（`native_decide`）、独自の公理は使っていない（「公理の監査」を参照）。
-- モデルと実装の一致は、照合テストが調べた入力（11 表、計 64,972 行）の範囲で確かめている。
+- モデルと実装の一致は、照合テストが調べた入力（11 表、計 65,038 行）の範囲で確かめている。
 - 実装が満たしていなかった性質（反例 11 件）は、すべて直した。直した後に成り立つ性質の Lean の定理と、直す前の反例の入力で挙動を確かめる Rust の回帰テストを、「見つかった反例」に記録している。
 
 ### 確かめられないこと（限界）
@@ -340,7 +340,7 @@ Rust には依存型がないので、Lean の「認証の状態で添字づけ�
 | `download_view.tsv` | 7,220 | 17 種類のイベントの、長さ 3 までの全列（5,220 通り）と、擬似乱数 2,000 列 | `src/gui/state.rs` の `download_view_apply_matches_lean_model` |
 | `app_trace.tsv` | 17,033 | 起動直後から始まる出来事の列 242 本（16,791 歩と、各列の起動直後の 1 行）。先頭の 7 本は、以前の実装で反例になっていた操作の列（`AppTrace.fixedWalks`。直した挙動を通る）。続く 225 本は、7 つの場面ごとに列挙した状態から出る遷移をすべて 1 回以上通る。末尾の 10 本は、場面の範囲の外にある遷移を通るために手で足した列（`AppTrace.extraWalks`） | `tests/gui_tests/app_trace_tests.rs` の `app_trace_matches_model` |
 | `sanitize_filename.tsv` | 18,241 | 短い文字列の全列挙、予約名とその変形、200 バイトの境界付近、直した性質が効く入力 38 件（3 個以上続く空白、末尾の `.` と Unicode の空白、切り詰めの後に予約名になるもの、先頭の空白と予約名）、擬似乱数（禁止文字・Unicode の空白と制御文字・アクセント付き文字を含む） | `tests/lean_conformance.rs` の `sanitize_filename_matches_lean_model` |
-| `unique_file_paths.tsv` | 1,898 | 直す前の反例の入力の全順列、同じ基本パスになる組、大文字・小文字だけが違う組、ファイル種別と拡張子の全種類、擬似乱数、ID を付けた名前が別のファイルの基本パスや別の名前と重なる 6 ファイルから選んだ 2〜4 件の全順列（510 件） | `tests/lean_conformance.rs` の `generate_unique_file_paths_matches_lean_model` |
+| `unique_file_paths.tsv` | 1,964 | 直す前の反例の入力の全順列、同じ基本パスになる組、大文字・小文字だけが違う組、ファイル種別と拡張子の全種類、`start_time` の変形（秒のない時刻など、`Z`・`+` の手前で切るかどうかで結果が変わるものを含む）、擬似乱数、ID を付けた名前が別のファイルの基本パスや別の名前と重なる 6 ファイルから選んだ 2〜4 件の全順列（510 件）、連番を振る順序が効く 4 ファイル（ステムの順と ID の順が逆になる組を含む）から選んだ 2〜4 件の全順列（60 件） | `tests/lean_conformance.rs` の `generate_unique_file_paths_matches_lean_model` |
 | `auth_time.tsv` | 58 | 期限・作成時刻と現在時刻の差（境目から 500 ミリ秒離した値と、トークンの残り秒数が同じになる区間の右端・その 1 ミリ秒手前） | `tests/lean_conformance.rs` の `auth_time_checks_match_lean_model` |
 | `selection_resolve.tsv` | 3,066 | 手で選んだ 66 件（直す前の反例の入力、選択の重複と順序だけが違う組、同じ会議が 2 回出るリスト、空の UUID・識別子、`-` を含む UUID と識別子、存在しない会議・ファイルを指す選択）と、擬似乱数 3,000 件。対象の列と、タスク ID の列を持つ | `src/services_impl.rs` の `resolve_selected_files_matches_lean_model` |
 

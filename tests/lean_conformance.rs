@@ -401,7 +401,7 @@ fn generate_unique_file_paths_matches_lean_model() {
             .join("\n")
     );
     assert!(
-        rows.len() >= 1850,
+        rows.len() >= 1950,
         "照合したケースが少なすぎます: {}",
         rows.len()
     );
