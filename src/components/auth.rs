@@ -29,6 +29,9 @@ pub const ZOOM_TOKEN_URL: &str = "https://zoom.us/oauth/token";
 /// アクセストークンをこの秒数より前に期限切れとみなして更新する
 const REFRESH_MARGIN_SECONDS: i64 = 300;
 
+/// トークンエンドポイントへの要求 1 回の上限（接続から本文の受信まで。API の要求と同じ長さ）
+const OAUTH_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// 認可エンドポイントとトークンエンドポイントが設定済みのOAuthクライアント型
 type ZoomOAuthClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
@@ -44,12 +47,15 @@ type ZoomOAuthClient =
 /// # 事後条件
 /// - リダイレクトは追跡しない（SSRF対策。oauth2 クレートの推奨設定）
 /// - 呼び出しごとに新しいクライアントを作成する（従来どおり接続は共有しない）
+/// - 応答が `OAUTH_HTTP_TIMEOUT` の間に返らなければ Err を返す（待ち続けない。GUI は、
+///   認可コードの交換の結果が届くまで「認証完了」を押せないので、結果は必ず届く必要がある）
 /// - 成功時: ステータス・ヘッダー・本文をそのまま写した `HttpResponse` を返す
 async fn oauth_http_client(
     request: HttpRequest,
 ) -> Result<HttpResponse, HttpClientError<reqwest::Error>> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .timeout(OAUTH_HTTP_TIMEOUT)
         .build()
         .map_err(Box::new)?;
 
