@@ -6,6 +6,8 @@
 //! - 認証の状態と表示中の画面は `View` 1 つ。Lean の「認証の状態で添字づけた画面」（`ScreenD`）を、
 //!   依存型のない Rust では、認証の状態ごとの枝に画面を持たせて表す。
 //!   - 認証中かつ認証済み、は書けない（枝が 1 つ）
+//!   - 認証 URL と認可コードは、コード待ちの枝（`View::AwaitingCode`）にしかない
+//!     （未認証や認証済みに、古い URL やコードが残ることはない）
 //!   - 録画リストの画面は、認証済みの枝（`SignedInScreen::Recordings`）にしかない
 //!   - エラー画面は、エラーの内容（`ErrorView`）を持つ。リトライできる操作も、ここが持つ
 //! - 「設定を読み込んだか」は持たない（「認証」タブは、資格情報が揃っているかどうかで出す）
@@ -118,15 +120,13 @@ impl SignedInScreen {
 }
 
 /// 認証の状態と、表示中の画面の組。Lean: `AuthPhase` と `ScreenD`
+///
+/// 認証 URL と認可コードを持つのは、コード待ち（`AwaitingCode`）のときだけ。
 pub(in crate::gui) enum View {
-    /// 未認証。`stale_url` は前に生成した認証 URL（コード待ちがエラーで解けたとき残る）、
-    /// `code` は認可コードの欄。Lean: `AuthPhase.signedOut url code`
-    SignedOut {
-        stale_url: Option<String>,
-        code: String,
-        screen: Screen,
-    },
-    /// 認証 URL を表示して、認可コードの入力を待っている。Lean: `AuthPhase.awaitingCode code`
+    /// 未認証（認証 URL も認可コードも持たない）。Lean: `AuthPhase.signedOut`
+    SignedOut { screen: Screen },
+    /// 認証 URL を表示して、認可コードの入力を待っている。`code` は認可コードの欄。
+    /// Lean: `AuthPhase.awaitingCode code`
     AwaitingCode {
         url: String,
         code: String,
@@ -142,14 +142,8 @@ pub(in crate::gui) enum View {
 
 /// 認証の状態（画面を除いた部分。`View::set_auth` に渡す）。Lean: `AuthPhase`
 pub(in crate::gui) enum AuthPhase {
-    SignedOut {
-        stale_url: Option<String>,
-        code: String,
-    },
-    AwaitingCode {
-        url: String,
-        code: String,
-    },
+    SignedOut,
+    AwaitingCode { url: String, code: String },
     SignedIn(Arc<dyn TokenProvider>),
 }
 
@@ -157,8 +151,6 @@ impl View {
     /// 起動直後: 未認証で、設定画面
     pub(in crate::gui) fn initial() -> Self {
         View::SignedOut {
-            stale_url: None,
-            code: String::new(),
             screen: Screen::Config,
         }
     }
@@ -224,21 +216,14 @@ impl View {
         }
     }
 
-    /// 持っている認証 URL（コード待ちの URL、または残っている URL。認証済みなら None）
-    #[cfg(any(test, feature = "test-support"))]
-    pub(in crate::gui) fn auth_url(&self) -> Option<&str> {
-        match self {
-            View::SignedOut { stale_url, .. } => stale_url.as_deref(),
-            View::AwaitingCode { url, .. } => Some(url),
-            View::SignedIn { .. } => None,
-        }
-    }
-
-    /// 認可コードの欄（認証済みなら空）
+    /// 認可コードの欄（コード待ちでなければ空。欄はコード待ちのときだけある）
+    ///
+    /// # 不変条件
+    /// - 純粋関数
     pub(in crate::gui) fn auth_code(&self) -> &str {
         match self {
-            View::SignedOut { code, .. } | View::AwaitingCode { code, .. } => code,
-            View::SignedIn { .. } => "",
+            View::AwaitingCode { code, .. } => code,
+            View::SignedOut { .. } | View::SignedIn { .. } => "",
         }
     }
 
@@ -273,9 +258,7 @@ impl View {
             View::SignedIn { screen, .. } => screen,
         };
         *self = match auth {
-            AuthPhase::SignedOut { stale_url, code } => View::SignedOut {
-                stale_url,
-                code,
+            AuthPhase::SignedOut => View::SignedOut {
                 screen: screen.without_session(),
             },
             AuthPhase::AwaitingCode { url, code } => View::AwaitingCode {
@@ -285,30 +268,5 @@ impl View {
             },
             AuthPhase::SignedIn(session) => View::SignedIn { session, screen },
         };
-    }
-
-    /// コード待ちを解く（認証 URL と認可コードは残す）。コード待ちでなければ何もしない。
-    /// Lean: `onError` の認証の状態の部分
-    pub(in crate::gui) fn stop_awaiting_code(&mut self) {
-        if let View::AwaitingCode { url, code, .. } = self {
-            let stale_url = Some(std::mem::take(url));
-            let code = std::mem::take(code);
-            self.set_auth(AuthPhase::SignedOut { stale_url, code });
-        }
-    }
-
-    /// 認証 URL が残っている未認証なら、コード待ちに戻す（認可コードはそのまま）。
-    /// Lean: `retryD` の `exchangeToken` の部分
-    pub(in crate::gui) fn resume_awaiting_code(&mut self) {
-        if let View::SignedOut {
-            stale_url: stale_url @ Some(_),
-            code,
-            ..
-        } = self
-        {
-            let url = stale_url.take().expect("Some を確かめた");
-            let code = std::mem::take(code);
-            self.set_auth(AuthPhase::AwaitingCode { url, code });
-        }
     }
 }

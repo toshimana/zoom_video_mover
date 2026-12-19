@@ -5,7 +5,7 @@
 //! 表の書式は `formal/ZvmSpec/AppTrace.lean` を参照。歩行（起動直後からの出来事の列）ごとに新しいアプリを作り、
 //! 出来事を 1 つずつ実物の経路で適用して、1 歩ごと（0 歩目を含む）に次の 3 つを表と比べる。
 //!
-//! - (A) アプリの状態 17 列（テスト用アクセサで読む）
+//! - (A) アプリの状態 16 列（テスト用アクセサで読む）
 //! - (B) 動いている処理の数 5 列（下の「台帳」で止まっている、サービスの呼び出しの数）
 //! - (C) 押せる操作の集合（実際に描画したフレームの accesskit ツリーから求める。無効のボタンは押せると数えない）
 //!
@@ -42,11 +42,10 @@ const TABLE: &str = include_str!(concat!(
     "/formal/vectors/app_trace.tsv"
 ));
 
-/// アプリの状態の列の名前（表の 4〜20 列目と同じ順。`AppTrace.appHeader`）
-const APP_HEADER: [&str; 17] = [
+/// アプリの状態の列の名前（表の 4〜19 列目と同じ順。`AppTrace.appHeader`）
+const APP_HEADER: [&str; 16] = [
     "screen",
     "credsFilled",
-    "authUrl",
     "hasAuthCode",
     "isAuthenticating",
     "isDownloading",
@@ -145,7 +144,7 @@ fn parse_table() -> Vec<Vec<Row>> {
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();
-        assert_eq!(cols.len(), 26, "{} 行目の列の数: {line}", lineno + 1);
+        assert_eq!(cols.len(), 25, "{} 行目の列の数: {line}", lineno + 1);
         let num = |i: usize| -> usize {
             cols[i]
                 .parse()
@@ -155,9 +154,9 @@ fn parse_table() -> Vec<Vec<Row>> {
             walk: num(0),
             step: num(1),
             event: cols[2].to_string(),
-            app: cols[3..20].iter().map(|s| s.to_string()).collect(),
-            env: [num(20), num(21), num(22), num(23), num(24)],
-            actions: cols[25].split(',').map(str::to_string).collect(),
+            app: cols[3..19].iter().map(|s| s.to_string()).collect(),
+            env: [num(19), num(20), num(21), num(22), num(23)],
+            actions: cols[24].split(',').map(str::to_string).collect(),
         };
         match walks.last_mut() {
             Some(w) if w[0].walk == row.walk => {
@@ -780,7 +779,7 @@ fn bit(b: bool) -> String {
     if b { "1" } else { "0" }.to_string()
 }
 
-/// (A) アプリの状態 17 列（`APP_HEADER` の順）
+/// (A) アプリの状態 16 列（`APP_HEADER` の順）
 fn app_columns(app: &ZoomDownloaderApp) -> Vec<String> {
     let screen = match app.current_screen() {
         AppScreen::Config => "config",
@@ -805,7 +804,6 @@ fn app_columns(app: &ZoomDownloaderApp) -> Vec<String> {
     vec![
         screen.to_string(),
         bit(app.credentials_filled()),
-        bit(app.auth_url_present()),
         bit(app.auth_code_nonempty()),
         bit(app.is_authenticating()),
         bit(app.is_downloading()),
@@ -830,7 +828,7 @@ const TAB_LABELS: [(&str, &str); 4] = [
     ("ダウンロード", "clickTab:progress"),
 ];
 
-/// モデルにない既知のボタン（状態 17 列を変えない）
+/// モデルにない既知のボタン（状態 16 列を変えない）
 const KNOWN_EXTRA_BUTTONS: [&str; 6] = [
     "設定を保存",
     "コピー",
@@ -889,7 +887,8 @@ fn enabled_actions(m: &Measured, window: egui::Rect) -> Result<BTreeSet<String>,
         }
         match label {
             "設定を読込" => add("loadConfig"),
-            "認証開始" if enabled => add("startAuth"),
+            // 未認証の「認証開始」と、コード待ちの「URL を再生成」は、同じ操作（`startAuth`）
+            "認証開始" | "URL を再生成" if enabled => add("startAuth"),
             "認証完了" if enabled => add("completeAuth"),
             "Reset Authentication" => add("signOut"),
             "検索実行" => add("search"),
@@ -901,8 +900,8 @@ fn enabled_actions(m: &Measured, window: egui::Rect) -> Result<BTreeSet<String>,
             "キャンセル" if enabled => add("cancel"),
             "リトライ" => add("retry"),
             "設定に戻る" => add("backToConfig"),
-            "認証開始" | "認証完了" | "ダウンロード" | "一時停止" | "再開" | "キャンセル" =>
-                {}
+            "認証開始" | "URL を再生成" | "認証完了" | "ダウンロード" | "一時停止" | "再開"
+            | "キャンセル" => {}
             l if KNOWN_EXTRA_BUTTONS.contains(&l) => {}
             l => {
                 return Err(format!(
@@ -995,7 +994,10 @@ fn apply(
             config_filled.store(filled, Ordering::SeqCst);
             click_label(probe, app, m, "設定を読込")
         }
-        Ev::StartAuth => click_label(probe, app, m, "認証開始"),
+        // 未認証なら「認証開始」、コード待ちなら「URL を再生成」（どちらか 1 つだけが出る）
+        Ev::StartAuth => click_button(probe, app, m, "認証開始 / URL を再生成", |n| {
+            matches!(n.label.as_deref(), Some("認証開始" | "URL を再生成"))
+        }),
         Ev::EditAuthCode(non_empty) => {
             if !has_label(m, AUTH_CODE_LABEL) {
                 return Err("認可コードの欄がない".to_string());
@@ -1394,9 +1396,9 @@ fn app_trace_matches_model() {
         );
     }
 
-    // 素通りしていないこと（表は 242 本・17,033 行）
-    assert!(walks.len() >= 240, "歩行が少ない: {}", walks.len());
-    assert!(checked >= 16_500, "照合した歩数が少ない: {checked}");
+    // 素通りしていないこと（表は 261 本・19,565 行）
+    assert!(walks.len() >= 255, "歩行が少ない: {}", walks.len());
+    assert!(checked >= 19_000, "照合した歩数が少ない: {checked}");
     assert_eq!(checked, total_rows, "表のすべての歩を照合していない");
     let all: BTreeSet<&str> = ALL_EVENT_TOKENS.iter().copied().collect();
     assert_eq!(table_tokens, all, "表に現れる出来事が 36 種類でない");
@@ -1433,9 +1435,13 @@ fn app_trace_reads_disabled_buttons() {
     assert!(button(&m, "認証完了").disabled, "認可コードが空なら無効");
     assert!(!button(&m, "コピー").disabled);
     assert!(!button(&m, "設定").disabled);
+    // コード待ちの画面には「認証開始」はなく、「URL を再生成」が `startAuth` として有効
+    assert!(!button(&m, "URL を再生成").disabled);
+    assert_eq!(m.count(Role::Button, "認証開始"), 0);
     let actions = enabled_actions(&m, window_rect()).unwrap();
     assert!(!actions.contains("completeAuth"), "{actions:?}");
     assert!(actions.contains("editAuthCode"), "{actions:?}");
+    assert!(actions.contains("startAuth"), "{actions:?}");
 
     app.set_auth_code("code");
     let m = probe.frames(&mut app, 2);
@@ -1444,9 +1450,10 @@ fn app_trace_reads_disabled_buttons() {
     assert!(actions.contains("completeAuth"), "{actions:?}");
 }
 
-/// 照合の仕組みの確認: 処理中に押せない表示になるボタン（認証 URL の生成中の「認証開始」、
+/// 照合の仕組みの確認: 処理中に押せない表示になるボタン（認証 URL の生成中の「認証開始」と「URL を再生成」、
 /// 認可コードの交換中の「認証完了」）は `disabled == true` と読め、押せる操作に数えないこと。
-/// 無効のボタンを押しても、2 つ目の処理は始まらない（サービスは 1 回ずつしか呼ばれない）
+/// 無効のボタンを押しても、2 つ目の処理は始まらない（サービスは、押せたときの回数しか呼ばれない）。
+/// 「URL を再生成」は、交換中でも押せる
 ///
 /// Lean: `AppState.enabled` の `.startAuth`・`.completeAuth`、`enabled_single_flight`
 #[test]
@@ -1454,14 +1461,16 @@ fn app_trace_reads_buttons_disabled_while_in_flight() {
     use std::sync::mpsc;
     use zoom_video_mover_lib::services::MockAuthService;
 
-    // サービスの返事は、テストが合図（送信側を drop）するまで止めておく
+    // サービスの返事は、テストが合図するまで止めておく
+    // （認証 URL: 合図 1 つで 1 回分を返す。交換: 送信側を drop すると返す）
     let (url_gate, url_wait) = mpsc::channel::<()>();
     let (exchange_gate, exchange_wait) = mpsc::channel::<()>();
     let url_wait = Mutex::new(url_wait);
     let exchange_wait = Mutex::new(exchange_wait);
     let mut auth = MockAuthService::new();
+    // 「認証開始」で 1 回、「URL を再生成」で 1 回
     auth.expect_generate_auth_url()
-        .times(1)
+        .times(2)
         .returning(move |_, _| {
             let _ = url_wait.lock().unwrap().recv();
             Ok("https://example.invalid/oauth/authorize".to_string())
@@ -1516,13 +1525,13 @@ fn app_trace_reads_buttons_disabled_while_in_flight() {
     let actions = enabled_actions(&m, window_rect()).unwrap();
     assert!(!actions.contains("startAuth"), "{actions:?}");
     probe.click(&mut app, start); // 無効なので、2 つ目の生成は始まらない
-    drop(url_gate);
+    url_gate.send(()).unwrap();
     wait_frames(&mut probe, &mut app, "認証 URL", &|a| {
         a.is_authenticating()
     });
     assert!(!app.auth_url_requested());
 
-    // 「認証完了」: 交換中は無効
+    // 「認証完了」: 交換中は無効。「URL を再生成」は交換中でも有効
     app.set_auth_code("code");
     let m = probe.frames(&mut app, 2);
     assert!(!button(&m, "認証完了").disabled);
@@ -1532,9 +1541,11 @@ fn app_trace_reads_buttons_disabled_while_in_flight() {
     assert!(app.exchanging());
     assert!(app.is_authenticating(), "結果が届くまでコード待ちのまま");
     assert!(button(&m, "認証完了").disabled, "認可コードの交換中は無効");
+    assert!(!button(&m, "URL を再生成").disabled, "交換中でも有効");
     let actions = enabled_actions(&m, window_rect()).unwrap();
     assert!(!actions.contains("completeAuth"), "{actions:?}");
     assert!(actions.contains("editAuthCode"), "{actions:?}");
+    assert!(actions.contains("startAuth"), "{actions:?}");
     probe.click(&mut app, complete); // 無効なので、2 つ目の交換は始まらない
     drop(exchange_gate);
     wait_frames(&mut probe, &mut app, "交換の失敗", &|a| {
@@ -1542,6 +1553,35 @@ fn app_trace_reads_buttons_disabled_while_in_flight() {
     });
     assert!(!app.exchanging());
     assert_eq!(app.error_retry(), Some(RetryAction::ExchangeToken));
+    assert!(app.is_authenticating(), "エラーでコード待ちは解けない");
+
+    // 「URL を再生成」（コード待ちの画面）: 生成中は無効
+    let m = probe.frames(&mut app, 2);
+    let auth_tab = button(&m, "認証").rect.center();
+    probe.click(&mut app, auth_tab);
+    let m = probe.frames(&mut app, 2);
+    assert_eq!(app.current_screen(), &AppScreen::Auth);
+    assert!(!button(&m, "URL を再生成").disabled);
+    let regenerate = button(&m, "URL を再生成").rect.center();
+    probe.click(&mut app, regenerate);
+    let m = probe.frames(&mut app, 2);
+    assert!(app.auth_url_requested());
+    assert!(
+        button(&m, "URL を再生成").disabled,
+        "認証 URL の生成中は無効"
+    );
+    let actions = enabled_actions(&m, window_rect()).unwrap();
+    assert!(!actions.contains("startAuth"), "{actions:?}");
+    probe.click(&mut app, regenerate); // 無効なので、3 つ目の生成は始まらない
+    drop(url_gate);
+    wait_frames(&mut probe, &mut app, "再生成した認証 URL", &|a| {
+        !a.auth_url_requested()
+    });
+    assert!(app.is_authenticating());
+    assert!(
+        !app.auth_code_nonempty(),
+        "新しい URL では認可コードは空から"
+    );
 }
 
 /// 照合の仕組みの確認: 設定画面の入力欄に実際に文字を打つと、資格情報が変わり、

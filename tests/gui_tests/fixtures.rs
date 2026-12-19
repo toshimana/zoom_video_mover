@@ -106,6 +106,8 @@ pub fn auth_app_with(url: &str, services: AppServices) -> ZoomDownloaderApp {
     app.sender()
         .send(AppMessage::AuthUrlGenerated(url.to_string()))
         .unwrap();
+    // 認可コードの欄はコード待ちのときだけあるので、URL を処理してコード待ちにしてから入れる
+    app.process_messages_for_test();
     app.set_auth_code(AUTH_CODE);
     app
 }

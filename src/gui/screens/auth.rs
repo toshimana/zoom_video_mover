@@ -43,12 +43,7 @@ impl ZoomDownloaderApp {
             let (badge_text, badge_bg, badge_fg) = match &self.view {
                 View::SignedIn { .. } => ("Authenticated", SUCCESS_BG, SUCCESS_TEXT),
                 View::AwaitingCode { .. } => ("Waiting for Code", WARNING_BG, WARNING_TEXT),
-                View::SignedOut {
-                    stale_url: Some(_), ..
-                } => ("Auth URL Generated", WARNING_BG, WARNING_TEXT),
-                View::SignedOut {
-                    stale_url: None, ..
-                } => ("Ready", Color32::from_gray(240), TEXT_SECONDARY),
+                View::SignedOut { .. } => ("Ready", Color32::from_gray(240), TEXT_SECONDARY),
             };
 
             egui::Frame::new()
@@ -72,7 +67,7 @@ impl ZoomDownloaderApp {
                             .fill(PRIMARY)
                             .corner_radius(egui::CornerRadius::same(8))
                             .min_size(egui::vec2(140.0, 0.0));
-                    let can_start = !self.auth_url_requested;
+                    let can_start = self.can_request_auth_url();
                     if button_row(ui, |ui| ui.add_enabled(can_start, btn)).clicked() {
                         self.start_authentication();
                     }
@@ -95,7 +90,7 @@ impl ZoomDownloaderApp {
     /// SC003: 認証進行中の詳細UIをレンダリングする
     ///
     /// # 副作用
-    /// - URLコピー・ブラウザ起動・認証完了のボタン操作を処理する
+    /// - URLコピー・ブラウザ起動・URL の再生成・認証完了のボタン操作を処理する
     fn render_auth_in_progress(&mut self, ui: &mut egui::Ui) {
         if let View::AwaitingCode { url, .. } = &self.view {
             // AU002: Auth URL表示
@@ -138,6 +133,18 @@ impl ZoomDownloaderApp {
                             );
                         }
                     }
+                }
+
+                // AU007: URL を再生成するボタン（「認証開始」と同じ操作。新しい URL が届くと、認可コードの欄は空になる）。
+                // 認証 URL の生成中は押せない。交換中でも押せる
+                // （Lean: `AppState.enabled` の `.startAuth`。関数の入口でも確かめる）
+                let regenerate_btn =
+                    egui::Button::new("URL を再生成").corner_radius(egui::CornerRadius::same(8));
+                if ui
+                    .add_enabled(self.can_request_auth_url(), regenerate_btn)
+                    .clicked()
+                {
+                    self.start_authentication();
                 }
             });
 

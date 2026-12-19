@@ -19,6 +19,7 @@ E-2. GUI の状態機械: 状態と遷移（モデルの本体）
 状態の型（矛盾した組合せを、値として書けない）:
 - ダウンロードの状態は 1 つの和型（`DownloadPhase`）。3 つの bool と制御のハンドルは、そこから決まる。
 - 認証の状態も 1 つの和型（`AuthPhase`）。「認証中かつ認証済み」は書けない。
+  認証 URL と認可コードを持つのは、コード待ちのときだけ。
 - 画面は認証の状態で添字づけた型（`ScreenD`）。録画リストの画面は、認証済みのときにしか作れない。
   リトライできる操作は、エラー画面の値が持つ。
 - 「設定を読み込んだか」は持たない（「認証」タブを出すかどうかは、資格情報が揃っているかどうかで決まる）。
@@ -29,8 +30,11 @@ E-2. GUI の状態機械: 状態と遷移（モデルの本体）
 遷移の要点:
 - 処理中の印は、その処理の結果の出来事でだけ下りる。
 - エラーは、どの操作のエラーかで扱いを分ける（ダウンロードを終わらせるのはダウンロードのエラーだけ、
-  検索中を解くのは検索のエラーだけ）。
-- 認証 URL が届いても、認証済み・コード待ちなら、認証の状態を変えない。
+  検索中を解くのは検索のエラーだけ）。認証の状態は、どの操作のエラーでも変わらない（コード待ちは解けない）。
+- 認証 URL の生成は、認証済みでなければ始められる（コード待ちの画面からは、認証 URL を作り直せる）。
+  認証済みなら、始まらない。
+- 認証 URL が届いたら、認証済みなら使わない。それ以外は、届いた URL のコード待ちになり、認可コードの欄は空から始まる
+  （前の URL で得た認可コードは、新しい URL のフローでは使えない）。
 - 録画リストの画面へ行く遷移は、認証済みでなければ認証画面にする。
 
 定理の構成:
@@ -38,6 +42,7 @@ E-2. GUI の状態機械: 状態と遷移（モデルの本体）
 2. 遷移（`dstep`）そのものの性質
 3. 到達可能な状態（起動直後から、起こり得る出来事だけで到達できる状態）についての性質
 4. 以前の実装で反例になっていた操作の列での確認
+5. 差分のレビューで見つかった操作の列での確認
 -/
 
 import ZvmSpec.AppState
@@ -82,9 +87,9 @@ end DownloadPhase
 
 /-- 認証の状態 -/
 inductive AuthPhase where
-  /-- 未認証。`url` は前に生成した認証 URL が残っているか、`code` は認可コードの欄が空でないか -/
-  | signedOut (url code : Bool)
-  /-- 認証 URL を表示して、認可コードの入力を待っている -/
+  /-- 未認証（認証 URL も認可コードも持たない） -/
+  | signedOut
+  /-- 認証 URL を表示して、認可コードの入力を待っている。`code` は認可コードの欄が空でないか -/
   | awaitingCode (code : Bool)
   | signedIn
 deriving DecidableEq, Repr
@@ -99,15 +104,9 @@ def isAuthenticating : AuthPhase → Bool
   | .awaitingCode _ => true
   | _ => false
 
-def authUrl : AuthPhase → Bool
-  | .signedOut url _ => url
-  | .awaitingCode _ => true
-  | .signedIn => false
-
 def hasAuthCode : AuthPhase → Bool
-  | .signedOut _ code => code
   | .awaitingCode code => code
-  | .signedIn => false
+  | _ => false
 
 end AuthPhase
 
@@ -140,13 +139,13 @@ def cast : {a : AuthPhase} → (b : AuthPhase) → ScreenD a → ScreenD b
   | _, _, .progress => .progress
   | _, _, .error r => .error r
   | _, .signedIn, .recordings => .recordings
-  | _, .signedOut _ _, .recordings => .auth
+  | _, .signedOut, .recordings => .auth
   | _, .awaitingCode _, .recordings => .auth
 
 /-- 録画リストの画面。認証済みでなければ認証画面 -/
 def recordingsOrAuth : (a : AuthPhase) → ScreenD a
   | .signedIn => .recordings
-  | .signedOut _ _ => .auth
+  | .signedOut => .auth
   | .awaitingCode _ => .auth
 
 end ScreenD
@@ -177,7 +176,7 @@ structure DSys where
 
 /-- 起動直後のアプリ -/
 def DApp.init : DApp where
-  auth := .signedOut false false
+  auth := .signedOut
   screen := .config
   credsFilled := false
   download := .idle
@@ -205,7 +204,6 @@ def flat (d : DSys) : Sys where
   app :=
     { screen := d.app.screen.toScreen
       credsFilled := d.app.credsFilled
-      authUrl := d.app.auth.authUrl
       hasAuthCode := d.app.auth.hasAuthCode
       isAuthenticating := d.app.auth.isAuthenticating
       isDownloading := d.app.download.isDownloading
@@ -295,24 +293,23 @@ theorem flat_flags_consistent (d : DSys) :
     ¬ (s.app.isPaused = true ∧ s.app.isCancelling = true) ∧
     (s.app.isDownloading = true ↔ s.app.control.isSome = true) ∧
     (∀ c, s.app.control = some c → c = expectedControl s.app) ∧
-    (s.app.isAuthenticating = true → s.app.authUrl = true) ∧
     (s.app.isSearching = true → 0 < s.env.pendingSearch) := by
   obtain ⟨⟨auth, screen, _, download, _, _, searching, _, _, _⟩, _⟩ := d
   cases auth <;> cases download <;> cases searching <;>
     simp [flat, DownloadPhase.isDownloading, DownloadPhase.isPaused, DownloadPhase.isCancelling,
-      DownloadPhase.control, AuthPhase.isAuthenticating, AuthPhase.authUrl, expectedControl]
+      DownloadPhase.control, expectedControl]
 
 /--
 使われない値は持たない:
-認証済みなら、認証 URL と認可コードはない。エラー画面でなければ、リトライの操作はない。
+コード待ちでなければ、認可コードはない（認可コードを持つのは、コード待ちのときだけ。認証 URL も同じ）。
+エラー画面でなければ、リトライの操作はない。
 -/
 theorem flat_unused_values_absent (d : DSys) :
-    ((flat d).app.authSession = true →
-      (flat d).app.authUrl = false ∧ (flat d).app.hasAuthCode = false) ∧
+    ((flat d).app.isAuthenticating = false → (flat d).app.hasAuthCode = false) ∧
     ((flat d).app.screen ≠ .error → (flat d).app.errorRetry = none) := by
   obtain ⟨⟨auth, screen, _, _, _, _, _, _, _, _⟩, _⟩ := d
   cases auth <;> cases screen <;>
-    simp [flat, AuthPhase.authSession, AuthPhase.authUrl, AuthPhase.hasAuthCode, ScreenD.toScreen,
+    simp [flat, AuthPhase.isAuthenticating, AuthPhase.hasAuthCode, ScreenD.toScreen,
       ScreenD.retry]
 
 /--
@@ -356,12 +353,11 @@ theorem flat_injective (d₁ d₂ : DSys) (h : flat d₁ = flat d₂) : d₁ = d
   obtain ⟨⟨auth₁, screen₁, cf₁, dl₁, req₁, exch₁, sr₁, rec₁, sel₁, hl₁⟩, pr₁⟩ := d₁
   obtain ⟨⟨auth₂, screen₂, cf₂, dl₂, req₂, exch₂, sr₂, rec₂, sel₂, hl₂⟩, pr₂⟩ := d₂
   simp only [flat, Sys.mk.injEq, App.mk.injEq, Env.mk.injEq] at h
-  obtain ⟨⟨hscreen, hcf, hurl, hcode, hauthing, -, hsr, -, -, hctl, hses, hreq, hexch, hrec, hsel,
+  obtain ⟨⟨hscreen, hcf, hcode, hauthing, -, hsr, -, -, hctl, hses, hreq, hexch, hrec, hsel,
     hhl, hretry⟩, -, -, -, hpr, -⟩ := h
   have hauth : auth₁ = auth₂ := by
     cases auth₁ <;> cases auth₂ <;>
-      simp_all [AuthPhase.authUrl, AuthPhase.hasAuthCode, AuthPhase.isAuthenticating,
-        AuthPhase.authSession]
+      simp_all [AuthPhase.hasAuthCode, AuthPhase.isAuthenticating, AuthPhase.authSession]
   subst hauth
   have hscr : screen₁ = screen₂ := by
     cases screen₁ <;> cases screen₂ <;> simp_all [ScreenD.toScreen, ScreenD.retry]
@@ -372,8 +368,14 @@ theorem flat_injective (d₁ d₂ : DSys) (h : flat d₁ = flat d₂) : d₁ = d
 
 /-! ## 遷移 -/
 
-/-- 認証 URL の生成を始める（同時に 1 つまで。動いていれば、何も変わらない） -/
-def DApp.requestAuthUrl (a : DApp) : DApp := { a with authUrlRequested := true }
+/--
+認証 URL の生成を始める（同時に 1 つまで。動いていれば、何も変わらない）。
+認証済みなら、始めない（届いた URL を使うところがない）。未認証でも、コード待ちでも始められる。
+-/
+def DApp.requestAuthUrl (a : DApp) : DApp :=
+  match a.auth with
+  | .signedIn => a
+  | _ => { a with authUrlRequested := true }
 
 /--
 認可コードの交換を始める（同時に 1 つまで。動いていれば、何も変わらない）。
@@ -384,16 +386,14 @@ def DApp.startExchange (a : DApp) : DApp :=
   | .awaitingCode true => { a with exchanging := true }
   | _ => a
 
-/-- エラーの処理。どの操作のエラーかで扱いを分ける。認証 URL の生成と交換の印は、呼び出す側が下ろす -/
+/--
+エラーの処理。どの操作のエラーかで扱いを分ける。認証 URL の生成と交換の印は、呼び出す側が下ろす。
+認証の状態は変えない（コード待ちは、どの操作のエラーでも解けない。認証 URL と認可コードは、そのまま使える）。
+-/
 def onError (d : DSys) (source : Retry) : DSys :=
-  let auth' : AuthPhase :=
-    match d.app.auth with
-    -- コード待ちは解く（認証 URL と認可コードは残す）
-    | .awaitingCode code => .signedOut true code
-    | a => a
   { d with
     app :=
-      { auth := auth'
+      { auth := d.app.auth
         screen := .error (some source)
         credsFilled := d.app.credsFilled
         -- ダウンロードを終わらせるのは、ダウンロードのエラーだけ
@@ -451,13 +451,10 @@ def finishBatch (d : DSys) : DSys :=
 def retryD (d : DSys) (datesOk : Bool) : DSys :=
   match d.app.screen.retry with
   | none => d
+  -- 認証画面にして、認証 URL の生成をやり直す（認証済みなら、画面が変わるだけ）
   | some .generateAuthUrl => { d with app := (d.app.setScreen .auth).requestAuthUrl }
-  | some .exchangeToken =>
-    match d.app.auth with
-    -- 認証 URL が残っていれば、コード待ちに戻して、入力済みの認可コードで交換をやり直す
-    | .signedOut true code =>
-      { d with app := ((d.app.setScreen .auth).setAuth (.awaitingCode code)).startExchange }
-    | _ => { d with app := (d.app.setScreen .auth).startExchange }
+  -- 認証画面にして、入力済みの認可コードで交換をやり直す（コード待ちで、認可コードが入っているときだけ始まる）
+  | some .exchangeToken => { d with app := (d.app.setScreen .auth).startExchange }
   | some .fetchRecordings =>
     fetchRecordingsD { d with app := d.app.setScreen (ScreenD.recordingsOrAuth d.app.auth) } datesOk
   | some .download =>
@@ -476,7 +473,7 @@ def dstep (d : DSys) : Event → DSys
     let d1 : DSys := { d with app := { d.app with credsFilled := filled } }
     match d.app.auth with
     -- 未認証で、資格情報が揃っているときだけ、保存済みセッションの復元を 1 つ起動する
-    | .signedOut _ _ => if filled then { d1 with pendingRestore := d1.pendingRestore + 1 } else d1
+    | .signedOut => if filled then { d1 with pendingRestore := d1.pendingRestore + 1 } else d1
     | _ => d1
   | .startAuth => { d with app := d.app.requestAuthUrl }
   | .editAuthCode nonEmpty =>
@@ -484,7 +481,7 @@ def dstep (d : DSys) : Event → DSys
     | .awaitingCode _ => { d with app := d.app.setAuth (.awaitingCode nonEmpty) }
     | _ => d
   | .completeAuth => { d with app := d.app.startExchange }
-  | .signOut => { d with app := d.app.setAuth (.signedOut false false) }
+  | .signOut => { d with app := d.app.setAuth .signedOut }
   | .search datesOk => fetchRecordingsD d datesOk
   | .setSelection nonEmpty => { d with app := { d.app with hasSelection := nonEmpty } }
   | .startDownload => startDownloadD d
@@ -505,10 +502,12 @@ def dstep (d : DSys) : Event → DSys
   | .authUrlGenerated =>
     let app : DApp := { d.app with authUrlRequested := false }
     match d.app.auth with
-    | .signedOut _ code => { d with app := app.setAuth (.awaitingCode code) }
-    -- 認証済みなら、届いた URL は使わない。コード待ちなら、認証の状態は変わらない
-    -- （URL の中身はモデルにない。実装は、表示中の URL を届いたものに置き換える）
-    | _ => { d with app := app }
+    -- 認証済みなら、届いた URL は使わない
+    | .signedIn => { d with app := app }
+    -- それ以外は、届いた URL のコード待ちにする。前の URL で得た認可コードは、新しい URL のフローでは使えないので、
+    -- 認可コードの欄は空から始める（コード待ちのときに届いた場合も同じ。URL の中身はモデルにない。
+    -- 実装は、表示中の URL を届いたものに置き換える）
+    | _ => { d with app := app.setAuth (.awaitingCode false) }
   | .authUrlFailed =>
     onError { d with app := { d.app with authUrlRequested := false } } .generateAuthUrl
   | .authComplete =>
@@ -518,7 +517,7 @@ def dstep (d : DSys) : Event → DSys
   | .sessionRestored =>
     let d1 : DSys := { d with pendingRestore := d.pendingRestore - 1 }
     match d.app.auth with
-    | .signedOut _ _ => { d1 with app := d1.app.setAuth .signedIn }
+    | .signedOut => { d1 with app := d1.app.setAuth .signedIn }
     | _ => d1
   | .restoreNothing => { d with pendingRestore := d.pendingRestore - 1 }
   | .recordingsLoaded => { d with app := { d.app with recordings := true, searching := false } }
@@ -573,7 +572,7 @@ local macro "dstep_simp" : tactic => `(tactic|
     DApp.requestAuthUrl, DApp.startExchange, DApp.setAuth, DApp.setScreen, ScreenD.cast,
     ScreenD.recordingsOrAuth, ScreenD.toScreen, ScreenD.retry, DownloadPhase.isDownloading,
     DownloadPhase.isPaused, DownloadPhase.isCancelling, DownloadPhase.control,
-    AuthPhase.authSession, AuthPhase.isAuthenticating, AuthPhase.authUrl, AuthPhase.hasAuthCode,
+    AuthPhase.authSession, AuthPhase.isAuthenticating, AuthPhase.hasAuthCode,
     Env.pending, Event.finishes])
 
 /--
@@ -584,7 +583,7 @@ local macro "split_state " a:ident s:ident dl:ident sr:ident rec:ident " => " c:
   `(tactic|
     first
     | ($c)
-    | (rcases $a:ident with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;> cases $s:ident <;>
+    | (rcases $a:ident with _ | ⟨_ | _⟩ | _ <;> cases $s:ident <;>
         first
         | ($c)
         | (cases $dl:ident <;> cases $sr:ident <;> cases $rec:ident <;> ($c))))
@@ -599,7 +598,7 @@ local macro "split_retry " a:ident s:ident dl:ident sr:ident rec:ident b:ident "
   `(tactic|
     cases $s:ident with
     | error r =>
-      rcases r with _ | (_ | _ | _ | _) <;> rcases $a:ident with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;>
+      rcases r with _ | (_ | _ | _ | _) <;> rcases $a:ident with _ | ⟨_ | _⟩ | _ <;>
         first
         | ($c)
         | (cases $b:ident <;> cases $dl:ident <;> cases $sr:ident <;> cases $rec:ident <;> ($c))
@@ -620,6 +619,22 @@ theorem onError_download (d : DSys) (source : Retry) (h : source ≠ .download) 
 theorem onError_searching (d : DSys) (source : Retry) (h : source ≠ .fetchRecordings) :
     (onError d source).app.searching = d.app.searching := by
   simp [onError, h]
+
+/-- エラーの処理は、認証の状態を変えない -/
+theorem onError_keeps_auth (d : DSys) (source : Retry) :
+    (onError d source).app.auth = d.app.auth :=
+  rfl
+
+/--
+処理の失敗は、どの操作のものでも、認証の状態を変えない
+（コード待ちは解けない。認可コードの交換が失敗した後も、同じ認証 URL のフローで、認可コードを直して送り直せる）。
+-/
+theorem failures_keep_auth (d : DSys) :
+    (dstep d .authUrlFailed).app.auth = d.app.auth ∧
+    (dstep d .exchangeFailed).app.auth = d.app.auth ∧
+    (dstep d .searchFailed).app.auth = d.app.auth ∧
+    (dstep d .downloadFailed).app.auth = d.app.auth :=
+  ⟨rfl, rfl, rfl, rfl⟩
 
 /-- 認証 URL の生成・認可コードの交換・検索の失敗は、ダウンロードの状態を変えない -/
 theorem other_errors_keep_download (d : DSys) :
@@ -654,6 +669,13 @@ theorem startAuth_noop_while_requested (d : DSys) (h : d.app.authUrlRequested = 
     dstep d .startAuth = d := by
   obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
   cases h
+  rcases auth with _ | ⟨_ | _⟩ | _ <;> rfl
+
+/-- 認証済みの「認証開始」は、何も変えない（認証済みでは、認証 URL の生成は始まらない） -/
+theorem startAuth_noop_when_signedIn (d : DSys) (h : d.app.auth = .signedIn) :
+    dstep d .startAuth = d := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases h
   rfl
 
 /-- 認可コードの交換中の「認証完了」は、何も変えない -/
@@ -661,7 +683,7 @@ theorem completeAuth_noop_while_exchanging (d : DSys) (h : d.app.exchanging = tr
     dstep d .completeAuth = d := by
   obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
   cases h
-  rcases auth with ⟨_, _⟩ | ⟨_ | _⟩ | _ <;> rfl
+  rcases auth with _ | ⟨_ | _⟩ | _ <;> rfl
 
 /-- 検索中の「検索実行」は、何も変えない -/
 theorem search_noop_while_searching (d : DSys) (datesOk : Bool) (h : d.app.searching = true) :
@@ -675,13 +697,15 @@ theorem startDownload_noop_while_downloading (d : DSys) (h : d.app.download ≠ 
 
 /-- 「認証開始」を 2 回続けても、1 回と同じ -/
 theorem startAuth_idempotent (d : DSys) :
-    dstep (dstep d .startAuth) .startAuth = dstep d .startAuth := rfl
+    dstep (dstep d .startAuth) .startAuth = dstep d .startAuth := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  rcases auth with _ | ⟨_ | _⟩ | _ <;> rfl
 
 /-- 「認証完了」を 2 回続けても、1 回と同じ -/
 theorem completeAuth_idempotent (d : DSys) :
     dstep (dstep d .completeAuth) .completeAuth = dstep d .completeAuth := by
   obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
-  rcases auth with ⟨_, _⟩ | ⟨_ | _⟩ | _ <;> rfl
+  rcases auth with _ | ⟨_ | _⟩ | _ <;> rfl
 
 /-- 「検索実行」を 2 回続けても、1 回と同じ -/
 theorem search_idempotent (d : DSys) (datesOk : Bool) :
@@ -737,11 +761,14 @@ theorem starts_only_by_request (d : DSys) (e : Event) :
 set_option maxHeartbeats 1000000 in
 /--
 処理が始まるのは、条件を満たすときだけ（「リトライ」から始まる場合も同じ）:
+- 認証 URL の生成: 認証済みでない
 - 認可コードの交換: コード待ちで、認可コードが入っている
 - 検索: 認証済み
 - ダウンロード: 認証済みで、録画リストがある
 -/
 theorem starts_only_when_allowed (d : DSys) (e : Event) :
+    ((flat d).app.authUrlRequested = false → (flat (dstep d e)).app.authUrlRequested = true →
+      (flat (dstep d e)).app.authSession = false) ∧
     ((flat d).app.exchanging = false → (flat (dstep d e)).app.exchanging = true →
       (flat (dstep d e)).app.isAuthenticating = true ∧ (flat (dstep d e)).app.hasAuthCode = true) ∧
     ((flat d).app.isSearching = false → (flat (dstep d e)).app.isSearching = true →
@@ -749,7 +776,7 @@ theorem starts_only_when_allowed (d : DSys) (e : Event) :
     ((flat d).app.isDownloading = false → (flat (dstep d e)).app.isDownloading = true →
       (flat (dstep d e)).app.authSession = true ∧ (flat (dstep d e)).app.recordings = true) := by
   obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
-  refine ⟨?_, ?_, ?_⟩ <;>
+  refine ⟨?_, ?_, ?_, ?_⟩ <;>
     cases e with
     | retry datesOk =>
       split_retry auth screen dl sr rec datesOk =>
@@ -804,7 +831,7 @@ theorem pending_drops_only_by_result (d : DSys) (e : Event) (j : Job) (h : e.fin
     first
     | exact Nat.le_refl _
     | exact absurd rfl h
-    | (rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;> exact Nat.le_refl _)
+    | (rcases auth with _ | ⟨_ | _⟩ | _ <;> exact Nat.le_refl _)
     | grind [dstep, flat, Env.pending, onError, fetchRecordingsD, startDownloadD, finishBatch, retryD,
         DApp.requestAuthUrl, DApp.startExchange, DApp.setAuth, DApp.setScreen, ScreenD.retry,
         DownloadPhase.isDownloading, AuthPhase.authSession]
@@ -856,13 +883,21 @@ theorem authUrlGenerated_keeps_signedIn (d : DSys) (h : d.app.auth = .signedIn) 
   cases h
   rfl
 
-/-- コード待ちのときに認証 URL が届いても、認証の状態は変わらない（生成中の印だけが下りる） -/
-theorem authUrlGenerated_keeps_awaitingCode (d : DSys) (code : Bool)
-    (h : d.app.auth = .awaitingCode code) :
-    dstep d .authUrlGenerated = { d with app := { d.app with authUrlRequested := false } } := by
+/--
+認証済みでないときに認証 URL が届くと、その URL のコード待ちになり、認可コードの欄は空になる
+（コード待ちのときに届いた場合も同じ。前の URL で得た認可コードは、新しい URL のフローでは使えない）。
+生成中の印は下りる。画面は変わらない。
+-/
+theorem authUrlGenerated_awaits_with_empty_code (d : DSys) (h : d.app.auth ≠ .signedIn) :
+    (dstep d .authUrlGenerated).app.auth = .awaitingCode false ∧
+    (dstep d .authUrlGenerated).app.authUrlRequested = false ∧
+    (flat (dstep d .authUrlGenerated)).app.screen = (flat d).app.screen := by
   obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
-  cases h
-  rfl
+  rcases auth with _ | ⟨_ | _⟩ | _
+  · cases screen <;> exact ⟨rfl, rfl, rfl⟩
+  · cases screen <;> exact ⟨rfl, rfl, rfl⟩
+  · cases screen <;> exact ⟨rfl, rfl, rfl⟩
+  · exact absurd rfl h
 
 /-! ### 録画リストの画面へ行く遷移 -/
 
@@ -922,7 +957,7 @@ theorem selection_needs_recordings_step (d : DSys) (e : Event)
   cases e <;> (try (rename_i arg; cases arg)) <;>
     first
     | exact h
-    | (rcases auth with ⟨_ | _, _ | _⟩ | ⟨_ | _⟩ | _ <;> exact h)
+    | (rcases auth with _ | ⟨_ | _⟩ | _ <;> exact h)
     | (cases auth <;> cases screen <;> first | exact h | (dstep_simp; done) | (dstep_simp; grind))
 
 /--
@@ -1005,6 +1040,42 @@ theorem progress_screen_has_download_or_log (d : DSys) (h : Reachable d) :
   | init => decide
   | step e _ he ih => exact progress_screen_has_download_or_log_step _ e ih he
 
+set_option maxHeartbeats 1000000 in
+/-- 起こり得る出来事は、「認可コードの交換が動いているなら、コード待ち」を保つ -/
+theorem exchanging_needs_awaitingCode_step (d : DSys) (e : Event)
+    (h : (flat d).app.exchanging = true → (flat d).app.isAuthenticating = true)
+    (he : enabled (flat d) e = true) :
+    (flat (dstep d e)).app.exchanging = true → (flat (dstep d e)).app.isAuthenticating = true := by
+  obtain ⟨⟨auth, screen, cf, dl, req, exch, sr, rec, sel, hl⟩, pr⟩ := d
+  cases e with
+  | retry datesOk =>
+    split_retry auth screen dl sr rec datesOk =>
+      first
+      | exact h
+      | (intro hc; cases hc; done)
+      | (intro _; rfl)
+      | (dstep_simp; done)
+  | _ =>
+    (try (rename_i arg; cases arg)) <;>
+      split_state auth screen dl sr rec =>
+        first
+        | exact h
+        | (intro hc; cases hc; done)
+        | (intro _; rfl)
+        | (dstep_simp; done)
+
+/--
+到達可能なすべての状態で、認可コードの交換が動いているなら、コード待ちである
+（交換を始められるのはコード待ちのときだけ。交換が動いている間に、コード待ちでなくなる出来事は起こり得ない:
+エラーではコード待ちが解けず、サインアウトは認証済みのときにしか押せず、セッションの復元はコード待ちの間は使わない）。
+このため、交換の結果（成功・失敗）が届くのは、コード待ちのときだけ。
+-/
+theorem exchanging_needs_awaitingCode (d : DSys) (h : Reachable d) :
+    (flat d).app.exchanging = true → (flat d).app.isAuthenticating = true := by
+  induction h with
+  | init => decide
+  | step e _ he ih => exact exchanging_needs_awaitingCode_step _ e ih he
+
 /-! ## 4. 以前の実装で反例になっていた操作の列
 
 以前の実装のモデルでは、次の操作の列で、成り立ってほしい性質が破れた。
@@ -1054,9 +1125,8 @@ def authOverlapTrace : List Event :=
 /-- 認証済みのまま。届いた認証 URL は使わない -/
 theorem authOverlapTrace_stays_signedIn :
     ∃ d, run authOverlapTrace = some d ∧ (flat d).app.authSession = true ∧
-      (flat d).app.isAuthenticating = false ∧ (flat d).app.authUrl = false ∧
-      (flat d).app.authUrlRequested = false :=
-  ⟨_, rfl, rfl, rfl, rfl, rfl⟩
+      (flat d).app.isAuthenticating = false ∧ (flat d).app.authUrlRequested = false :=
+  ⟨_, rfl, rfl, rfl, rfl⟩
 
 /--
 「認証開始」を押した直後。
@@ -1118,5 +1188,65 @@ theorem recordingsWithoutSessionTrace2_goes_to_auth :
     ∃ d, run recordingsWithoutSessionTrace2 = some d ∧ (flat d).app.screen = .auth ∧
       (flat d).app.authSession = false :=
   ⟨_, rfl, rfl, rfl⟩
+
+/-! ## 5. 差分のレビューで見つかった操作の列
+
+反例を直した後の差分のレビュー（2026-12-19）で見つかった、認証のやり直しに関わる操作の列。
+設計（`dstep`・`enabled`）を変えて直した。同じ操作の列で、直した挙動になることを確かめる
+（性質そのものは、上の `failures_keep_auth`・`authUrlGenerated_awaits_with_empty_code`・
+`startAuth_noop_when_signedIn`・`starts_only_when_allowed` が、すべての状態について示している）。
+照合用の表には、ここの列を歩行として載せる（`AppTrace.reviewWalks`）。
+-/
+
+/--
+認可コードを入れて「認証完了」を押し、交換が失敗して、エラー画面から「認証」タブを開く
+（認可コードを打ち間違えた場合）。
+以前は、交換の失敗でコード待ちが解けて、認証画面には「認証開始」しか出なかった
+（認可コードを直して、同じ認証 URL のフローで送り直すことができなかった）。
+-/
+def wrongCodeTrace : List Event := doubleExchangeTrace ++ [.exchangeFailed, .clickTab .auth]
+
+/--
+コード待ちのまま。認可コードの欄を編集でき、「認証完了」を押せる（同じフローで送り直せる）。
+「URL を再生成」も押せる（フローが期限切れになっていても、認証をやり直せる）。
+-/
+theorem wrongCodeTrace_can_fix_code :
+    ∃ d, run wrongCodeTrace = some d ∧ (flat d).app.screen = .auth ∧
+      (flat d).app.isAuthenticating = true ∧ (flat d).app.hasAuthCode = true ∧
+      (flat d).env.pendingExchange = 0 ∧
+      enabled (flat d) (.editAuthCode true) = true ∧ enabled (flat d) .completeAuth = true ∧
+      enabled (flat d) .startAuth = true :=
+  ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/--
+コード待ちで認可コードを入れた後、「URL を再生成」を押して、新しい認証 URL が届く。
+以前は、コード待ちの画面からは認証 URL を作り直せなかった。エラーでコード待ちが解けた後に「認証開始」を押すと、
+新しい認証 URL が届いても、前の URL で得た認可コードが欄に残った。
+-/
+def regenerateTrace : List Event :=
+  [.loadConfig true, .restoreNothing, .clickTab .auth, .startAuth, .authUrlGenerated,
+   .editAuthCode true, .startAuth, .authUrlGenerated]
+
+/-- コード待ちのまま、認可コードの欄は空になる。「認証完了」は、認可コードを入れ直すまで押せない -/
+theorem regenerateTrace_clears_code :
+    ∃ d, run regenerateTrace = some d ∧ (flat d).app.isAuthenticating = true ∧
+      (flat d).app.hasAuthCode = false ∧ (flat d).env.pendingAuthUrl = 0 ∧
+      enabled (flat d) .completeAuth = false ∧ enabled (flat d) (.editAuthCode true) = true :=
+  ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/--
+認証 URL の生成中に、保存済みセッションの復元で認証済みになり、その後で生成が失敗して、
+エラー画面で「リトライ」を押す。
+以前は、ここで認証 URL の生成が始まった（認証済みなので、届いた URL は使われない）。
+-/
+def retryAuthUrlSignedInTrace : List Event :=
+  [.loadConfig true, .clickTab .auth, .startAuth, .sessionRestored, .authUrlFailed, .retry true]
+
+/-- 認証画面になる。認証済みのまま。認証 URL の生成は始まらない -/
+theorem retryAuthUrlSignedInTrace_requests_nothing :
+    ∃ d, run retryAuthUrlSignedInTrace = some d ∧ (flat d).app.screen = .auth ∧
+      (flat d).app.authSession = true ∧ (flat d).app.authUrlRequested = false ∧
+      (flat d).env.pendingAuthUrl = 0 :=
+  ⟨_, rfl, rfl, rfl, rfl, rfl⟩
 
 end ZvmSpec.AppDesign

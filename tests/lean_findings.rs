@@ -26,7 +26,11 @@
 //! 再現しなかった項目はない。
 //!
 //! # レビューの指摘（Lean のモデルからではなく、差分のレビューで見つかったもの。直した）
+//! R1: `tests/gui_tests/state_tests.rs`（`fixed_wrong_code_can_be_corrected_in_same_flow`。画面を操作するので、
+//!     `Probe` が使える GUI のテストに置く）
+//! R2: このファイル末尾の `gui` モジュール（`fixed_new_auth_url_clears_auth_code`）
 //! R3: このファイル（`token_exchange_retry` の `fixed_failed_exchange_keeps_newer_flow`）
+//! R4: このファイル末尾の `gui` モジュール（`fixed_retry_auth_url_when_signed_in_requests_nothing`）
 
 use chrono::{Duration as ChronoDuration, Utc};
 use zoom_video_mover_lib::components::api::{MeetingRecording, RecordingFile, RecordingFileType};
@@ -782,12 +786,12 @@ mod gui {
     }
 
     /// 項目 7 の回帰テスト: 認証済み（`SessionRestored` の処理後）に `AuthUrlGenerated` を処理しても、
-    /// 認証済みのまま（認証中にならず、URL も持たない）。
+    /// 認証済みのまま（認証中にならず、届いた URL は使わない。認証済みの状態は、型の上で URL を持てない）。
     ///
     /// - 元の反例: `AuthUrlGenerated` の処理が認証済みかどうかを見ずに `is_authenticating = true` にしたので、
     ///   認証済みかつ認証中になった（「設定を読込」の後、復元が終わる前に「認証開始」を押し、復元が先に終わった場合）。
     ///   直す前の Lean の定理は `Findings.lean` の `auth_overlap_reachable`（削除した）。
-    /// - 直した箇所: `src/gui/state.rs` の `apply_message` の `AuthUrlGenerated`。未認証のときだけコード待ちにし、
+    /// - 直した箇所: `src/gui/state.rs` の `apply_message` の `AuthUrlGenerated`。認証済みでないときだけコード待ちにし、
     ///   認証済みなら URL を使わない（生成中の印だけを下ろす）。認証の状態は `src/gui/view.rs` の `View`
     ///   （認証中かつ認証済み、は書けない）。
     /// - Lean: `AppDesign.lean` の `authUrlGenerated_keeps_signedIn`、`flat_authExclusive`、
@@ -801,6 +805,7 @@ mod gui {
         app.process_messages_for_test();
         assert!(app.is_authenticated());
         assert!(!app.is_authenticating());
+        let status = app.status_message().to_string();
 
         app.sender()
             .send(AppMessage::AuthUrlGenerated(
@@ -811,11 +816,107 @@ mod gui {
 
         assert!(app.is_authenticated());
         assert!(!app.is_authenticating());
-        assert!(
-            !app.auth_url_present(),
-            "認証済みなら、届いた URL は使わない"
+        assert_eq!(
+            app.status_message(),
+            status,
+            "認証済みなら、届いた URL は使わない（URL 生成後の案内も出さない）"
         );
         assert!(!app.auth_url_requested());
+    }
+
+    /// レビューの指摘 R2 の回帰テスト: コード待ちで認可コードを入れた後に、新しい認証 URL が届くと、
+    /// コード待ちのまま、認可コードの欄が空になる。
+    ///
+    /// - 元の挙動: コード待ちのときに `AuthUrlGenerated` が届くと、表示中の URL だけを置き換え、認可コードの欄は
+    ///   そのまま残した。認証サービスは新しい URL のフローを待っているので、前の URL で得たコードを
+    ///   「認証完了」で送ると、必ず失敗した。
+    /// - 直した箇所: `src/gui/state.rs` の `apply_message` の `AuthUrlGenerated`。認証済みでなければ、届いた URL と
+    ///   空の認可コードでコード待ちにする。
+    /// - Lean: `AppDesign.lean` の `authUrlGenerated_awaits_with_empty_code`、`regenerateTrace_clears_code`
+    #[test]
+    fn fixed_new_auth_url_clears_auth_code() {
+        let mut app = ZoomDownloaderApp::new_with_services(services_with(GatedDownload::idle()));
+        app.set_current_screen(AppScreen::Auth);
+        app.sender()
+            .send(AppMessage::AuthUrlGenerated(
+                "https://zoom.us/oauth/authorize?state=first".to_string(),
+            ))
+            .unwrap();
+        app.process_messages_for_test();
+        assert!(app.is_authenticating());
+        app.set_auth_code("code-from-first-url");
+        assert!(app.auth_code_nonempty());
+
+        app.sender()
+            .send(AppMessage::AuthUrlGenerated(
+                "https://zoom.us/oauth/authorize?state=second".to_string(),
+            ))
+            .unwrap();
+        app.process_messages_for_test();
+
+        assert!(app.is_authenticating(), "コード待ちのまま");
+        assert!(
+            !app.auth_code_nonempty(),
+            "前の URL で入れた認可コードは残らない"
+        );
+        assert!(!app.auth_url_requested());
+        assert_eq!(app.current_screen(), &AppScreen::Auth, "画面は変わらない");
+    }
+
+    /// レビューの指摘 R4 の回帰テスト: 認証済みで、認証 URL の生成のエラー画面から `retry_last_operation()` を
+    /// 呼ぶと、認証画面になるだけで、認証 URL の生成は始まらず、ステータスは "Retrying..." にならない。
+    ///
+    /// - 元の挙動: 認証 URL の生成のリトライは、認証済みかどうかを見ずに生成を始め、"Retrying..." を出した。
+    ///   届いた URL は認証済みなので使われず、ステータスは "Retrying..." のまま残った。
+    /// - 直した箇所: `src/gui/actions.rs` の `can_request_auth_url`（生成中でなく、認証済みでない）を足し、
+    ///   `start_authentication` の入口と、`retry_last_operation` の "Retrying..." の判定に使う。
+    /// - Lean: `AppDesign.lean` の `startAuth_noop_when_signedIn`、`retryAuthUrlSignedInTrace_requests_nothing`
+    #[test]
+    fn fixed_retry_auth_url_when_signed_in_requests_nothing() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut auth = MockAuthService::new();
+        {
+            let calls = Arc::clone(&calls);
+            auth.expect_generate_auth_url().returning(move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok("https://zoom.us/oauth/authorize?x=1".to_string())
+            });
+        }
+        let mut services = services_with(GatedDownload::idle());
+        services.auth_service = Arc::new(auth);
+        let mut app = ZoomDownloaderApp::new_with_services(services);
+        app.set_credentials("id", "secret");
+        app.sender()
+            .send(AppMessage::SessionRestored(session()))
+            .unwrap();
+        app.sender()
+            .send(AppMessage::Error(ErrorReport {
+                message: "auth url failed".to_string(),
+                kind: ErrorKind::Network,
+                retry: Some(RetryAction::GenerateAuthUrl),
+            }))
+            .unwrap();
+        app.process_messages_for_test();
+        assert!(app.is_authenticated());
+        assert_eq!(app.error_retry(), Some(RetryAction::GenerateAuthUrl));
+
+        app.retry_last_operation();
+
+        assert_eq!(app.current_screen(), &AppScreen::Auth);
+        assert!(app.is_authenticated());
+        assert!(!app.auth_url_requested(), "生成中の印は立たない");
+        assert_eq!(app.status_message(), "Ready", "\"Retrying...\" にならない");
+        assert!(!app.status_is_error());
+        // 生成を始めていれば、別スレッドがすぐにサービスを呼ぶ
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "generate_auth_url が呼ばれた"
+        );
+        app.process_messages_for_test();
+        assert!(app.is_authenticated());
+        assert_eq!(app.status_message(), "Ready");
     }
 
     /// 項目 9 の回帰テスト: 未認証のまま、エラー画面（リトライが `FetchRecordings`）から `retry_last_operation()` を

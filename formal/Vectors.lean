@@ -409,7 +409,9 @@ def appTraceTable : Table :=
           ", ".intercalate ZvmSpec.AppTrace.envHeader ++
           "）, 適用後の状態で押せる操作（`,` 区切り。表記は ZvmSpec.AppTrace.userActions）",
         "# 歩行: 先頭の " ++ toString ZvmSpec.AppTrace.fixedWalks.length ++
-          " 本は、以前の実装で反例になっていた操作の列（ZvmSpec.AppTrace.fixedWalks。直した挙動を通る）。続きは場面ごとに、列挙した状態から出る遷移をすべて 1 回以上通る。場面ごとの規模: " ++
+          " 本は、以前の実装で反例になっていた操作の列（ZvmSpec.AppTrace.fixedWalks。直した挙動を通る）。続く " ++
+          toString ZvmSpec.AppTrace.reviewWalks.length ++
+          " 本は、差分のレビューで見つかった操作の列（ZvmSpec.AppTrace.reviewWalks。直した挙動を通る）。その後は場面ごとに、列挙した状態から出る遷移をすべて 1 回以上通る。場面ごとの規模: " ++
           "; ".intercalate ZvmSpec.AppTrace.scenarioStats ++ "。末尾の " ++
           toString ZvmSpec.AppTrace.extraWalks.length ++
           " 本は、場面の範囲の外にある遷移を通るために手で足した列（ZvmSpec.AppTrace.extraWalks）" ] ++

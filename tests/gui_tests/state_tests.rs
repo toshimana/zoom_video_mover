@@ -219,6 +219,9 @@ fn st005_download_complete_resets_state() {
 /// 以前は種類不明のエラー（`ErrorReport::general`）で確かめていたが、エラーはどの操作のエラーか
 /// （`retry`）で扱いを分けるようになったので、ダウンロードのエラーで確かめる
 /// （Lean: `AppDesign.onError`。種類不明のエラーは ST-034）。
+///
+/// 以前はコード待ちも解けることを期待していたが、エラーは認証の状態を変えないようにした
+/// （コード待ちのまま、同じ認証 URL のフローで続けられる。Lean: `onError_keeps_auth`）。
 #[test]
 fn st006_error_resets_flags_and_shows_error() {
     let mut app = create_test_app();
@@ -228,7 +231,7 @@ fn st006_error_resets_flags_and_shows_error() {
     let err = "Test error occurred";
     send_error_from(&mut app, err, Some(RetryAction::Download));
 
-    assert!(!app.is_authenticating());
+    assert!(app.is_authenticating(), "エラーでコード待ちは解けない");
     assert!(!app.is_downloading());
     assert_eq!(app.error_message(), err);
     assert_eq!(app.current_screen(), &AppScreen::Error);
@@ -295,25 +298,27 @@ fn st010_log_exported_updates_status() {
     assert!(app.status_message().contains(&filepath));
 }
 
-/// ST-011: Error で解けるのは、コード待ちと、そのエラーの操作だけ
+/// ST-011: Error で解けるのは、そのエラーの操作だけ
 ///
-/// コード待ちは、どの操作のエラーでも解ける。ダウンロードを終わらせるのは、ダウンロードのエラーだけ
-/// （以前は種類不明のエラーで両方が解けることを確かめていた。Lean: `AppDesign.onError`、`onError_download`）。
+/// ダウンロードを終わらせるのは、ダウンロードのエラーだけ。コード待ちは、どの操作のエラーでも解けない
+/// （以前は種類不明のエラーで両方が解けることを確かめ、その後はコード待ちがどのエラーでも解けることを
+/// 確かめていた。エラーは認証の状態を変えないようにしたので、コード待ちのままであることを確かめる。
+/// Lean: `AppDesign.onError`、`onError_download`、`onError_keeps_auth`）。
 #[test]
-fn st011_error_resets_auth_and_only_its_own_operation() {
+fn st011_error_resets_only_its_own_operation() {
     let mut app = create_test_app();
     await_code(&mut app);
     app.set_is_downloading(true);
     send_error_from(&mut app, "test", Some(RetryAction::Download));
-    assert!(!app.is_authenticating());
+    assert!(app.is_authenticating(), "エラーでコード待ちは解けない");
     assert!(!app.is_downloading());
 
-    // 検索のエラーは、コード待ちを解くが、ダウンロードは終わらせない
+    // 検索のエラーは、ダウンロードを終わらせない（コード待ちも解けない）
     let mut app = create_test_app();
     await_code(&mut app);
     app.set_is_downloading(true);
     send_error_from(&mut app, "test", Some(RetryAction::FetchRecordings));
-    assert!(!app.is_authenticating());
+    assert!(app.is_authenticating(), "エラーでコード待ちは解けない");
     assert!(app.is_downloading());
     assert!(
         app.download_control_state().is_some(),
@@ -1428,7 +1433,9 @@ fn st032_log_export_failed_changes_only_status_and_log() {
 ///
 /// 本体のコードは、操作を持たないエラーを送らない（`spawn_guarded` の呼び出し元は、すべて操作を渡す）。
 /// モデル（Lean の `AppDesign.onError`）にない出来事なので、処理中の印は下ろさず、
-/// ダウンロードも検索も止めない（結果のメッセージは、まだ届く）。コード待ちは、ほかのエラーと同じく解く。
+/// ダウンロードも検索も止めない（結果のメッセージは、まだ届く）。コード待ちは、ほかのエラーと同じく解けない
+/// （以前は、ほかのエラーと同じく解けることを期待していた。エラーは認証の状態を変えないようにした。
+/// Lean: `onError_keeps_auth`）。
 #[test]
 fn st034_error_without_operation_stops_nothing() {
     let mut app = create_test_app();
@@ -1444,19 +1451,20 @@ fn st034_error_without_operation_stops_nothing() {
     assert_eq!(app.current_screen(), &AppScreen::Error);
     assert_eq!(app.error_message(), "general");
     assert_eq!(app.error_retry(), None);
-    assert!(!app.is_authenticating());
+    assert!(app.is_authenticating(), "エラーでコード待ちは解けない");
     assert!(app.is_searching());
     assert!(app.is_downloading());
     assert!(app.download_control_state().is_some());
 }
 
-/// ST-035: コード待ちのときに新しい認証 URL が届くと、表示中の URL を置き換え、認可コードの欄はそのままであること
+/// ST-035: コード待ちのときに新しい認証 URL が届くと、表示中の URL を置き換え、認可コードの欄を空にすること
 ///
 /// 認証サービス（`RealAuthService::generate_auth_url`）は、待っているフローを 1 つだけ持ち、生成のたびに置き換える。
 /// 古い URL を見せ続けると、その URL で得たコードは必ず失敗するので、新しい URL を表示する。
-/// モデル（Lean の `dstep` の `.authUrlGenerated`）は URL の中身を持たないので、状態は「コード待ちのまま」で変わらない。
+/// 以前は認可コードの欄をそのまま残すことを期待していたが、前の URL で得たコードは新しい URL のフローでは
+/// 使えないので、欄を空にするようにした（Lean: `authUrlGenerated_awaits_with_empty_code`。URL の中身はモデルにない）。
 #[test]
-fn st035_auth_url_while_awaiting_code_replaces_the_shown_url() {
+fn st035_auth_url_while_awaiting_code_replaces_url_and_clears_code() {
     let mut app = super::fixtures::auth_app(super::fixtures::AUTH_URL);
     let mut probe = super::layout::Probe::new();
     probe.frames(&mut app, 2);
@@ -1470,7 +1478,7 @@ fn st035_auth_url_while_awaiting_code_replaces_the_shown_url() {
     let m = probe.frames(&mut app, 2);
 
     assert!(app.is_authenticating());
-    assert!(app.auth_code_nonempty(), "認可コードの欄はそのまま");
+    assert!(!app.auth_code_nonempty(), "認可コードの欄は空になる");
     assert!(!app.auth_url_requested());
     assert_eq!(
         m.count(egui::accesskit::Role::MultilineTextInput, new_url),
@@ -1485,4 +1493,102 @@ fn st035_auth_url_while_awaiting_code_replaces_the_shown_url() {
         0,
         "古い URL が表示されたまま"
     );
+}
+
+/// レビューの指摘 R1 の回帰テスト: 認可コードを打ち間違えて交換に失敗しても、同じ認証 URL のフローのまま、
+/// 認可コードを直して送り直せる。
+///
+/// - 元の挙動: エラー（`AppMessage::Error`）は、どの操作のものでもコード待ちを解き、認証 URL と認可コードを
+///   残した未認証にしていた。認証画面には「認証開始」しか出ず、認可コードの欄も「認証完了」もないので、
+///   同じフローのままコードを直せなかった（エラー画面の「リトライ」は、同じ間違ったコードを送り直すだけだった）。
+/// - 直した箇所: `src/gui/state.rs` の `handle_error`（認証の状態を変えない）と、`src/gui/view.rs` の `View`
+///   （未認証は認証 URL も認可コードも持たない。`stop_awaiting_code`・`resume_awaiting_code` を削除した）。
+/// - Lean: `AppDesign.lean` の `onError_keeps_auth`、`failures_keep_auth`、`wrongCodeTrace_can_fix_code`
+#[test]
+fn fixed_wrong_code_can_be_corrected_in_same_flow() {
+    use std::sync::Mutex;
+    use zoom_video_mover_lib::services::MockAuthService;
+
+    const WRONG: &str = "wrong-code";
+    const FIXED: &str = "fixed-code";
+    // サービスに渡った認可コード（渡った順）
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut auth = MockAuthService::new();
+    {
+        let seen = Arc::clone(&seen);
+        auth.expect_exchange_code_for_token()
+            .times(2)
+            .returning(move |_, _, code| {
+                seen.lock().unwrap().push(code.to_string());
+                if code == FIXED {
+                    Ok(test_session("diag_token"))
+                } else {
+                    Err("invalid authorization code".into())
+                }
+            });
+    }
+    let mut services = mock_services();
+    services.auth_service = Arc::new(auth);
+    let mut app = ZoomDownloaderApp::new_with_services(services);
+    app.set_credentials("diagclient01", "diagsecret02");
+    app.set_current_screen(AppScreen::Auth);
+    await_code(&mut app);
+
+    let mut probe = super::layout::Probe::new();
+    // ちょうど 1 つあるボタンの、中心と有効かどうか
+    let button = |m: &super::layout::Measured, label: &str| -> (egui::Pos2, bool) {
+        let hits: Vec<_> = m
+            .all(egui::accesskit::Role::Button)
+            .into_iter()
+            .filter(|n| n.label.as_deref() == Some(label))
+            .collect();
+        assert_eq!(hits.len(), 1, "ボタン {label:?}");
+        (hits[0].rect.center(), !hits[0].disabled)
+    };
+
+    // 間違ったコードで「認証完了」→ 交換に失敗してエラー画面
+    app.set_auth_code(WRONG);
+    let m = probe.frames(&mut app, 2);
+    let (complete, enabled) = button(&m, "認証完了");
+    assert!(enabled);
+    probe.click(&mut app, complete);
+    pump_until(&mut app, |a| a.current_screen() == &AppScreen::Error);
+    assert_eq!(app.error_retry(), Some(RetryAction::ExchangeToken));
+    assert!(app.is_authenticating(), "エラーでコード待ちは解けない");
+    assert!(app.auth_code_nonempty(), "認可コードも残る");
+    assert!(!app.is_authenticated());
+
+    // 「認証」タブで認証画面へ: 認可コードの欄・「認証完了」・「URL を再生成」が出る（どちらも有効）
+    let m = probe.frames(&mut app, 2);
+    let (auth_tab, _) = button(&m, "認証");
+    probe.click(&mut app, auth_tab);
+    let m = probe.frames(&mut app, 2);
+    assert_eq!(app.current_screen(), &AppScreen::Auth);
+    assert_eq!(
+        m.count(
+            egui::accesskit::Role::Label,
+            "Authorization Code (or the full redirect URL)"
+        ),
+        1,
+        "認可コードの欄がない"
+    );
+    assert_eq!(m.count(egui::accesskit::Role::TextInput, WRONG), 1);
+    assert!(button(&m, "認証完了").1, "「認証完了」が有効");
+    assert!(button(&m, "URL を再生成").1, "「URL を再生成」が有効");
+    assert_eq!(
+        m.count(egui::accesskit::Role::Button, "認証開始"),
+        0,
+        "コード待ちの画面に「認証開始」は出ない"
+    );
+
+    // 認可コードを直して「認証完了」→ 直したコードがサービスに渡り、認証済みになる
+    app.set_auth_code(FIXED);
+    let m = probe.frames(&mut app, 2);
+    let (complete, enabled) = button(&m, "認証完了");
+    assert!(enabled);
+    probe.click(&mut app, complete);
+    pump_until(&mut app, |a| a.is_authenticated());
+    assert_eq!(app.current_screen(), &AppScreen::Recordings);
+    assert!(!app.is_authenticating());
+    assert_eq!(*seen.lock().unwrap(), vec![WRONG, FIXED]);
 }

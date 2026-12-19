@@ -4,7 +4,7 @@
 //!
 //! 読み取りのアクセサは、状態の型（`view.rs` の `View`・`DownloadPhase`）から計算する。
 //! セッターは、型で表せる状態だけを作る。表せない状態を求められたら、何が表せないかを書いてパニックする
-//! （例: 認証 URL のない認証中、未認証での録画リストの画面、内容のないエラー画面）。
+//! （例: コード待ちでないときの認可コード、未認証での録画リストの画面、内容のないエラー画面）。
 
 use super::state::StatusKind;
 use super::view::{AuthPhase, DownloadPhase, Screen, View};
@@ -128,15 +128,12 @@ impl ZoomDownloaderApp {
 
     // 状態設定用（表せる状態だけを作る）
 
-    /// Some: 認証済みにする（画面はそのまま）。None: 未認証（認証 URL なし・認可コードは空）にする
+    /// Some: 認証済みにする（画面はそのまま）。None: 未認証（認証 URL も認可コードも持たない）にする
     /// （録画リストの画面なら認証画面になる）
     pub fn set_auth_session(&mut self, v: Option<Arc<dyn TokenProvider>>) {
         self.view.set_auth(match v {
             Some(session) => AuthPhase::SignedIn(session),
-            None => AuthPhase::SignedOut {
-                stale_url: None,
-                code: String::new(),
-            },
+            None => AuthPhase::SignedOut,
         });
     }
 
@@ -152,29 +149,6 @@ impl ZoomDownloaderApp {
 
     pub fn set_is_searching(&mut self, v: bool) {
         self.is_searching = v;
-    }
-
-    /// 真: 認証 URL が残っている未認証なら、コード待ちにする（コード待ちならそのまま）。
-    /// 偽: コード待ちなら解く（認証 URL と認可コードは残す）
-    ///
-    /// # パニック
-    /// - 真で、認証 URL のない未認証、または認証済みのとき（URL なしの認証中・認証済みかつ認証中は表せない。
-    ///   コード待ちにするには `AppMessage::AuthUrlGenerated` を送る）
-    pub fn set_is_authenticating(&mut self, v: bool) {
-        if !v {
-            self.view.stop_awaiting_code();
-            return;
-        }
-        match &self.view {
-            View::AwaitingCode { .. } => {}
-            View::SignedOut {
-                stale_url: Some(_), ..
-            } => self.view.resume_awaiting_code(),
-            View::SignedOut { stale_url: None, .. } => panic!(
-                "認証 URL のない認証中は表せない（AppMessage::AuthUrlGenerated を送ってコード待ちにする）"
-            ),
-            View::SignedIn { .. } => panic!("認証済みかつ認証中は表せない"),
-        }
     }
 
     /// 画面を変える（認証の状態は変えない）
@@ -223,13 +197,14 @@ impl ZoomDownloaderApp {
     /// 認証コード入力欄の内容を設定する
     ///
     /// # パニック
-    /// - 認証済みのとき（認証済みなら、認可コードの欄はない）
+    /// - コード待ちでないとき（認可コードの欄はコード待ちのときだけある。未認証・認証済みの認可コードは表せない。
+    ///   コード待ちにするには `AppMessage::AuthUrlGenerated` を送って処理する）
     pub fn set_auth_code(&mut self, code: &str) {
         match &mut self.view {
-            View::SignedOut { code: field, .. } | View::AwaitingCode { code: field, .. } => {
-                *field = code.to_string();
-            }
-            View::SignedIn { .. } => panic!("認証済みなら、認可コードの欄はない"),
+            View::AwaitingCode { code: field, .. } => *field = code.to_string(),
+            View::SignedOut { .. } | View::SignedIn { .. } => panic!(
+                "コード待ちでないときの認可コードは表せない（AppMessage::AuthUrlGenerated を送って処理し、コード待ちにする）"
+            ),
         }
     }
 
@@ -255,12 +230,7 @@ impl ZoomDownloaderApp {
 
     // 状態機械の照合テスト（`tests/gui_tests/app_trace_tests.rs`）用
 
-    /// 認証 URL を持っている（コード待ちの URL、または残っている URL。認証済みなら偽）
-    pub fn auth_url_present(&self) -> bool {
-        self.view.auth_url().is_some()
-    }
-
-    /// 認可コードの欄が空でない（認証済みなら偽）
+    /// 認可コードの欄が空でない（コード待ちでなければ偽）
     pub fn auth_code_nonempty(&self) -> bool {
         !self.view.auth_code().is_empty()
     }

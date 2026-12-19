@@ -54,11 +54,9 @@ structure App where
   screen : Screen
   /-- Client ID と Client Secret がともに空でない -/
   credsFilled : Bool
-  /-- 認証 URL を持っている（認証済みなら偽） -/
-  authUrl : Bool
-  /-- 認可コードの欄が空でない（認証済みなら偽） -/
+  /-- 認可コードの欄が空でない（コード待ちでなければ偽） -/
   hasAuthCode : Bool
-  /-- 認証 URL を表示して、認可コードの入力を待っている -/
+  /-- 認証 URL を表示して、認可コードの入力を待っている（認証 URL を持つのは、このときだけ） -/
   isAuthenticating : Bool
   /-- ダウンロード中 -/
   isDownloading : Bool
@@ -118,7 +116,7 @@ inductive Event where
   | editCredentials (filled : Bool)
   /-- 「設定を読込」が成功した。`filled` は読み込んだ ID と Secret がともに空でないか -/
   | loadConfig (filled : Bool)
-  /-- 「認証開始」 -/
+  /-- 「認証開始」（未認証の画面）と「URL を再生成」（コード待ちの画面）。どちらも認証 URL の生成を始める -/
   | startAuth
   /-- 認可コードの欄の編集 -/
   | editAuthCode (nonEmpty : Bool)
@@ -179,10 +177,9 @@ def enabled (s : Sys) : Event → Bool
   | .clickTab .error => false
   | .editCredentials _ => s.app.screen == .config
   | .loadConfig _ => s.app.screen == .config
-  -- 認証 URL の生成中は、「認証開始」を押せない表示にする
-  | .startAuth =>
-    s.app.screen == .auth && !s.app.authSession && !s.app.isAuthenticating &&
-      !s.app.authUrlRequested
+  -- 認証済みでなければ押せる（未認証なら「認証開始」、コード待ちなら「URL を再生成」）。
+  -- 認証 URL の生成中は、押せない表示にする
+  | .startAuth => s.app.screen == .auth && !s.app.authSession && !s.app.authUrlRequested
   | .editAuthCode _ => s.app.screen == .auth && s.app.isAuthenticating
   -- 認可コードの交換中は、「認証完了」を押せない表示にする
   | .completeAuth =>

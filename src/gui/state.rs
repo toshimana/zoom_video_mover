@@ -281,8 +281,10 @@ impl ZoomDownloaderApp {
     /// その処理の結果のメッセージでだけ下ろす（Lean: `flags_cleared_only_by_result`）。
     ///
     /// # 事後条件
-    /// - AuthUrlGenerated: 生成中の印を下ろす。未認証ならコード待ちになる（認可コードの欄はそのまま）。
-    ///   コード待ちなら表示中の URL を届いた URL に置き換える。認証済みなら URL は使わない。画面は変えない
+    /// - AuthUrlGenerated: 生成中の印を下ろす。認証済みなら URL は使わない
+    ///   （Lean: `authUrlGenerated_keeps_signedIn`）。それ以外（未認証・コード待ち）は、届いた URL と
+    ///   空の認可コードでコード待ちになる（前の URL で入れた認可コードは、新しい URL のフローでは使えない。
+    ///   Lean: `authUrlGenerated_awaits_with_empty_code`）。画面は変えない
     /// - AuthComplete: 交換中の印を下ろし、認証済みにして録画リストの画面へ
     /// - SessionRestored: 未認証（コード待ちでない）のときだけ認証済みにする。画面は変えない
     /// - Error: `ErrorReport.retry` の操作のエラーとして扱う（`handle_error`）
@@ -293,20 +295,15 @@ impl ZoomDownloaderApp {
         match msg {
             AppMessage::AuthUrlGenerated(url) => {
                 self.auth_url_requested = false;
-                match &mut self.view {
-                    View::SignedOut { code, .. } => {
-                        let code = std::mem::take(code);
-                        self.view.set_auth(AuthPhase::AwaitingCode { url, code });
-                        self.status = StatusLine::info(STATUS_AUTH_URL_READY);
-                    }
-                    // 認証サービスは最後に生成したフローを待っているので、古い URL を見せ続けない
-                    // （モデルは URL の中身を持たないので、置き換えても状態は変わらない）
-                    View::AwaitingCode { url: shown, .. } => {
-                        *shown = url;
-                        self.status = StatusLine::info(STATUS_AUTH_URL_READY);
-                    }
-                    // 認証済みなら、届いた URL は使わない
-                    View::SignedIn { .. } => {}
+                // 認証済みなら、届いた URL は使わない
+                if self.view.session().is_none() {
+                    // 認証サービスは最後に生成したフローを待っているので、古い URL と、
+                    // そのフローで得た認可コードを残さない
+                    self.view.set_auth(AuthPhase::AwaitingCode {
+                        url,
+                        code: String::new(),
+                    });
+                    self.status = StatusLine::info(STATUS_AUTH_URL_READY);
                 }
             }
             AppMessage::AuthComplete(session) => {
@@ -393,7 +390,8 @@ impl ZoomDownloaderApp {
     /// エラーの処理。どの操作のエラーか（`ErrorReport.retry`）で扱いを分ける。Lean: `AppDesign.onError`
     ///
     /// # 事後条件
-    /// - コード待ちなら解く（認証 URL と認可コードは残す）。ほかの認証の状態は変えない
+    /// - 認証の状態は変えない（コード待ちは解けない。認証 URL と認可コードは、そのまま使える。
+    ///   Lean: `onError_keeps_auth`）
     /// - その操作の処理中の印だけを下ろす: 認証 URL の生成 → `auth_url_requested`、交換 → `exchanging`、
     ///   検索 → `is_searching`、ダウンロード → ダウンロードの状態（Idle。ログは足さない）。
     ///   ほかの操作のエラーでは、ダウンロードは続き（ハンドルを持ったまま）、キャンセルもできる
@@ -413,7 +411,6 @@ impl ZoomDownloaderApp {
             Some(RetryAction::Download) => self.end_download(),
             None => {}
         }
-        self.view.stop_awaiting_code();
         self.view.set_screen(Screen::Error(ErrorView {
             message: err.clone(),
             details: format!(

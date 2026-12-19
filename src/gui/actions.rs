@@ -132,12 +132,14 @@ impl ZoomDownloaderApp {
     ///
     /// # 事後条件
     /// - エラー画面でリトライの操作がある場合: エラー画面を出て、操作ごとに次のとおり
-    ///   - 認証 URL の生成: 認証画面へ。「認証開始」と同じ（生成中なら何もしない）
-    ///   - 認可コードの交換: 認証画面へ。未認証で認証 URL が残っていれば、コード待ちに戻し（認可コードはそのまま）、
-    ///     「認証完了」と同じ（入力済みのコードで再送信する）。それ以外（URL のない未認証・認証済み）は画面だけ変わる
+    ///   - 認証 URL の生成: 認証画面へ。「認証開始」と同じ（`can_request_auth_url()` が偽なら、つまり
+    ///     生成中か認証済みなら、画面が変わるだけ。Lean: `startAuth_noop_when_signedIn`）
+    ///   - 認可コードの交換: 認証画面へ。「認証完了」と同じ（入力済みのコードで再送信する。
+    ///     `can_start_exchange()` が偽なら、画面が変わるだけ）
     ///   - 検索・ダウンロード: 録画リストの画面へ（認証済みでなければ認証画面）。「検索実行」・「ダウンロード」と同じ
     /// - それ以外の場合: 何もしない
-    /// - ステータスの古いエラーは残らない（再実行を始めた操作の表示か、"Ready" になる）
+    /// - ステータスの古いエラーは残らない（再実行を始めた操作の表示か、"Ready" になる。
+    ///   "Retrying..." は、認証 URL の生成か交換を実際に始めたときだけ）
     pub fn retry_last_operation(&mut self) {
         let Some(action) = self.view.error().and_then(|e| e.retry) else {
             return;
@@ -147,14 +149,13 @@ impl ZoomDownloaderApp {
         match action {
             RetryAction::GenerateAuthUrl => {
                 self.view.set_screen(Screen::Auth);
-                if !self.auth_url_requested {
+                if self.can_request_auth_url() {
                     self.status = StatusLine::info("Retrying...");
                 }
                 self.start_authentication();
             }
             RetryAction::ExchangeToken => {
                 self.view.set_screen(Screen::Auth);
-                self.view.resume_awaiting_code();
                 if self.can_start_exchange() {
                     self.status = StatusLine::info("Retrying...");
                 }
@@ -270,15 +271,27 @@ impl ZoomDownloaderApp {
         }
     }
 
+    /// 認証 URL の生成を始められるか: 生成中でなく、認証済みでない（未認証でも、コード待ちでもよい）。
+    /// Lean: `AppDesign.DApp.requestAuthUrl`、`AppState.enabled` の `.startAuth`
+    ///
+    /// # 不変条件
+    /// - 純粋関数
+    pub(in crate::gui) fn can_request_auth_url(&self) -> bool {
+        !self.auth_url_requested && self.view.session().is_none()
+    }
+
     /// 認証開始（サービス経由・バックグラウンド）。Lean: `dstep` の `.startAuth`（`DApp.requestAuthUrl`）
     ///
-    /// 認証の状態・画面・資格情報は見ない（「認証開始」のボタンは、未認証でコード待ちでないときだけ出る）。
+    /// 未認証の「認証開始」と、コード待ちの「URL を再生成」から呼ばれる。画面・資格情報は見ない。
     ///
     /// # 事後条件
-    /// - 認証 URL の生成中なら何もしない（生成は同時に 1 つまで。Lean: `startAuth_noop_while_requested`）
-    /// - そうでなければ auth_url_requested = true にして生成を始める。AuthUrlGenerated / Error のいずれかが届く
+    /// - `can_request_auth_url()` が偽なら何もしない（生成は同時に 1 つまで。
+    ///   Lean: `startAuth_noop_while_requested`。認証済みなら、届いた URL を使うところがないので始めない。
+    ///   Lean: `startAuth_noop_when_signedIn`）
+    /// - 真なら auth_url_requested = true にして生成を始める。認証の状態は変えない（コード待ちなら、結果が
+    ///   届くまで今の URL と認可コードのまま）。AuthUrlGenerated / Error のいずれかが届く
     pub(in crate::gui) fn start_authentication(&mut self) {
-        if self.auth_url_requested {
+        if !self.can_request_auth_url() {
             return;
         }
         self.auth_url_requested = true;
@@ -329,7 +342,7 @@ impl ZoomDownloaderApp {
     /// サインアウト（保存済みトークンを削除し、認証状態をリセット）
     ///
     /// # 事後条件
-    /// - 未認証（認証 URL なし・認可コードは空）になる。録画リストの画面なら認証画面になる
+    /// - 未認証（認証 URL も認可コードも持たない）になる。録画リストの画面なら認証画面になる
     /// - 処理中の印・ダウンロード・録画リスト・選択・ログは変えない（Lean: `dstep` の `.signOut`）
     pub(in crate::gui) fn sign_out(&mut self) {
         if let Err(e) = self.services.auth_service.sign_out() {
@@ -339,10 +352,7 @@ impl ZoomDownloaderApp {
                 None,
             );
         }
-        self.view.set_auth(AuthPhase::SignedOut {
-            stale_url: None,
-            code: String::new(),
-        });
+        self.view.set_auth(AuthPhase::SignedOut);
     }
 
     /// 認可コードの交換を始められるか: コード待ちで、認可コードが空でなく、交換中でない

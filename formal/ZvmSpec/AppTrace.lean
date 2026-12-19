@@ -6,7 +6,7 @@ E-3. GUI の状態機械の照合用の表
 Rust のテストは、同じ出来事の列を実際の `ZoomDownloaderApp` に、実物の画面の操作と実物のバックグラウンド処理で適用し、
 1 歩ごとに次の 3 つが一致することを確かめる。
 
-- アプリの状態（`App` の 17 項目）
+- アプリの状態（`App` の 16 項目）
 - 動いていて、まだ結果が処理されていない処理の数（`Env` の 5 項目）
 - その状態で押せる操作の集合（`enabled`）
 
@@ -14,6 +14,7 @@ Rust のテストは、同じ出来事の列を実際の `ZoomDownloaderApp` に
 - 場面（`Scenario`）ごとに、種の列で到達した状態から、その場面の出来事だけを使って幅優先で状態を列挙する。
 - 列挙した状態から出る、起こり得る遷移（状態 × 出来事）を、すべて 1 回以上通るように歩行を作る。
 - 以前の実装で反例になっていた操作の列（`AppDesign.lean` の 4 節）は、歩行として加える（`fixedWalks`）。
+- 差分のレビューで見つかった操作の列（`AppDesign.lean` の 5 節）も、歩行として加える（`reviewWalks`）。
 - 場面の探索の範囲の外にある遷移を通るための列を、手で足す（`extraWalks`）。
 
 ここにあるのは表を作るための計算だけで、定理はない。
@@ -91,13 +92,13 @@ def retryToken : Option Retry → String
 
 /-- アプリの状態の列の見出し（`appColumns` と同じ順） -/
 def appHeader : List String :=
-  ["screen", "credsFilled", "authUrl", "hasAuthCode", "isAuthenticating", "isDownloading",
-   "isSearching", "isPaused", "isCancelling", "control", "authSession", "authUrlRequested",
-   "exchanging", "recordings", "hasSelection", "hasDownloadLog", "errorRetry"]
+  ["screen", "credsFilled", "hasAuthCode", "isAuthenticating", "isDownloading", "isSearching",
+   "isPaused", "isCancelling", "control", "authSession", "authUrlRequested", "exchanging",
+   "recordings", "hasSelection", "hasDownloadLog", "errorRetry"]
 
 /-- アプリの状態を列に並べる -/
 def appColumns (a : App) : List String :=
-  [screenToken a.screen, boolToken a.credsFilled, boolToken a.authUrl, boolToken a.hasAuthCode,
+  [screenToken a.screen, boolToken a.credsFilled, boolToken a.hasAuthCode,
    boolToken a.isAuthenticating, boolToken a.isDownloading, boolToken a.isSearching,
    boolToken a.isPaused, boolToken a.isCancelling, controlToken a.control,
    boolToken a.authSession, boolToken a.authUrlRequested, boolToken a.exchanging,
@@ -431,13 +432,16 @@ def fixedWalks : List (List Event) :=
     AppDesign.recordingsWithoutSessionTrace2 ]
 
 /--
-検索中にサインアウトして認証をやり直し、認可コードの交換が動いている間に、検索の失敗でコード待ちが解け、
-「設定を読込」で起動した保存済みセッションの復元で認証済みになる（交換は動いたまま。設定画面にいる）
+差分のレビューで見つかった操作の列（`AppDesign.lean` の 5 節）。直した挙動を通る。
+その先は、認証が完了するところまで続ける（直した後の、利用者の操作の流れ）。
 -/
-def restoredWhileExchangingSeed : List Event :=
-  signedInSeed ++
-    [.search true, .clickTab .auth, .signOut, .startAuth, .authUrlGenerated, .editAuthCode true,
-     .completeAuth, .searchFailed, .backToConfig, .loadConfig true, .sessionRestored]
+def reviewWalks : List (List Event) :=
+  [ -- 交換が失敗しても、コード待ちのまま。「認証」タブで認可コードを直して、同じ認証 URL のフローで送り直せる
+    AppDesign.wrongCodeTrace ++ [.editAuthCode true, .completeAuth, .authComplete],
+    -- コード待ちで「URL を再生成」を押すと、届いた認証 URL のコード待ちになり、認可コードの欄は空になる
+    AppDesign.regenerateTrace ++ [.editAuthCode true, .completeAuth, .authComplete],
+    -- 認証済みで認証 URL の生成の「リトライ」を押しても、生成は始まらない
+    AppDesign.retryAuthUrlSignedInTrace ]
 
 /-- ダウンロードと検索が動いている間にサインアウトして、「認証開始」を押す -/
 def startAuthWhileBusySeed : List Event :=
@@ -445,19 +449,10 @@ def startAuthWhileBusySeed : List Event :=
 
 /--
 場面の探索の範囲の外にある遷移を通るために、手で足す歩行。
-場面はどれも、認可コードの交換の結果が、認証の状態が別の理由で変わった後に届く場合と、
-コード待ちのまま設定画面・エラー画面にいる間にダウンロードが終わる場合を通らない。
+場面はどれも、コード待ちのまま設定画面・エラー画面にいる間にダウンロードが終わる場合を通らない。
 -/
 def extraWalks : List (List Event) :=
-  [ -- 認証済みで録画リストの画面にいるときに、交換の成功が届く
-    restoredWhileExchangingSeed ++ [.clickTab .recordings, .authComplete],
-    -- サインアウトの後で、交換の成功が届く（認証済みになり、録画リストの画面になる）
-    restoredWhileExchangingSeed ++ [.clickTab .auth, .signOut, .authComplete],
-    -- サインアウトの後で、交換の失敗が届く。認証 URL はもうないので、リトライしてもコード待ちにならない
-    restoredWhileExchangingSeed ++ [.clickTab .auth, .signOut, .exchangeFailed, .retry true],
-    -- 認証済みのときに、交換の失敗が届く。リトライしても、認証済みのまま
-    restoredWhileExchangingSeed ++ [.exchangeFailed, .retry true],
-    -- コード待ちで設定画面にいるときに、ダウンロードが完了する・キャンセルで終わる（画面は変わらない）
+  [ -- コード待ちで設定画面にいるときに、ダウンロードが完了する・キャンセルで終わる（画面は変わらない）
     selectedSeed ++
       [.startDownload, .clickTab .auth, .signOut, .startAuth, .authUrlGenerated, .clickTab .config,
        .downloadComplete],
@@ -469,7 +464,7 @@ def extraWalks : List (List Event) :=
       [.searchFailed, .authUrlGenerated, .downloadComplete],
     selectedSeed ++ [.startDownload, .cancel] ++ startAuthWhileBusySeed ++
       [.searchFailed, .authUrlGenerated, .downloadCancelled],
-    -- コード待ちが検索の失敗で解けた後（認証 URL は残り、認可コードは空）で、ダウンロードが失敗する
+    -- コード待ちのときに、検索の失敗とダウンロードの失敗が続けて届く（コード待ちは解けない）
     selectedSeed ++ [.startDownload] ++ startAuthWhileBusySeed ++
       [.authUrlGenerated, .searchFailed, .downloadFailed],
     -- 進捗の画面にいるときに、保存済みセッションの復元で認証済みになる（画面は変わらない）
@@ -480,9 +475,13 @@ def extraWalks : List (List Event) :=
 /-- 1 つの歩行の長さの目安 -/
 def maxWalkLen : Nat := 120
 
-/-- 表に載せるすべての歩行（手で足した歩行は末尾。場面の歩行の番号を変えないため） -/
+/--
+表に載せるすべての歩行（手で書いた歩行は、先頭の `fixedWalks`・`reviewWalks` と、末尾の `extraWalks`。
+場面の歩行は、その間に入る）
+-/
 def walks : List (List Event) :=
-  fixedWalks ++ (scenarios.flatMap fun sc => coverWalks sc maxWalkLen 2000) ++ extraWalks
+  fixedWalks ++ reviewWalks ++ (scenarios.flatMap fun sc => coverWalks sc maxWalkLen 2000) ++
+    extraWalks
 
 /-- 歩行の出来事が、すべて起こり得るか（表の作り方の誤りを見つけるための確認） -/
 def walkValid (events : List Event) : Bool := (AppDesign.run events).isSome

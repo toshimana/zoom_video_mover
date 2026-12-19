@@ -94,6 +94,7 @@ fn ui010_config_screen_fits_in_default_window() {
 /// 認証コードを入れて押すのは `認証完了` なので、ウィンドウの外にあると認証を完了できない。
 /// 認可 URL は 260 文字でも 600 文字でも、複数行の入力欄は同じ高さで表示されるはずなので、
 /// ボタンの矩形は URL の長さによらず同じでなければならない。
+/// 「コピー」「ブラウザで開く」と同じ行に並ぶ `URL を再生成` ボタンも、ウィンドウの中にあること。
 #[test]
 fn ui011_auth_complete_button_fits_and_is_stable() {
     let mut app = auth_app(super::fixtures::AUTH_URL);
@@ -102,6 +103,7 @@ fn ui011_auth_complete_button_fits_and_is_stable() {
 
     let button = m.button("認証完了");
     let status = m.status();
+    assert_inside(window, m.button("URL を再生成"), "URL を再生成 ボタン");
     assert_inside(window, button, "認証完了 ボタン");
     assert_inside(window, status, "Status ラベル");
     assert_above(button, "認証完了 ボタン", status, "Status ラベル");
