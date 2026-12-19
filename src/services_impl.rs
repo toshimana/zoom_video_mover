@@ -144,6 +144,8 @@ struct PendingAuth {
 ///
 /// `AuthComponent` を使い、認可URL生成時に作った PKCE verifier・CSRF state を
 /// 同じインスタンスで交換時に使用する。交換後は `AuthSession`（自動更新・暗号化保存付き）を返す。
+/// 交換に失敗したときは、保留中のフローが空の場合に限り、そのフローを戻して再試行できるようにする
+/// （交換中に新しい認証 URL が生成されていたら、新しいフローを残す）。
 pub struct RealAuthService {
     /// トークン・暗号化キーの保存先（None は既定のユーザーデータディレクトリ）
     storage_dir: Option<PathBuf>,
@@ -261,8 +263,9 @@ impl AuthService for RealAuthService {
         match result {
             Ok(_) => Ok(Arc::new(AuthSession::new(component))),
             Err(e) => {
-                // 入力ミス（別URLの貼り付け等）の再試行に備えてフローを戻す
-                *self.lock_pending() = Some(PendingAuth {
+                // 入力ミス（別URLの貼り付け等）の再試行に備えてフローを戻す。
+                // 交換中に新しい認証 URL が生成されていたら、そのフロー（画面に出ている URL のフロー）を残す
+                self.lock_pending().get_or_insert(PendingAuth {
                     component,
                     state_id,
                 });

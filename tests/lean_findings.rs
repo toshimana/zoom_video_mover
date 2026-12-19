@@ -24,6 +24,9 @@
 //! （`app_trace_reads_buttons_disabled_while_in_flight` も参照）。
 //!
 //! 再現しなかった項目はない。
+//!
+//! # レビューの指摘（Lean のモデルからではなく、差分のレビューで見つかったもの。直した）
+//! R3: このファイル（`token_exchange_retry` の `fixed_failed_exchange_keeps_newer_flow`）
 
 use chrono::{Duration as ChronoDuration, Utc};
 use zoom_video_mover_lib::components::api::{MeetingRecording, RecordingFile, RecordingFileType};
@@ -255,9 +258,12 @@ fn fixed_valid_token_has_positive_remaining() {
 // ---------------------------------------------------------------------------
 
 mod token_exchange_retry {
-    use std::sync::Arc;
+    use oauth2::{PkceCodeChallenge, PkceCodeVerifier};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
     use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
     use zoom_video_mover_lib::components::auth::{AuthComponent, OAuthConfig};
     use zoom_video_mover_lib::components::ComponentLifecycle;
     use zoom_video_mover_lib::services::AuthService;
@@ -404,6 +410,147 @@ mod token_exchange_retry {
         assert!(
             third.to_string().contains("No authentication in progress"),
             "3 回目: {third}"
+        );
+    }
+
+    /// 1 回目の要求が届いたら `arrived` に合図し、`release` の合図があるまで応答を返さない。
+    /// 合図の後の 1 回目は 400（`invalid_grant`）、2 回目以降は 200（トークン）を返す。
+    struct GatedTokenResponder {
+        calls: AtomicUsize,
+        arrived: Mutex<mpsc::Sender<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Respond for GatedTokenResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.arrived.lock().unwrap().send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(WAIT_LIMIT)
+                    .expect("テストからの解放の合図が来なかった");
+                ResponseTemplate::new(400).set_body_json(
+                    serde_json::json!({"error": "invalid_grant", "error_description": "bad code"}),
+                )
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "at", "token_type": "bearer",
+                    "refresh_token": "rt", "expires_in": 3599
+                }))
+            }
+        }
+    }
+
+    /// 合図を待つ側の上限（テストが永久に止まらないようにする）
+    const WAIT_LIMIT: Duration = Duration::from_secs(10);
+
+    fn query_param(url: &str, key: &str) -> String {
+        url::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == key)
+            .unwrap_or_else(|| panic!("{key} がない: {url}"))
+            .1
+            .into_owned()
+    }
+
+    fn redirect_with(code: &str, state: &str) -> String {
+        let mut redirect = url::Url::parse("http://localhost:8080/callback").unwrap();
+        redirect
+            .query_pairs_mut()
+            .append_pair("code", code)
+            .append_pair("state", state);
+        redirect.to_string()
+    }
+
+    /// レビューの指摘 R3 の回帰テスト: 交換が動いている間に新しい認証 URL が生成されたとき、
+    /// その交換が失敗しても、新しいフローは古いフローに置き換わらない。
+    ///
+    /// - 元の挙動: `RealAuthService::exchange_code_for_token` は、交換に失敗すると、保留中のフローが
+    ///   あってもなくても、取り出した古いフローを無条件で戻していた。交換中に別のスレッドが
+    ///   `generate_auth_url` で入れた新しいフローを上書きし、画面には新しい URL が出ているのに、
+    ///   サービスは古いフローを待つことになった（新しい URL の state で交換すると失敗した）。
+    /// - 直した箇所: `src/services_impl.rs` の `RealAuthService::exchange_code_for_token`。失敗時にフローを戻すのは、
+    ///   保留中のフローが空のときだけにした（`get_or_insert`）。
+    /// - 筋書き: URL 1 の交換をスレッドで始め、トークンエンドポイントが要求を受けた後で止める。
+    ///   その間に URL 2 を生成し、1 回目の応答（400）を解放する。URL 2 の state で交換すると成功し、
+    ///   その `code_verifier` は URL 2 の `code_challenge`（S256）に対応する。
+    /// - 待ち合わせは合図（チャネル）で行い、待つ側には 10 秒の上限を付ける。
+    #[test]
+    fn fixed_failed_exchange_keeps_newer_flow() {
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/oauth/token"))
+                .respond_with(GatedTokenResponder {
+                    calls: AtomicUsize::new(0),
+                    arrived: Mutex::new(arrived_tx),
+                    release: Mutex::new(release_rx),
+                })
+                .mount(&server)
+                .await;
+            server
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(RealAuthService::with_storage_dir_and_endpoints(
+            Arc::new(ServiceRuntime::new().unwrap()),
+            dir.path(),
+            format!("{}/oauth/authorize", server.uri()),
+            format!("{}/oauth/token", server.uri()),
+        ));
+
+        let url1 = service.generate_auth_url("cid", "csecret").unwrap();
+        let state1 = query_param(&url1, "state");
+
+        // URL 1 の交換を別スレッドで始める（トークンエンドポイントが応答を止める）
+        let worker = {
+            let service = Arc::clone(&service);
+            let input = redirect_with("code1", &state1);
+            std::thread::spawn(move || service.exchange_code_for_token("cid", "csecret", &input))
+        };
+        arrived_rx
+            .recv_timeout(WAIT_LIMIT)
+            .expect("1 回目の要求がトークンエンドポイントに届かなかった");
+
+        // 交換が動いている間に、新しい認証 URL を生成する
+        let url2 = service.generate_auth_url("cid", "csecret").unwrap();
+        let state2 = query_param(&url2, "state");
+        let challenge2 = query_param(&url2, "code_challenge");
+        assert_ne!(state1, state2);
+
+        // 1 回目の応答（400）を解放する。交換は失敗する
+        release_tx.send(()).unwrap();
+        let first = match worker.join().unwrap() {
+            Ok(_) => panic!("1 回目は 400 で失敗するはず"),
+            Err(e) => e,
+        };
+        assert!(
+            first.to_string().contains("Token exchange failed"),
+            "1 回目: {first}"
+        );
+
+        // URL 2 の state で交換すると成功する（古いフローに置き換わっていない）
+        let provider = service
+            .exchange_code_for_token("cid", "csecret", &redirect_with("code2", &state2))
+            .unwrap_or_else(|e| panic!("URL 2 の交換は成功する: {e}"));
+        assert_eq!(rt.block_on(provider.access_token()).unwrap(), "at");
+
+        // 2 回目の要求の code_verifier は、URL 2 の code_challenge に対応する
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        assert_eq!(requests.len(), 2);
+        let form: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(&requests[1].body)
+                .into_owned()
+                .collect();
+        assert_eq!(form.get("code").map(String::as_str), Some("code2"));
+        let verifier = PkceCodeVerifier::new(form.get("code_verifier").unwrap().clone());
+        assert_eq!(
+            PkceCodeChallenge::from_code_verifier_sha256(&verifier).as_str(),
+            challenge2
         );
     }
 }
